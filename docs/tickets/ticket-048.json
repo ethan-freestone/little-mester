@@ -8,7 +8,7 @@
   "title": "Executable work plans: deterministic implementation, review, evidence and repair workflows",
   "objective": "Upgrade the existing JSON-first ticket engine so a frontier planner can publish a versioned, sufficiently detailed implementation plan that a low-reasoning implementer can execute through programmatic steps, editable discussion, scoped review, truthful evidence and non-deadlocking acceptance/repair loops.",
   "created_at": "2026-11-06T23:17:17.902Z",
-  "updated_at": "2026-11-11T16:02:12.004Z",
+  "updated_at": "2026-12-22T20:58:19.123Z",
   "acceptance_criteria": [
     {
       "id": "A01",
@@ -244,5 +244,17 @@
       "Planning-only draft created on docs/ticket-engine-executable-plans from main; no engine implementation, tests, VM/provider operations or acceptance PASS performed."
     ]
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-14T09:01:57.889Z",
+      "author": "cli",
+      "body": "Deferred host/guest Git worktree usability concern (no implementation scope added): inside the guest, `/workspace` is the primary checkout and the repository's shared Git metadata is `/workspace/.git`; 20 valid linked OpenCode worktrees under `/home/mester/.local/share/opencode/worktree/9cac63/` resolve and validate in the guest, but the physical host cannot resolve those guest paths and reports them prunable. Used native `git worktree lock` with reason `Valid guest-side OpenCode worktree; host cannot resolve guest path` on those 20 live linked worktrees. This includes dirty worktrees; their contents were not changed. The main `/workspace` worktree remains on its branch and was not locked/detached. Three other registrations already pointed to nonexistent paths and remain untouched; no prune/remove/branch deletion occurred. Future usability/consolidation work should define host/guest path visibility, shared metadata ownership, and a safe lock/unlock/reaping lifecycle using Git/OpenCode-supported mechanisms. Do not add custom worktree-management infrastructure as part of this VM-profile iteration."
+    },
+    {
+      "timestamp": "2026-12-22T20:58:19.123Z",
+      "author": "assistant",
+      "body": "Planning disposition recorded 2026-12-22: this existing draft remains a distinct, unimplemented ticket. Reconcile its useful scope into the Phase 1.5C local-first project-management workstream under #61 when that work approaches; do not treat this comment as authorization to implement it during Phase 1 or as a new Phase 1 acceptance gate. Preserve this ticket and its history until that later reconciliation. For #48 specifically, its current executable-plan scope is not expanded into a web UI now; a polished standalone interface belongs to the future #61 1.5C product direction."
+    }
+  ]
 }

@@ -12,8 +12,8 @@ The source comparison is between base
 `497a70ca131cc622f661c52d08f10baf6ec0e4d2` and candidate
 `90953b22cfe984e2f3d2ed44e5c5c5e64559ed81`. The shared bootstrap and rootless
 Docker provisioning are unchanged. The candidate changes the fixed system guest
-contract: it uses virtiofs at `/workspace`, adds protected session/config,
-preferences-helper and metrics-plugin assets, and checks those assets at
+contract: it uses virtiofs at `/workspace`, adds protected session/config and
+metrics-plugin assets, and checks those assets at
 readiness. A guest provisioned exactly from the base recipe would not match this
 candidate contract. This does **not** establish the state of either installed
 owner guest; it may already have been separately updated.

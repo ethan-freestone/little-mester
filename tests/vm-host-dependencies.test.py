@@ -26,6 +26,55 @@ OWNER_SPEC.loader.exec_module(owner_cli)
 
 
 class HostDependencyTests(unittest.TestCase):
+    def test_unit_contract_ci_tools_install_virtiofs_and_qemu_runtime_tools(self):
+        packages = dependencies.package_names("apt", "ci-tools")
+        self.assertIn("virtiofsd", packages)
+        self.assertIn("qemu-system-x86", packages)
+        qemu = next(item for item in dependencies.REQUIREMENTS["ci-tools"]
+                    if item.executable == "/usr/bin/qemu-system-x86_64")
+        self.assertIn(("apt", "qemu-system-x86"), qemu.packages)
+
+    def test_production_scope_declares_fixed_profile_bootstrap_utilities(self):
+        by_path = {item.executable: item for item in dependencies.REQUIREMENTS["production"]
+                   if item.executable is not None}
+        self.assertIn("/usr/bin/openssl", by_path)
+        self.assertIn("/usr/bin/install", by_path)
+        self.assertIn("/usr/bin/tar", by_path)
+        self.assertIn(("apt", "openssl"), by_path["/usr/bin/openssl"].packages)
+        self.assertIn(("apt", "coreutils"), by_path["/usr/bin/install"].packages)
+        self.assertIn(("apt", "tar"), by_path["/usr/bin/tar"].packages)
+
+    def test_libguestfs_is_available_only_in_profile_update_scope(self):
+        guestfs_scopes = {
+            scope for scope, requirements in dependencies.REQUIREMENTS.items()
+            if any(item.module == "guestfs" for item in requirements)
+        }
+        self.assertEqual(guestfs_scopes, {"profile-update"})
+        guestfs = next(item for item in dependencies.REQUIREMENTS["profile-update"]
+                       if item.module == "guestfs")
+        self.assertEqual(dict(guestfs.packages), {
+            "apt": "python3-guestfs", "pacman": "python-libguestfs",
+        })
+        self.assertIn("python3-guestfs", dependencies.package_names("apt", "profile-update"))
+        self.assertIn("python-libguestfs", dependencies.package_names("pacman", "profile-update"))
+        for scope in ("production", "acceptance", "system-install", "ci", "ci-tools"):
+            with self.subTest(scope=scope):
+                self.assertNotIn("python3-guestfs", dependencies.package_names("apt", scope))
+
+    def test_profile_update_dependency_scope_is_publicly_selectable(self):
+        args = owner_cli.parser().parse_args(
+            ["--prepare-dependencies", "profile-update"])
+        self.assertEqual(args.prepare_dependencies, "profile-update")
+
+    def test_production_workspace_path_has_no_host_mapping_helper_dependency(self):
+        for profile, requirements in dependencies.REQUIREMENTS.items():
+            with self.subTest(profile=profile):
+                self.assertFalse(any(
+                    requirement.name == "user namespace ID mapping helpers"
+                    or requirement.capability == "uidmap"
+                    or any(package == "uidmap" for _backend, package in requirement.packages)
+                    for requirement in requirements))
+
     def test_kvm_capability_does_not_depend_on_sg_invokers_group_list(self):
         requirement = dependencies.Requirement("KVM", capability="kvm")
         device = type("Device", (), {
@@ -234,7 +283,7 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_apt_preview_reports_exact_install_versions(self):
         with mock.patch.object(dependencies, "_run", return_value=subprocess.CompletedProcess(
-                [], 0, "Inst curl (8.1.2-1 Ubuntu:24.04/noble-updates)\n")):
+                [], 0, "Inst curl (8.1.2-1 Ubuntu:26.04/resolute-updates)\n")):
             self.assertEqual(dependencies._apt_plan(["curl"]), ("curl=8.1.2-1",))
 
     def test_pacman_mapping_and_preview_reject_conflict_or_installed_target(self):
@@ -311,7 +360,7 @@ class HostDependencyTests(unittest.TestCase):
             dependencies.ensure("production", interactive=True)
 
     def test_both_backend_maps_and_ci_specific_sg_boundary(self):
-        for scope in ("production", "acceptance", "system-install"):
+        for scope in ("production", "profile-update", "acceptance", "system-install"):
             for requirement in dependencies.REQUIREMENTS[scope]:
                 if requirement.executable or requirement.module:
                     self.assertTrue({"apt", "pacman"}.issubset(dict(requirement.packages)), requirement.name)
@@ -322,7 +371,9 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_owner_verify_stays_read_only_and_accept_keeps_independent_lifecycle_gate(self):
         source = (ROOT / "tools/vm-owner-acceptance").read_text()
-        verify_branch = source.split('if args.system_vm not in ("verify", "accept"):', 1)[1].split("current_gate = \"candidate\"", 1)[0]
+        verify_branch = source.split(
+            'if args.system_vm not in ("verify", "accept", "workspace-accept"):', 1
+        )[1].split('current_gate = "candidate"', 1)[0]
         self.assertNotIn("ensure(\"acceptance\")", verify_branch)
         self.assertIn("if args.system_vm == \"accept\":", source)
         self.assertIn("--approve-system-vm-lifecycle", source)
@@ -331,8 +382,10 @@ class HostDependencyTests(unittest.TestCase):
     def test_vm_dispatcher_is_thin_and_preserves_docker_commands(self):
         source = (ROOT / "lab").read_text()
         self.assertIn('vm)', source)
+        self.assertIn('GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1', source)
         self.assertIn('dependency_scope=production', source)
         self.assertIn('dependency_scope=acceptance', source)
+        self.assertIn('[[ "$vm_operation" != update ]] || dependency_scope=profile-update', source)
         self.assertIn('exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm', source)
         self.assertIn('setup)', source)
         self.assertIn('dc --profile setup', source)

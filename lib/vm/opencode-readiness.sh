@@ -26,7 +26,7 @@ run_version() {
     >"$output_file" 2>"$error_file")
 }
 version_is_pinned() {
-  [ "$(cat "$1")" = 'opencode v2.2.5' ]
+  [ "$(cat "$1")" = '@EXPECTED_OPENCODE_EXECUTABLE_OUTPUT@' ]
 }
 failure_class() {
   result=$1
@@ -74,7 +74,7 @@ fi
 # the separate synthetic credential-store integration below.
 if run_version "$diagnostic_dir/protected.out" "$diagnostic_dir/protected.err" \
     /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin \
-    TERM=xterm-256color LANG=C.UTF-8 TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux \
+    TERM=xterm-256color LANG=C.UTF-8 \
     XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/etc \
     OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 \
     HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 \
@@ -132,7 +132,7 @@ elif [ -s "$diagnostic_dir/dependencies" ] \
 elif command -v ldd >/dev/null 2>&1; then
   runtime_dependencies=check-failed
 fi
-printf 'KVM_M2_READINESS_FAIL check=%s expected=opencode-v2.2.5 ambient_exit=%s ambient_class=%s protected_exit=%s protected_class=%s uid=%s home=%s home_mode_uid_gid=%s arch=%s binary_target=%s binary_format=%s binary_mode_uid_gid_size=%s package_version=%s runtime_dependencies=%s\n' \
+printf 'KVM_M2_READINESS_FAIL check=%s expected=opencode-v@SUPPORTED_OPENCODE_VERSION@ ambient_exit=%s ambient_class=%s protected_exit=%s protected_class=%s uid=%s home=%s home_mode_uid_gid=%s arch=%s binary_target=%s binary_format=%s binary_mode_uid_gid_size=%s package_version=%s runtime_dependencies=%s\n' \
   "$failure_check" "$ambient_status" "$ambient_class" "$protected_status" "$protected_class" \
   "$(id -u)" "$home_value" "$home_stat" "$(uname -m 2>/dev/null || printf unknown)" "$target_safe" \
   "$binary_format" "$binary_stat" "$package_version" "$runtime_dependencies"

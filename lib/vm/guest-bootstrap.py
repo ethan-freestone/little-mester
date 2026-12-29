@@ -6,6 +6,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -30,8 +31,21 @@ NPM_INSTALL_ROOT = "/usr/local/lib/node_modules"
 NPM_BIN_DIR = "/usr/local/bin"
 NPM_PREFIX = "/usr/local"
 NPM_GUEST_HELPER = "/usr/local/libexec/mester-vm-guest-bootstrap.py"
+CLOUD_INIT_STATUS_HELPER = "/usr/local/libexec/mester-vm-cloud-init-status.py"
+HOST_METRICS_CONTRACT_HELPER = "/usr/local/libexec/mester-vm-host-metrics-contract.py"
 OPENCODE_PACKAGE_JSON = pathlib.Path(
     "/usr/local/lib/node_modules/@opencode/cli/package.json")
+
+
+def _opencode_version_policy():
+    """Load host-side version policy only while rendering provisioning data."""
+    path = pathlib.Path(__file__).with_name("opencode-version.py")
+    spec = importlib.util.spec_from_file_location("guest_bootstrap_opencode_version", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("supported OpenCode version policy is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class NpmBootstrapError(RuntimeError):
@@ -499,14 +513,49 @@ export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128
 export http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128
 @WORKSPACE@
 apt-get update
-apt-get install -y ca-certificates curl uidmap dbus-user-session slirp4netns fuse-overlayfs kmod iptables
+# Resolute build-essential requires the uutils provider. That provider also
+# installs GNU coreutils as gnu-coreutils, but owns /usr/bin/timeout with a
+# uutils symlink; divert only that leaf so the service contract stays GNU.
+apt-get install -y ca-certificates coreutils coreutils-from-uutils curl uidmap dbus-user-session slirp4netns fuse-overlayfs kmod iptables
+expected_timeout_diversion='local diversion of /usr/bin/timeout to /usr/bin/timeout.uutils'
+timeout_diversion="$(dpkg-divert --list /usr/bin/timeout)"
+if [[ "$timeout_diversion" == "$expected_timeout_diversion" ]]; then
+  [[ -L /usr/bin/timeout.uutils && "$(readlink /usr/bin/timeout.uutils)" == '../lib/cargo/bin/coreutils/timeout' ]] \
+    || { echo 'the existing uutils timeout diversion is not the expected package link' >&2; exit 1; }
+  [[ -L /usr/bin/timeout && "$(readlink /usr/bin/timeout)" == 'gnutimeout' ]] \
+    || { echo 'the existing GNU timeout selection is not the expected package link' >&2; exit 1; }
+elif [[ -z "$timeout_diversion" ]]; then
+  [[ -L /usr/bin/timeout && "$(readlink /usr/bin/timeout)" == '../lib/cargo/bin/coreutils/timeout' ]] \
+    || { echo 'the installed uutils timeout path differs from the Resolute package contract' >&2; exit 1; }
+  dpkg-divert --local --add --rename --divert /usr/bin/timeout.uutils /usr/bin/timeout
+  [[ -L /usr/bin/timeout.uutils && "$(readlink /usr/bin/timeout.uutils)" == '../lib/cargo/bin/coreutils/timeout' \
+     && ! -e /usr/bin/timeout && ! -L /usr/bin/timeout ]] \
+    || { echo 'the uutils timeout path could not be safely diverted' >&2; exit 1; }
+  ln -s gnutimeout /usr/bin/timeout
+else
+  echo 'the existing timeout diversion is not the approved GNU selection' >&2
+  exit 1
+fi
+[[ "$(dpkg-query -W -f='${Status}' coreutils-from-uutils)" == 'install ok installed' \
+   && "$(dpkg-query -W -f='${Status}' gnu-coreutils)" == 'install ok installed' \
+   && "$(dpkg-query -S /usr/bin/gnutimeout)" == 'gnu-coreutils: /usr/bin/gnutimeout' \
+   && "$(readlink -f /usr/bin/timeout)" == '/usr/bin/gnutimeout' ]] \
+  || { echo 'GNU timeout package ownership or path verification failed' >&2; exit 1; }
+timeout_version="$(LC_ALL=C /usr/bin/timeout --version)"
+timeout_version_first_line="${timeout_version%%$'\n'*}"
+[[ "$timeout_version_first_line" =~ ^timeout\ \(GNU\ coreutils\)\ [0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
+  || { echo 'the provisioned /usr/bin/timeout is not GNU coreutils' >&2; exit 1; }
 apt-get install -y --no-install-recommends nodejs libnode-dev build-essential
 python3 -I @NPM_BOOTSTRAP@ install-npm
 modprobe nf_tables
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 chmod 0644 /etc/apt/keyrings/docker.asc
-echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' > /etc/apt/sources.list.d/docker.list
+. /etc/os-release
+guest_codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+[[ "$ID" == ubuntu && "$VERSION_ID" == 26.04 && "$guest_codename" == resolute ]] \
+  || { echo 'guest image is not Ubuntu 26.04 Resolute' >&2; exit 1; }
+printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$guest_codename" > /etc/apt/sources.list.d/docker.list
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 0755 /usr/sbin/policy-rc.d
 apt-get update
@@ -534,18 +583,29 @@ runuser -u mester -- env HOME=/home/mester python3 -I @HELPER@ verify-write
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus systemctl --user daemon-reload
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus dockerd-rootless-setuptool.sh install
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus systemctl --user enable --now docker
-npm install --global @opencode/cli@2.2.5
+verify_opencode_artifact() {
+  local package_spec=$1 expected_sri=$2 actual_sri
+  actual_sri="$(npm view "$package_spec" dist.integrity 2>/dev/null)" \
+    || { echo 'OpenCode artifact metadata could not be verified' >&2; exit 1; }
+  [[ "$actual_sri" == "$expected_sri" ]] \
+    || { echo 'OpenCode artifact integrity does not match the reviewed release' >&2; exit 1; }
+}
+verify_opencode_artifact '@OPENCODE_PACKAGE_SPEC@' '@OPENCODE_PACKAGE_SRI@'
+verify_opencode_artifact '@OPENCODE_LINUX_X64_SPEC@' '@OPENCODE_LINUX_X64_SRI@'
+verify_opencode_artifact '@OPENCODE_LINUX_X64_BASELINE_SPEC@' '@OPENCODE_LINUX_X64_BASELINE_SRI@'
+npm install --global @OPENCODE_PACKAGE_SPEC@
 # npm package metadata is data; normalize only a verified root-owned regular file.
 python3 -I @NPM_BOOTSTRAP@ normalize-opencode-package-json
 command -v opencode
 chown root:root /usr/local/bin/opencode
 chmod 0755 /usr/local/bin/opencode
+test "$(/usr/local/bin/opencode --version)" = '@OPENCODE_EXPECTED_OUTPUT@'
 touch /var/lib/mester-v3-provisioned
 '''
 
 
 def _safe(name: str, uid: int, ssh_key: str, workspace: str, helper: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}", name):
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", name):
         raise ValueError("guest name is outside its fixed safe grammar")
     if type(uid) is not int or not 1 <= uid <= 999_999_999:
         raise ValueError("guest UID is outside its fixed safe range")
@@ -583,9 +643,22 @@ def provision_script(uid: int, workspace: str, helper: str) -> str:
         setup = "install -d -o mester -g mester -m 0750 /home/mester/workspace"
     else:
         raise ValueError("guest workspace kind is unsupported")
+    version_policy = _opencode_version_policy()
     return (_PROVISION.replace("@WORKSPACE@", setup)
             .replace("@UID@", str(uid)).replace("@HELPER@", helper)
-            .replace("@NPM_BOOTSTRAP@", NPM_GUEST_HELPER))
+            .replace("@NPM_BOOTSTRAP@", NPM_GUEST_HELPER)
+            .replace("@OPENCODE_PACKAGE_SPEC@", version_policy.PACKAGE_SPEC)
+            .replace("@OPENCODE_PACKAGE_SRI@", version_policy.PACKAGE_TARBALL_SRI)
+            .replace("@OPENCODE_LINUX_X64_SPEC@",
+                     f"@opencode/cli-linux-x64@{version_policy.SUPPORTED_VERSION}")
+            .replace("@OPENCODE_LINUX_X64_SRI@",
+                     version_policy.LINUX_X64_TARBALL_SRI)
+            .replace("@OPENCODE_LINUX_X64_BASELINE_SPEC@",
+                     f"@opencode/cli-linux-x64-baseline@{version_policy.SUPPORTED_VERSION}")
+            .replace("@OPENCODE_LINUX_X64_BASELINE_SRI@",
+                     version_policy.LINUX_X64_BASELINE_TARBALL_SRI)
+            .replace("@OPENCODE_EXPECTED_OUTPUT@",
+                     version_policy.EXPECTED_EXECUTABLE_OUTPUT))
 
 
 def bootstrap_payload() -> str:
@@ -595,6 +668,36 @@ def bootstrap_payload() -> str:
             or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
         raise ValueError("guest npm bootstrap source is not a protected regular file")
     return base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def cloud_init_status_payload() -> str:
+    """Return the exact protected shared cloud-init readiness CLI bytes."""
+    path = pathlib.Path(__file__).with_name("cloud-init-status.py")
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.getuid())
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or info.st_size > 64 * 1024):
+        raise ValueError("cloud-init status CLI is not a protected bounded regular file")
+    payload = path.read_bytes()
+    if len(payload) != info.st_size:
+        raise ValueError("cloud-init status CLI changed while it was read")
+    return base64.b64encode(payload).decode("ascii")
+
+
+def host_metrics_contract_payload() -> str:
+    """Return the exact protected guest host-metrics contract CLI bytes."""
+    path = pathlib.Path(__file__).with_name("host-metrics-contract.py")
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.getuid())
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or info.st_size > 64 * 1024):
+        raise ValueError("host metrics contract CLI is not a protected bounded regular file")
+    payload = path.read_bytes()
+    if len(payload) != info.st_size:
+        raise ValueError("host metrics contract CLI changed while it was read")
+    return base64.b64encode(payload).decode("ascii")
 
 
 def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helper: str) -> dict:
@@ -620,6 +723,10 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
              "content": 'Acquire::http::Proxy "http://10.0.2.100:3128";\nAcquire::https::Proxy "http://10.0.2.100:3128";\n'},
             {"path": NPM_GUEST_HELPER, "owner": "root:root", "permissions": "0755",
              "encoding": "b64", "content": bootstrap_payload()},
+            {"path": CLOUD_INIT_STATUS_HELPER, "owner": "root:root", "permissions": "0644",
+             "encoding": "b64", "content": cloud_init_status_payload()},
+            {"path": HOST_METRICS_CONTRACT_HELPER, "owner": "root:root", "permissions": "0555",
+             "encoding": "b64", "content": host_metrics_contract_payload()},
             {"path": "/usr/local/sbin/mester-v3-provision", "owner": "root:root", "permissions": "0750",
              "content": provision_script(uid, workspace, helper)},
             {"path": helper, "owner": "root:root", "permissions": "0644", "encoding": "b64", "content": helper_payload()},
@@ -631,6 +738,7 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
 def build_legacy_parent_base(*, name: str, uid: int, ssh_key: str) -> dict:
     """Preserve the established parent base while sharing cloud-init assembly."""
     _safe(name, uid, ssh_key, "disk", "/usr/local/libexec/lm-guest-user-dirs.py")
+    version_policy = _opencode_version_policy()
     return {
         "hostname": name, "ssh_pwauth": False, "disable_root": True,
         "ssh_deletekeys": False,
@@ -639,11 +747,17 @@ def build_legacy_parent_base(*, name: str, uid: int, ssh_key: str) -> dict:
                    "groups": ["users"], "shell": "/bin/bash", "lock_passwd": True,
                    "ssh_authorized_keys": [ssh_key]}],
         "groups": ["mester"], "write_files": [],
-        "packages": ["tmux", "nodejs", "npm"],
+        "packages": ["nodejs", "npm"],
         "runcmd": [["bash", "-lc", "install -d -o mester -g mester -m 0750 /home/mester/workspace && "
                     "/usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 && "
-                    "npm install --global @opencode/cli@2.2.5 && "
-                    "test \"$(opencode --version)\" = 'opencode v2.2.5' && "
+                    f"test \"$(npm view {version_policy.PACKAGE_SPEC} dist.integrity)\" = "
+                    f"'{version_policy.PACKAGE_TARBALL_SRI}' && "
+                    f"test \"$(npm view @opencode/cli-linux-x64@{version_policy.SUPPORTED_VERSION} dist.integrity)\" = "
+                    f"'{version_policy.LINUX_X64_TARBALL_SRI}' && "
+                    f"test \"$(npm view @opencode/cli-linux-x64-baseline@{version_policy.SUPPORTED_VERSION} dist.integrity)\" = "
+                    f"'{version_policy.LINUX_X64_BASELINE_TARBALL_SRI}' && "
+                    f"npm install --global {version_policy.PACKAGE_SPEC} && "
+                    f"test \"$(opencode --version)\" = '{version_policy.EXPECTED_EXECUTABLE_OUTPUT}' && "
                     "chown root:root /usr/local/bin/opencode && chmod 0755 /usr/local/bin/opencode && "
                     "systemctl restart ssh"]],
     }
@@ -694,6 +808,16 @@ write_files:
     permissions: '0755'
     encoding: b64
     content: {bootstrap_payload()}
+  - path: {CLOUD_INIT_STATUS_HELPER}
+    owner: root:root
+    permissions: '0644'
+    encoding: b64
+    content: {cloud_init_status_payload()}
+  - path: {HOST_METRICS_CONTRACT_HELPER}
+    owner: root:root
+    permissions: '0555'
+    encoding: b64
+    content: {host_metrics_contract_payload()}
   - path: /usr/local/sbin/mester-v3-provision
     owner: root:root
     permissions: '0750'

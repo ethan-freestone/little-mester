@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """REAL_PROCESS tests for terminal-independent supervisor lock handoff."""
 
+import ast
 import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -13,6 +15,7 @@ import pty
 import pwd
 import select
 import signal
+import shlex
 import shutil
 import socket
 import stat
@@ -28,29 +31,111 @@ from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+VERSION_SPEC = importlib.util.spec_from_file_location(
+    "parent_supervisor_opencode_version", ROOT / "lib/vm/opencode-version.py")
+opencode_version = importlib.util.module_from_spec(VERSION_SPEC)
+VERSION_SPEC.loader.exec_module(opencode_version)
 PROTECTED_FIXTURE_ROOT = pathlib.Path(
     os.environ.get("LM_PROTECTED_FIXTURE_ROOT", "/usr/local"))
 SPEC = importlib.util.spec_from_file_location("parent_state", ROOT / "lib/vm/parent-state.py")
 parent_state = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parent_state)
+STATUS_SPEC = importlib.util.spec_from_file_location(
+    "cloud_init_status", ROOT / "lib/vm/cloud-init-status.py")
+cloud_init_status = importlib.util.module_from_spec(STATUS_SPEC)
+STATUS_SPEC.loader.exec_module(cloud_init_status)
 SUPERVISOR = ROOT / "lib/vm/parent-supervisor.py"
 SUPERVISOR_SPEC = importlib.util.spec_from_file_location("parent_supervisor", SUPERVISOR)
 parent_supervisor = importlib.util.module_from_spec(SUPERVISOR_SPEC)
 SUPERVISOR_SPEC.loader.exec_module(parent_supervisor)
+POLICY_SPEC = importlib.util.spec_from_file_location(
+    "parent_supervisor_executable_policy", ROOT / "lib/vm/executable-policy.py")
+executable_policy = importlib.util.module_from_spec(POLICY_SPEC)
+POLICY_SPEC.loader.exec_module(executable_policy)
 
 
 class SupervisorHandoffTests(unittest.TestCase):
     def test_fixed_live_inspection_command_is_shell_roundtrippable_and_read_only(self):
-        import shlex
+        command = parent_state.PARENT_INSPECT_COMMAND
+        self.assertIn(parent_state.PARENT_GUEST_PROBE_HELPER, command)
+        self.assertIn(parent_state.PARENT_GUEST_PROBE_SHA256, command)
+        self.assertEqual(
+            parent_state._parent_guest_probe_arguments(command, "inspect"), [])
+        self.assertNotIn("python3 -I -c", command)
+        self.assertNotIn("base64", command)
+        self.assertNotIn("exec(", command)
+        guest_source = (ROOT / "lib/vm/parent-guest-probes.py").read_text()
+        self.assertIn("os.O_NOFOLLOW", guest_source)
+        self.assertIn("/usr/local/libexec/lm-opencode-auth", guest_source)
+        self.assertNotIn("subprocess.run", guest_source.split("def inspect_guest", 1)[1]
+                         .split("def _open_workspace", 1)[0])
 
-        argv = shlex.split(parent_state.PARENT_INSPECT_COMMAND)
-        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
-        compile(argv[3], "<fixed-guest-inspection>", "exec")
-        source = base64.b64decode(argv[3].split("'", 2)[1]).decode()
-        compile(source, "<decoded-fixed-guest-inspection>", "exec")
-        self.assertIn("os.O_NOFOLLOW", source)
-        self.assertNotIn("subprocess", source)
-        self.assertIn("/usr/local/libexec/lm-opencode-auth", source)
+    def test_parent_ready_command_calls_the_protected_guest_status_cli(self):
+        command = parent_state.PARENT_READY_COMMAND
+        helper = "/usr/local/libexec/mester-vm-cloud-init-status.py"
+        self.assertIn("/usr/bin/stat --format='%u:%g:%a:%h:%F'", command)
+        self.assertIn("0:0:644:1:regular file", command)
+        self.assertLess(command.index("/usr/bin/sha256sum -c -"),
+                        command.index(f"/usr/bin/python3 -I {helper} parent-ready"))
+        self.assertIn("sha256sum -c", parent_state.PARENT_READY_COMMAND)
+        self.assertNotIn("python3 -I -c", command)
+        self.assertNotIn("base64", command)
+
+        class FakeStatusProcess:
+            def __init__(self, return_code, output):
+                self.return_code = return_code
+                self.stdout = tempfile.TemporaryFile()
+                self.stdout.write(output)
+                self.stdout.seek(0)
+
+            def wait(self, timeout=None):
+                return self.return_code
+
+            def poll(self):
+                return self.return_code
+
+            def kill(self):
+                raise AssertionError("completed synthetic cloud-init process was killed")
+
+        def run_cli(return_code, output, mode="parent-ready"):
+            process = FakeStatusProcess(return_code, output)
+            stdout = io.StringIO()
+            try:
+                with (mock.patch.object(cloud_init_status.subprocess, "Popen",
+                                        return_value=process) as popen,
+                      contextlib.redirect_stdout(stdout)):
+                    status = cloud_init_status.main([mode])
+                return status, stdout.getvalue(), popen.call_args.args[0]
+            finally:
+                process.stdout.close()
+
+        clean_done = json.dumps({
+            "status": "done", "extended_status": "done", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        running = json.dumps({
+            "status": "running", "extended_status": "running", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        degraded = json.dumps({
+            "status": "done", "extended_status": "degraded done", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        failed = json.dumps({
+            "status": "done", "extended_status": "done", "errors": ["private"],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        for output in (clean_done, running, degraded, failed):
+            with self.subTest(parent_output=output[:30]):
+                status, emitted, command = run_cli(0, output)
+                self.assertEqual(status, 0 if output == clean_done else 41)
+                self.assertEqual(emitted, "")
+                self.assertEqual(command, ["/usr/bin/cloud-init", "status", "--format=json"])
+        self.assertEqual(run_cli(2, clean_done)[0], 41)
+        wait_status, wait_output, wait_command = run_cli(0, running, mode="wait")
+        self.assertEqual((wait_status, wait_output), (10, "CLOUD_INIT_RUNNING\n"))
+        self.assertEqual(wait_command, [
+            "/usr/bin/cloud-init", "status", "--wait", "--format=json"])
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -85,6 +170,10 @@ class SupervisorHandoffTests(unittest.TestCase):
         self.assertNotIn("/usr/local/bin/opencode --version",
                          parent_state._SESSION_CONTRACT.readiness_checks(include_opencode=False))
         helper = (ROOT / "lib/vm/opencode-readiness.sh").read_text()
+        helper = (helper.replace("@EXPECTED_OPENCODE_EXECUTABLE_OUTPUT@",
+                                 opencode_version.EXPECTED_EXECUTABLE_OUTPUT)
+                        .replace("@SUPPORTED_OPENCODE_VERSION@",
+                                 opencode_version.SUPPORTED_VERSION))
         self.assertEqual(subprocess.run(["/bin/sh", "-n"], input=helper.encode(),
                                         check=False).returncode, 0)
         with tempfile.TemporaryDirectory() as directory:
@@ -94,7 +183,9 @@ class SupervisorHandoffTests(unittest.TestCase):
             package = root / "node_modules/@opencode/cli"
             binary = package / "bin/opencode.exe"
             binary.parent.mkdir(parents=True)
-            (package / "package.json").write_text('{"name":"@opencode/cli","version":"2.2.5"}')
+            (package / "package.json").write_text(
+                json.dumps({"name": "@opencode/cli",
+                            "version": opencode_version.SUPPORTED_VERSION}))
             fake_opencode = root / "bin/opencode"
             fake_opencode.parent.mkdir()
             fake_opencode.symlink_to(binary)
@@ -120,7 +211,8 @@ class SupervisorHandoffTests(unittest.TestCase):
                                       check=False)
 
             env_fallback = invoke(
-                "#!/bin/sh\nif [ \"${MODE:-}\" = ambient-fail ]; then echo private-output >&2; exit 9; fi\nprintf '%s\\n' 'opencode v2.2.5'\n",
+                "#!/bin/sh\nif [ \"${MODE:-}\" = ambient-fail ]; then echo private-output >&2; exit 9; fi\nprintf '%s\\n' '"
+                + opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'\n",
                 {"MODE": "ambient-fail"})
             self.assertEqual(env_fallback.returncode, 0, env_fallback.stderr)
             self.assertIn("ambient_class=process-exit protected_version=pass", env_fallback.stdout)
@@ -130,7 +222,8 @@ class SupervisorHandoffTests(unittest.TestCase):
             self.assertEqual(wrong_version.returncode, 44)
             self.assertIn("check=opencode-version", wrong_version.stdout)
             self.assertIn("ambient_class=version-mismatch", wrong_version.stdout)
-            self.assertIn("package_version=2.2.5", wrong_version.stdout)
+            self.assertIn("package_version=" + opencode_version.SUPPORTED_VERSION,
+                          wrong_version.stdout)
             self.assertNotIn("v9.9.9", wrong_version.stdout)
 
             missing_interpreter = invoke("#!/missing/opencode-interpreter\n")
@@ -154,7 +247,9 @@ class SupervisorHandoffTests(unittest.TestCase):
             self.assertEqual(timed_out.returncode, 44)
             self.assertIn("ambient_class=timeout", timed_out.stdout)
 
-            correct_version = invoke("#!/bin/sh\nprintf '%s\\n' 'opencode v2.2.5'\n")
+            correct_version = invoke(
+                "#!/bin/sh\nprintf '%s\\n' '" +
+                opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'\n")
             self.assertEqual(correct_version.returncode, 0, correct_version.stderr)
 
     def cleanup_gated_child(self, role, transition=None):
@@ -302,9 +397,11 @@ class SupervisorHandoffTests(unittest.TestCase):
                     server.wait(timeout=2)
 
     def test_production_ssh_plan_works_with_openssh_descriptor_closing(self):
+        ssh = shutil.which("ssh")
         sshd = shutil.which("sshd")
         keygen = shutil.which("ssh-keygen")
-        if not sshd or not keygen:
+        if (not ssh or not sshd or not keygen
+                or not pathlib.Path("/usr/bin/ssh").is_file()):
             self.skipTest("local OpenSSH tools unavailable")
         root = pathlib.Path(self.temp.name) / "production-ssh-fd"
         root.mkdir(mode=0o700)
@@ -312,6 +409,15 @@ class SupervisorHandoffTests(unittest.TestCase):
         for key in (control_key, host_key, substitute_key):
             subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+        force_script = root / "force-readiness-command.py"
+        force_script.write_text(
+            "import os, sys\n"
+            f"if os.environ.get('SSH_ORIGINAL_COMMAND') != {parent_state.PARENT_READY_COMMAND!r}:\n"
+            "    raise SystemExit(1)\n"
+            "sys.stderr.write('LM_PARENT_READINESS_FIXTURE_OK\\n')\n",
+            encoding="utf-8")
+        force_script.chmod(0o600)
 
         # Populate the same protected parent files validated by parent_ssh_plan().
         assets = {
@@ -349,31 +455,74 @@ class SupervisorHandoffTests(unittest.TestCase):
         authorized_keys.write_bytes(assets["id_vm_control.pub"])
         authorized_keys.chmod(0o600)
         config = root / "sshd_config"
-        config.write_text(
-            f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\n"
-            f"PidFile {root / 'sshd.pid'}\nAuthorizedKeysFile {authorized_keys}\n"
-            "StrictModes no\nUsePAM no\nPasswordAuthentication no\n"
-            "KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
-            f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}\n"
-            f"AllowUsers {pwd.getpwuid(os.getuid()).pw_name}\nUseDNS no\nLogLevel QUIET\n")
-        config.chmod(0o600)
-        if subprocess.run([sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=5, check=False).returncode:
+        username = pwd.getpwuid(os.getuid()).pw_name
+        force_command = (f"{shlex.quote(sys.executable)} -I "
+                         f"{shlex.quote(str(force_script))}")
+
+        def write_config(server_host_key, *, force_readiness):
+            lines = [
+                f"Port {port}", "ListenAddress 127.0.0.1", f"HostKey {server_host_key}",
+                f"PidFile {root / 'sshd.pid'}", f"AuthorizedKeysFile {authorized_keys}",
+                "StrictModes no", "UsePAM no", "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no", "PubkeyAuthentication yes",
+                "AuthenticationMethods publickey",
+                f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}",
+                f"AllowUsers {username}", "UseDNS no", "LogLevel QUIET",
+            ]
+            if force_readiness:
+                lines.append(f"ForceCommand {force_command}")
+            config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            config.chmod(0o600)
+
+        write_config(host_key, force_readiness=True)
+        checked = subprocess.run([sshd, "-t", "-f", str(config)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=5, check=False)
+        if checked.returncode:
             self.skipTest("local sshd cannot validate isolated test configuration")
-        server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+
+        server = None
         supervisor = None
-        try:
+
+        def stop_server():
+            nonlocal server
+            if server is None:
+                return
+            try:
+                os.killpg(server.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(server.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                server.wait(timeout=3)
+            server = None
+
+        def start_server(server_host_key, *, force_readiness):
+            nonlocal server
+            stop_server()
+            write_config(server_host_key, force_readiness=force_readiness)
+            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, close_fds=True,
+                                      start_new_session=True)
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
+            while time.monotonic() < deadline:
+                if server.poll() is not None:
+                    self.fail(f"isolated test sshd exited during startup ({server.returncode})")
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
+                        return
                 except OSError:
                     time.sleep(0.02)
-            else:
-                self.skipTest("isolated test sshd did not become ready")
+            self.fail("isolated test sshd did not become ready")
+
+        try:
+            start_server(host_key, force_readiness=True)
             fd = parent_state._open_directory_chain(create=False, home_override=self.home)
             try:
                 parent_supervisor._write_ssh_connection(
@@ -402,7 +551,8 @@ class SupervisorHandoffTests(unittest.TestCase):
                     home=self.home, remote_command=parent_state.PARENT_INSPECT_COMMAND, tty=False)
             try:
                 self.assertEqual(inspect_argv[-1], parent_state.PARENT_INSPECT_COMMAND)
-                self.assertIn("base64.b64decode", inspect_argv[-1])
+                self.assertIn(parent_state.PARENT_GUEST_PROBE_HELPER, inspect_argv[-1])
+                self.assertNotIn("base64", inspect_argv[-1])
             finally:
                 for descriptor in inspect_descriptors:
                     os.close(descriptor)
@@ -413,57 +563,42 @@ class SupervisorHandoffTests(unittest.TestCase):
                     remote_command=parent_state.PARENT_READY_COMMAND, tty=False)
             try:
                 # The local sshd account is the test runner; production remains mester.
-                argv[argv.index("mester@127.0.0.1")] = (
-                    f"{pwd.getpwuid(os.getuid()).pw_name}@127.0.0.1")
+                argv[argv.index("mester@127.0.0.1")] = f"{username}@127.0.0.1"
+                self.assertEqual(argv[-1], parent_state.PARENT_READY_COMMAND)
                 # Use the production argv and retained descriptor lifetime, not normal paths.
                 result = parent_supervisor._run_bounded_ssh_attempt(argv, descriptors, timeout_seconds=5)
-                # 43 is the fixture's expected guest-side missing-launcher check;
-                # reaching it proves the pinned SSH handshake and authentication passed.
-                self.assertEqual(result[0], 43, result[1].decode("utf-8", "replace"))
+                self.assertEqual(result[0], 0, result[1].decode("utf-8", "replace"))
                 self.assertFalse(result[2])
+                self.assertIn(b"LM_PARENT_READINESS_FIXTURE_OK", result[1])
 
-                # Keep the trusted parent pin unchanged and substitute the endpoint key.
-                server.terminate()
-                server.wait(timeout=2)
-                config.write_text(config.read_text().replace(f"HostKey {host_key}\n",
-                                                              f"HostKey {substitute_key}\n"))
-                server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, close_fds=True,
-                                          start_new_session=True)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and server.poll() is None:
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                            break
-                    except OSError:
-                        time.sleep(0.02)
-                else:
-                    self.fail("substituted test sshd did not become ready")
-                rejected = parent_supervisor._run_bounded_ssh_attempt(argv, descriptors, timeout_seconds=5)
-                self.assertEqual(rejected[0], 255)
-                self.assertIn(b"Host key verification failed", rejected[1])
+                # The trusted host is unchanged, but the server authorizes a different client key.
+                authorized_keys.write_bytes(substitute_key.with_suffix(".pub").read_bytes())
+                authorized_keys.chmod(0o600)
+                auth_rejected = parent_supervisor._run_bounded_ssh_attempt(
+                    argv, descriptors, timeout_seconds=5)
+                self.assertEqual(auth_rejected[0], 255)
+                self.assertFalse(auth_rejected[2])
+                self.assertIn(b"Permission denied", auth_rejected[1])
+                self.assertIn(b"publickey", auth_rejected[1])
+                self.assertNotIn(b"LM_PARENT_READINESS_FIXTURE_OK", auth_rejected[1])
+                authorized_keys.write_bytes(assets["id_vm_control.pub"])
+                authorized_keys.chmod(0o600)
+
+                # Keep the authorized client key and substitute only the pinned server key.
+                start_server(substitute_key, force_readiness=True)
+                host_rejected = parent_supervisor._run_bounded_ssh_attempt(
+                    argv, descriptors, timeout_seconds=5)
+                self.assertEqual(host_rejected[0], 255)
+                self.assertFalse(host_rejected[2])
+                self.assertIn(b"Host key verification failed", host_rejected[1])
+                self.assertNotIn(b"LM_PARENT_READINESS_FIXTURE_OK", host_rejected[1])
+
+                # Restore both sides of authenticated transport and remove the fixture
+                # command before testing the real interactive shell round-trip.
+                start_server(host_key, force_readiness=False)
             finally:
                 for descriptor in descriptors:
                     os.close(descriptor)
-
-            server.terminate()
-            server.wait(timeout=2)
-            config.write_text(config.read_text().replace(f"HostKey {substitute_key}\n",
-                                                          f"HostKey {host_key}\n"))
-            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, close_fds=True,
-                                      start_new_session=True)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    time.sleep(0.02)
-            else:
-                self.fail("restored test sshd did not become ready")
 
             # Exercise a complete shell command round-trip over the exact production
             # pinned SSH plan/runner under a real controlling PTY.  The command text
@@ -579,29 +714,13 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
             with self.assertRaises(ProcessLookupError):
                 os.kill(ssh_pid, 0)
 
-            server.terminate()
-            server.wait(timeout=2)
-            config.write_text(config.read_text().replace(f"HostKey {host_key}\n",
-                                                          f"HostKey {substitute_key}\n"))
-            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, close_fds=True,
-                                      start_new_session=True)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    time.sleep(0.02)
-            else:
-                self.fail("substituted interactive test sshd did not become ready")
+            start_server(substitute_key, force_readiness=False)
             with mock.patch.object(parent_state, "_recorded_process_status", return_value="MATCH"):
                 untrusted_interactive, untrusted_fds = parent_state.parent_ssh_plan(
                     home=self.home, attach_opencode=True)
             try:
                 untrusted_interactive[untrusted_interactive.index("mester@127.0.0.1")] = (
-                    f"{pwd.getpwuid(os.getuid()).pw_name}@127.0.0.1")
+                    f"{username}@127.0.0.1")
                 self.assertEqual(parent_state._run_interactive_ssh(untrusted_interactive), 255)
             finally:
                 for descriptor in untrusted_fds:
@@ -609,13 +728,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
         finally:
             if supervisor is not None:
                 self.cleanup_test_supervisor(supervisor)
-            if server.poll() is None:
-                server.terminate()
-                try:
-                    server.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait(timeout=2)
+            stop_server()
 
     def test_lab_vm_worker_uses_separate_script_fd_and_preserves_terminal_stdin(self):
         sudo = shutil.which("sudo")
@@ -643,39 +756,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
 
         with tempfile.TemporaryDirectory() as source_temp:
             source_root = pathlib.Path(source_temp)
-            fixture_files = [
-                "lab-vm",
-                "lib/vm/host-launcher.sh", "lib/vm/desktop-session-env.sh",
-                "lib/vm/cloud-init.sh", "lib/vm/proxy.py",
-                "lib/vm/bounded-log.py", "lib/vm/executable-policy.py",
-                "lib/vm/browser-auth-session.py", "lib/vm/callback-listener.py", "lib/vm/virtiofs-socket.py",
-                "lib/vm/guest-user-dirs.py", "lib/vm/guest-opencode-preferences.py",
-                "lib/vm/parent-session-contract.py", "lib/vm/parent-state.py",
-                "lib/vm/parent-launcher.py", "lib/vm/parent-gate.py",
-                "lib/vm/parent-supervisor.py", "lib/vm/parent-qemu.py",
-                "lib/vm/parent-provision.py", "lib/vm/system-vm.py",
-                "lib/vm/guest-compatibility.py", "lib/vm/code-update-transaction.py",
-                "lib/vm/system-vm-workspace.py",
-                "lib/vm/system-vm-metrics.py", "lib/vm/parent-metrics.py",
-                "lib/vm/parent-metrics-collect.py",
-                "lib/vm/system-acceptance.py", "lib/vm/host-dependencies.py", "lib/vm/guest-bootstrap.py",
-                "scripts/parent-readonly-safety-gate.py",
-                "tools/vm-owner-acceptance",
-                "tools/vm-system-install", "systemd/little-mester-vm.service",
-                "systemd/little-mester-vm-proxy.service", "systemd/little-mester-vm-workspace.service",
-                "systemd/little-mester-vm-metrics.service",
-                "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
-                "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
-                "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
-                "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf",
-                "sudoers/little-mester-vm",
-                "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-                "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-                "agent/opencode/plugins/host-metrics-tui/package.json",
-                "agent/opencode/plugins/host-metrics-tui/tui.tsx",
-                "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
-                "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
-            ]
+            fixture_files = ["lab-vm", *executable_policy.HOST_INSTALLATION_DEPENDENCIES]
             for relative in fixture_files:
                 destination = source_root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -683,6 +764,12 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                     shutil.copyfile(ROOT / relative, destination)
                     destination.chmod(0o755)
                 elif relative == "lib/vm/desktop-session-env.sh":
+                    shutil.copyfile(ROOT / relative, destination)
+                    destination.chmod(0o644)
+                elif relative == "lib/vm/cloud-init-status.py":
+                    shutil.copyfile(ROOT / relative, destination)
+                    destination.chmod(0o644)
+                elif relative == "lib/vm/executable-policy.py":
                     shutil.copyfile(ROOT / relative, destination)
                     destination.chmod(0o644)
                 elif relative == "lib/vm/parent-state.py":
@@ -1328,37 +1415,65 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 runner = protected["/usr/local/libexec/lm-opencode"]["content"]
                 auth_launcher = protected["/usr/local/libexec/lm-opencode-auth"]["content"]
                 guest_helper = protected["/usr/local/libexec/lm-guest-user-dirs.py"]["content"]
-                preferences_helper = protected["/usr/local/libexec/lm-guest-opencode-preferences.py"]["content"]
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", profile)
-                self.assertIn("little-mester-exit-confirm", profile)
-                self.assertIn("tmux new-session -A -s little-mester-opencode", launcher)
-                self.assertIn("XDG_CONFIG_HOME=/etc", runner)
+                self.assertIn("lm-opencode-cli-config.py", profile)
+                self.assertIn("/usr/local/libexec/lm-opencode \"$@\"", launcher)
+                self.assertNotIn("tmux", launcher)
+                self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", runner)
+                self.assertNotIn("XDG_CONFIG_HOME=/etc", runner)
                 self.assertIn("OPENCODE_CONFIG=/etc/opencode/opencode.json", runner)
                 self.assertIn("HTTP_PROXY=http://10.0.2.100:3128", runner)
                 self.assertIn("HTTPS_PROXY=http://10.0.2.100:3128", runner)
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", runner)
-                self.assertIn("exec /usr/local/bin/opencode --standalone", runner)
+                self.assertIn("opencode service get hostname", runner)
+                self.assertIn("opencode service status", runner)
+                self.assertIn("service_port=${1#http://127.0.0.1:}", runner)
+                self.assertIn("*[!0-9]*", runner)
+                self.assertIn("guest-loopback", runner)
+                self.assertNotIn("OPENCODE_PASSWORD", runner)
+                self.assertIn("exec /usr/local/bin/opencode \"$@\"", runner)
+                self.assertNotIn("--standalone", runner)
+                guard_start = runner.index("service_status_is_loopback() {")
+                guard_end = runner.index("\n}\n", guard_start) + 2
+                service_guard = runner[guard_start:guard_end]
+                for status in ("stopped", "http://127.0.0.1:1",
+                               "http://127.0.0.1:49374", "http://127.0.0.1:65535"):
+                    with self.subTest(service_status=status):
+                        result = real_run(
+                            ["/bin/sh", "-c", service_guard + '\nservice_status_is_loopback "$1"',
+                             "guard", status], check=False)
+                        self.assertEqual(result.returncode, 0)
+                for status in ("", "running", "http://0.0.0.0:49374",
+                               "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                               "http://127.0.0.1:999999999999",
+                               "http://127.0.0.1:49374 extra",
+                               "http://127.0.0.1:49374\nhttp://0.0.0.0:22"):
+                    with self.subTest(service_status=status):
+                        result = real_run(
+                            ["/bin/sh", "-c", service_guard + '\nservice_status_is_loopback "$1"',
+                             "guard", status], check=False)
+                        self.assertNotEqual(result.returncode, 0)
                 self.assertIn("prepare-auth", auth_launcher)
                 self.assertIn("auth login openai --method chatgpt-browser", auth_launcher)
-                self.assertIn("TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux", launcher)
+                self.assertNotIn("TMUX_TMPDIR", launcher)
                 self.assertEqual(guest_helper.encode(), (ROOT / "lib/vm/guest-user-dirs.py").read_bytes())
-                self.assertEqual(preferences_helper.encode(),
-                                 (ROOT / "lib/vm/guest-opencode-preferences.py").read_bytes())
-                self.assertIn("lm-guest-opencode-preferences.py config", runner)
-                self.assertIn("lm-guest-opencode-preferences.py model", runner)
-                cli_export = next(line for line in profile.splitlines()
-                                  if line.startswith("export OPENCODE_CLI_CONFIG_CONTENT="))
-                cli_content = json.loads(cli_export.split("=", 1)[1].strip("'"))
-                self.assertEqual(cli_content["keybinds"], {"app.exit": "none", "prompt.clear": "none"})
-                self.assertIn("test \"$(opencode --version)\" = 'opencode v2.2.5'",
+                self.assertIn("lm-opencode-cli-config.py", runner)
+                self.assertIn("little-mester-host-metrics-tui", runner)
+                self.assertNotIn("guest-opencode-preferences.py", runner)
+                self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", auth_launcher)
+                self.assertIn("lm-opencode-cli-config.py", profile)
+                cli_helper = protected["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
+                self.assertEqual(cli_helper.encode(), (ROOT / "lib/vm/opencode-cli-config.py").read_bytes())
+                self.assertIn("test \"$(opencode --version)\" = '" +
+                              opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'",
                               config["runcmd"][0][-1])
                 self.assertIn("guest-user-dirs.py prepare-opencode 1000",
                               config["runcmd"][0][-1])
                 for script in (launcher, runner, auth_launcher):
                     self.assertEqual(real_run(["/bin/sh", "-n"], input=script.encode(),
                                               check=False).returncode, 0)
-                self.assertEqual(config["packages"], ["tmux", "nodejs", "npm"])
-                self.assertIn("@opencode/cli@2.2.5", config["runcmd"][0][-1])
+                self.assertEqual(config["packages"], ["nodejs", "npm"])
+                self.assertIn(opencode_version.PACKAGE_SPEC, config["runcmd"][0][-1])
                 port = 22345
                 directory_fd = parent_state._open_directory_chain(create=False, home_override=self.home)
                 try:

@@ -235,7 +235,7 @@ wait "$child"
         while time.monotonic() < deadline:
             try:
                 stat_fields = pathlib.Path(f"/proc/{child_pid}/stat").read_text().split()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 break
             # A zombie has stopped consuming resources; the container's init
             # may reap it asynchronously after the killed parent exits.

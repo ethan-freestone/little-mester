@@ -608,9 +608,9 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.max_runtime_seconds <= 2400:
         parser.error("--max-runtime-seconds must be between 1 and 2400")
-    # The pinned 2.2.5 callback handler does not guarantee duplicate-callback
-    # rejection; replay protection is exercised by the deterministic bridge
-    # simulator in vm-browser-auth.test.py instead.
+    # Do not infer replay rejection from the guest callback handler; replay
+    # protection is asserted only by the deterministic bridge simulator in
+    # vm-browser-auth.test.py.
     main_mask = signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals())
     previous = install_signal_handlers()
     signal.alarm(args.max_runtime_seconds)

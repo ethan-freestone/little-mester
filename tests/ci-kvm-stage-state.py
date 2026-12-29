@@ -101,9 +101,9 @@ def validate_context(state: dict, args: argparse.Namespace) -> None:
         fail("absolute monotonic overall deadline is missing")
     prerequisites = {
         "boot": ("prepare",),
-        "config-tmux": ("boot",),
-        "restricted-reboot-egress-persistence": ("config-tmux",),
-        "synthetic-oauth": ("restricted-reboot-egress-persistence",),
+        "config-service": ("boot",),
+        "restricted-reboot-persistence": ("config-service",),
+        "synthetic-oauth": ("restricted-reboot-persistence",),
     }
     for previous in prerequisites.get(getattr(args, "stage", ""), ()):
         result = state.get("stage_results", {}).get(previous)
@@ -159,7 +159,7 @@ def init(args: argparse.Namespace) -> int:
         "deadline_monotonic": time.monotonic() + args.overall_seconds,
         "overall_seconds": args.overall_seconds, "stage_results": {},
         "qemu_mode": "stopped",
-        "image": str(work / "noble.img"), "seed": str(work / "seed.iso"),
+        "image": str(work / "resolute.img"), "seed": str(work / "seed.iso"),
         "overlay": str(work / "guest.qcow2"), "serial_log": str(work / "serial.log"),
         "private_key": str(work / "id_ed25519"), "known_hosts": str(work / "known_hosts"),
     }

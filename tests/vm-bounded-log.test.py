@@ -95,7 +95,7 @@ class BoundedLogTests(unittest.TestCase):
             child_pid_file = pathlib.Path(directory) / "child.pid"
             result = subprocess.run(
                 [PYTHON, "-I", str(LOGGER), str(log), "256", "--fail-on-overflow", "--", PYTHON, "-c",
-                 "import os,pathlib,sys,time; pathlib.Path(os.environ['CHILD_PID_FILE']).write_text(str(os.getpid())); sys.stdout.write('x'*100000); sys.stdout.flush(); time.sleep(30)"],
+                 "import os,pathlib,sys,time; publish=lambda path,value:(pathlib.Path(path+'.tmp').write_text(str(value)),os.replace(path+'.tmp',path)); publish(os.environ['CHILD_PID_FILE'],os.getpid()); sys.stdout.write('x'*100000); sys.stdout.flush(); time.sleep(30)"],
                 env={**os.environ, "CHILD_PID_FILE": str(child_pid_file)},
                 timeout=4,
             )
@@ -122,7 +122,7 @@ class BoundedLogTests(unittest.TestCase):
             child_pid_file = pathlib.Path(directory) / "child.pid"
             wrapper = subprocess.Popen(
                 [PYTHON, "-I", str(LOGGER), str(log), "256", "--", PYTHON, "-c",
-                 "import os,time,pathlib; pathlib.Path(os.environ['CHILD_PID_FILE']).write_text(str(os.getpid())); print('CHILD_READY', flush=True); time.sleep(30)"],
+                 "import os,time,pathlib; publish=lambda path,value:(pathlib.Path(path+'.tmp').write_text(str(value)),os.replace(path+'.tmp',path)); publish(os.environ['CHILD_PID_FILE'],os.getpid()); print('CHILD_READY', flush=True); time.sleep(30)"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={**os.environ, "CHILD_PID_FILE": str(child_pid_file)},
@@ -150,11 +150,12 @@ class BoundedLogTests(unittest.TestCase):
             descendant_pid_file = pathlib.Path(directory) / "descendant.pid"
             child_code = (
                 "import os,signal,time,pathlib; "
+                "publish=lambda path,value:(pathlib.Path(path+'.tmp').write_text(str(value)),os.replace(path+'.tmp',path)); "
                 "pid=os.fork(); "
-                "pathlib.Path(os.environ['CHILD_PID_FILE']).write_text(str(os.getpid())) if pid else None; "
+                "publish(os.environ['CHILD_PID_FILE'],os.getpid()) if pid else None; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN) if pid == 0 else None; "
                 "os.close(1) if pid == 0 else None; os.close(2) if pid == 0 else None; "
-                "pathlib.Path(os.environ['DESCENDANT_PID_FILE']).write_text(str(os.getpid())) if pid == 0 else None; "
+                "publish(os.environ['DESCENDANT_PID_FILE'],os.getpid()) if pid == 0 else None; "
                 "print('CHILD_READY', flush=True) if pid else None; time.sleep(30)"
             )
             wrapper = subprocess.Popen(
@@ -197,7 +198,7 @@ class BoundedLogTests(unittest.TestCase):
             child_pid_file = pathlib.Path(directory) / "child.pid"
             wrapper = subprocess.Popen(
                 [PYTHON, "-I", str(LOGGER), str(log), "256", "--", PYTHON, "-c",
-                 "import os,time,pathlib; pathlib.Path(os.environ['CHILD_PID_FILE']).write_text(str(os.getpid())); print('CHILD_READY', flush=True); time.sleep(30)"],
+                 "import os,time,pathlib; publish=lambda path,value:(pathlib.Path(path+'.tmp').write_text(str(value)),os.replace(path+'.tmp',path)); publish(os.environ['CHILD_PID_FILE'],os.getpid()); print('CHILD_READY', flush=True); time.sleep(30)"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={**os.environ, "CHILD_PID_FILE": str(child_pid_file)},
@@ -223,7 +224,7 @@ class BoundedLogTests(unittest.TestCase):
             result = subprocess.run(
                 ["timeout", "--signal=TERM", "--kill-after=2", "0.3", PYTHON, "-I", str(LOGGER),
                  str(log), "256", "--", PYTHON, "-c",
-                 "import os,time,pathlib; pathlib.Path(os.environ['CHILD_PID_FILE']).write_text(str(os.getpid())); print('CHILD_READY', flush=True); time.sleep(30)"],
+                 "import os,time,pathlib; publish=lambda path,value:(pathlib.Path(path+'.tmp').write_text(str(value)),os.replace(path+'.tmp',path)); publish(os.environ['CHILD_PID_FILE'],os.getpid()); print('CHILD_READY', flush=True); time.sleep(30)"],
                 env={**os.environ, "CHILD_PID_FILE": str(child_pid_file)},
                 timeout=5,
             )

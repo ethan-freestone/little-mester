@@ -37,7 +37,7 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadOnlyPaths=/var/lib/little-mester-vm/seed.iso
+ReadOnlyPaths=/var/lib/little-mester-vm/seed.iso /run/little-mester-vm-metrics
 ReadWritePaths=/var/lib/little-mester-vm/disk.qcow2 /run/little-mester-vm /etc/little-mester-vm/code-update.lock
 
 [Install]

@@ -1,7 +1,7 @@
 # Transient KVM CI readiness
 
 The CI `boot` gate waits for a fully provisioned transient guest, not merely
-for transport. Cloud-init `runcmd` runs apt index update, installs tmux,
+for transport. Cloud-init `runcmd` runs apt index update, installs the pinned
 Node.js, npm and CA certificates, installs exactly `@opencode/cli@2.2.5`,
 prepares workspace/user directories and SSH socket service, then publishes
 `/var/tmp/lm-kvm-trial-ready`. Serial output exposes START/END/FAIL substage

@@ -2,7 +2,9 @@
 """Synthetic-only browser-auth validation and local OpenSSH forwarding tests."""
 
 import errno
+import contextlib
 import importlib.util
+import io
 import os
 import pathlib
 import pty
@@ -11,6 +13,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -250,6 +253,9 @@ class AuthorizationValidationTests(unittest.TestCase):
             def get_unique_name(self):
                 return ":1.99"
 
+            def get_unix_user(self, _unique_name):
+                return os.geteuid()
+
             def call_blocking(self, destination, path, interface, method, signature, args, timeout):
                 events.append(("call", destination, path, interface, method, signature, args, timeout))
                 if method == "OpenURI":
@@ -317,6 +323,7 @@ class AuthorizationValidationTests(unittest.TestCase):
 
         session._check_auth_abort = delayed_abort_check
         with (
+            mock.patch.object(auth, "_owner_session_bus_is_valid", return_value=True),
             mock.patch.dict("sys.modules", {
                 "dbus": fake_dbus,
                 "dbus.mainloop": mainloop,
@@ -531,7 +538,12 @@ class AuthorizationValidationTests(unittest.TestCase):
     def test_portal_wait_cancellation_closes_pending_request(self):
         for mode in (
             "cancel", "timeout", "mismatch", "open-error", "completion",
-            "cancel-close-error", "completion-close-error",
+            "cancel-close-error", "completion-close-error", "open-rejected",
+            "open-portal-failed",
+            "open-no-reply", "timeout-nonexistent", "timeout-close-error",
+            "open-access-denied-unknown-method", "timeout-unknown-method",
+            "bus-owner-mismatch",
+            "response-success", "response-cancelled", "response-error",
         ):
             with self.subTest(mode=mode):
                 closed = []
@@ -543,7 +555,18 @@ class AuthorizationValidationTests(unittest.TestCase):
                 session.signal_received = None
                 session.auth_process_completed = False
                 session.portal_cleanup_failed = False
+                session.portal_request_state = "not_started"
+                session.portal_cleanup_state = "not_needed"
+                session.portal_diagnostics = []
                 session._loopback_forward_ready = lambda _port: True
+
+                class PortalError(Exception):
+                    def __init__(self, name, message):
+                        super().__init__(message)
+                        self.name = name
+
+                    def get_dbus_name(self):
+                        return self.name
 
                 class Receiver:
                     def remove(self):
@@ -553,22 +576,58 @@ class AuthorizationValidationTests(unittest.TestCase):
                     def get_unique_name(self):
                         return ":1.7"
 
+                    def get_unix_user(self, _unique_name):
+                        return os.geteuid() + (1 if mode == "bus-owner-mismatch" else 0)
+
                     def call_blocking(self, _destination, path, _interface, method, signature, args, timeout):
                         if method == "OpenURI":
                             token = args[2]["handle_token"]
                             expected = f"/org/freedesktop/portal/desktop/request/1_7/{token}"
+                            if mode == "open-access-denied-unknown-method":
+                                raise PortalError(
+                                    "org.freedesktop.DBus.Error.AccessDenied",
+                                    "authorization=" + "A" * 43)
                             if mode == "open-error":
                                 handles.append(expected)
                                 raise RuntimeError("synthetic portal submission error")
+                            if mode == "open-rejected":
+                                handles.append(expected)
+                                raise PortalError(
+                                    "org.freedesktop.portal.Error.NotAllowed",
+                                    "state=" + "R" * 43)
+                            if mode == "open-portal-failed":
+                                handles.append(expected)
+                                raise PortalError(
+                                    "org.freedesktop.portal.Error.Failed",
+                                    "credential=" + "F" * 43)
+                            if mode == "open-no-reply":
+                                handles.append(expected)
+                                raise PortalError(
+                                    "org.freedesktop.DBus.Error.NoReply",
+                                    "token=" + "T" * 43)
                             actual = expected + "_unexpected" if mode == "mismatch" else expected
                             handles.append(actual)
                             return actual
                         closed.append((path, timeout))
+                        if mode in {
+                                "timeout-nonexistent", "open-rejected",
+                                "open-portal-failed", "open-no-reply"}:
+                            raise PortalError(
+                                "org.freedesktop.DBus.Error.UnknownObject",
+                                "request path unavailable")
+                        if mode in {
+                                "open-access-denied-unknown-method", "timeout-unknown-method"}:
+                            raise PortalError(
+                                "org.freedesktop.DBus.Error.UnknownMethod",
+                                "method unavailable")
                         if mode.endswith("close-error"):
-                            raise RuntimeError("synthetic pending request close error")
+                            raise PortalError(
+                                "org.freedesktop.DBus.Error.AccessDenied",
+                                "authorization=" + "C" * 43)
                         return None
 
-                    def add_signal_receiver(self, _callback, **_kwargs):
+                    def add_signal_receiver(self, callback, **_kwargs):
+                        self.response_callback = callback
                         return Receiver()
 
                 bus = Bus()
@@ -581,6 +640,13 @@ class AuthorizationValidationTests(unittest.TestCase):
                         elif mode.startswith("completion"):
                             session.ssh_process = SimpleNamespace(returncode=0, poll=lambda: 0)
                             callbacks[0]()
+                        elif mode.startswith("response-"):
+                            response_code = {
+                                "response-success": 0,
+                                "response-cancelled": 1,
+                                "response-error": 2,
+                            }[mode]
+                            bus.response_callback(response_code, {})
                         else:
                             callbacks[1]()
 
@@ -602,13 +668,14 @@ class AuthorizationValidationTests(unittest.TestCase):
                 gi = types.ModuleType("gi")
                 repository = types.ModuleType("gi.repository")
                 repository.GLib = glib
-                with mock.patch.dict("sys.modules", {
-                    "dbus": fake_dbus,
-                    "dbus.mainloop": mainloop,
-                    "dbus.mainloop.glib": glib_dbus,
-                    "gi": gi,
-                    "gi.repository": repository,
-                }):
+                with (mock.patch.object(auth, "_owner_session_bus_is_valid", return_value=True),
+                      mock.patch.dict("sys.modules", {
+                          "dbus": fake_dbus,
+                          "dbus.mainloop": mainloop,
+                          "dbus.mainloop.glib": glib_dbus,
+                          "gi": gi,
+                          "gi.repository": repository,
+                      })):
                     if mode.startswith("cancel") or mode == "mismatch":
                         with self.assertRaises(auth.AuthSessionError) as error:
                             session._open_portal(authorization_url(), session.deadline)
@@ -617,11 +684,154 @@ class AuthorizationValidationTests(unittest.TestCase):
                             128 + signal.SIGTERM if mode.startswith("cancel") else 77,
                         )
                     else:
-                        self.assertFalse(session._open_portal(authorization_url(), session.deadline))
-                if mode.startswith("completion"):
-                    self.assertTrue(session.auth_process_completed)
-                self.assertEqual(closed, [(handles[0], 2)])
-                self.assertEqual(session.portal_cleanup_failed, mode.endswith("close-error"))
+                        self.assertEqual(
+                            session._open_portal(authorization_url(), session.deadline),
+                            mode == "response-success",
+                        )
+
+                if mode == "mismatch":
+                    # A portal-selected path is never trusted for cleanup.
+                    self.assertEqual(closed, [])
+                    self.assertTrue(session.portal_cleanup_failed)
+                    self.assertEqual(session.portal_request_state, "handle_unverified")
+                elif mode == "bus-owner-mismatch":
+                    self.assertEqual(closed, [])
+                    self.assertEqual(handles, [])
+                    self.assertEqual(session.portal_request_state, "unavailable")
+                    self.assertIn("operation=setup category=session_identity_mismatch",
+                                  session.portal_diagnostics)
+                elif mode.startswith("response-"):
+                    self.assertEqual(closed, [])
+                    self.assertFalse(session.portal_cleanup_failed)
+                    if mode == "response-success":
+                        self.assertEqual(session.portal_request_state, "completed")
+                    elif mode == "response-cancelled":
+                        self.assertEqual(session.portal_request_state, "rejected")
+                        self.assertIn("operation=Response category=user_cancelled",
+                                      session.portal_diagnostics)
+                    else:
+                        self.assertEqual(session.portal_request_state, "completed_with_error")
+                else:
+                    expected_path = (handles[0].split("_unexpected", 1)[0]
+                                     if handles else closed[0][0])
+                    self.assertEqual(closed, [(expected_path, 2)])
+                    if mode in {
+                            "timeout-nonexistent", "open-rejected",
+                            "open-access-denied-unknown-method"}:
+                        self.assertFalse(session.portal_cleanup_failed)
+                        self.assertEqual(session.portal_request_state, "nonexistent")
+                        self.assertEqual(session.portal_cleanup_state, "absent")
+                        if mode == "open-rejected":
+                            self.assertTrue(any(
+                                item.startswith("operation=OpenURI category=request_rejected")
+                                and "name=org.freedesktop.portal.Error.NotAllowed" in item
+                                for item in session.portal_diagnostics))
+                            self.assertNotIn("R" * 43,
+                                             " ".join(session.portal_diagnostics))
+                        if mode == "open-access-denied-unknown-method":
+                            self.assertTrue(any(
+                                item.startswith("operation=OpenURI category=access_denied")
+                                and "name=org.freedesktop.DBus.Error.AccessDenied" in item
+                                and "request_state=rejected" in item
+                                for item in session.portal_diagnostics))
+                            self.assertTrue(any(
+                                item.startswith("operation=Close category=nonexistent")
+                                and "name=org.freedesktop.DBus.Error.UnknownMethod" in item
+                                for item in session.portal_diagnostics))
+                    elif mode == "open-no-reply":
+                        # UnknownObject immediately after NoReply does not prove
+                        # that a late portal request cannot still be created.
+                        self.assertTrue(session.portal_cleanup_failed)
+                        self.assertEqual(session.portal_cleanup_state, "unproved")
+                        self.assertTrue(any(
+                            item.startswith("operation=OpenURI category=no_reply")
+                            and "name=org.freedesktop.DBus.Error.NoReply" in item
+                            and "request_state=submission_unknown" in item
+                            for item in session.portal_diagnostics))
+                    elif mode == "open-portal-failed":
+                        self.assertTrue(session.portal_cleanup_failed)
+                        self.assertEqual(session.portal_cleanup_state, "unproved")
+                        self.assertTrue(any(
+                            item.startswith("operation=OpenURI category=portal_failed")
+                            and "name=org.freedesktop.portal.Error.Failed" in item
+                            and "request_state=submission_unknown" in item
+                            for item in session.portal_diagnostics))
+                    elif mode == "timeout-unknown-method":
+                        self.assertTrue(session.portal_cleanup_failed)
+                        self.assertEqual(session.portal_cleanup_state, "unproved")
+                        self.assertTrue(any(
+                            item.startswith("operation=Close category=unsupported_method")
+                            and "request_state=timed_out" in item
+                            for item in session.portal_diagnostics))
+                    elif mode.endswith("close-error"):
+                        self.assertTrue(session.portal_cleanup_failed)
+                        self.assertEqual(session.portal_cleanup_state, "unproved")
+                        expected_state = "timed_out" if mode == "timeout-close-error" else "pending"
+                        self.assertTrue(any(
+                            item.startswith("operation=Close category=access_denied")
+                            and f"request_state={expected_state}" in item
+                            for item in session.portal_diagnostics))
+                    else:
+                        self.assertFalse(session.portal_cleanup_failed)
+                if mode == "timeout":
+                    self.assertEqual(session.portal_request_state, "timed_out")
+                    self.assertEqual(session.portal_cleanup_state, "closed_after_timeout")
+
+        self.assertEqual(
+            auth._portal_error_category(
+                type("SyntheticError", (Exception,), {
+                    "get_dbus_name": lambda _self: "org.freedesktop.DBus.Error.NoReply"
+                })("private=" + "P" * 43)),
+            "no_reply",
+        )
+
+    def test_portal_owner_bus_requires_exact_owner_session_identity(self):
+        owner_uid = 23456
+        runtime = auth.OWNER_RUNTIME_ROOT / str(owner_uid)
+        runtime_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=owner_uid)
+        bus_info = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=owner_uid)
+
+        def lstat(path):
+            if pathlib.Path(path) == runtime:
+                return runtime_info
+            if pathlib.Path(path) == runtime / "bus":
+                return bus_info
+            raise FileNotFoundError(path)
+
+        with (mock.patch.object(auth.os, "geteuid", return_value=owner_uid),
+              mock.patch.object(auth.os, "getuid", return_value=owner_uid),
+              mock.patch.object(auth.os, "lstat", side_effect=lstat),
+              mock.patch.dict(os.environ, {
+                  "XDG_RUNTIME_DIR": str(runtime),
+                  "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
+              }, clear=True)):
+            self.assertTrue(auth._owner_session_bus_is_valid())
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/other-session-bus"
+            self.assertFalse(auth._owner_session_bus_is_valid())
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime / 'bus'}"
+            bus_info.st_uid = owner_uid + 1
+            self.assertFalse(auth._owner_session_bus_is_valid())
+
+    def test_portal_dbus_diagnostics_are_actionable_and_never_render_error_text(self):
+        session = auth.BrowserAuthSession.__new__(auth.BrowserAuthSession)
+        session.status = 77
+        session.failure = "browser authentication failed safely"
+        session.cleanup_failures = ["desktop portal request close was not proved"]
+        session.portal_diagnostics = [
+            "operation=OpenURI category=request_rejected",
+            "operation=Close category=access_denied",
+        ]
+        session._record_portal_diagnostic(
+            "Close", "dbus_error", "org.freedesktop.portal.Error.Token_" + "P" * 43)
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual(session._report_outcome(False), 77)
+        self.assertIn("operation=OpenURI category=request_rejected", output.getvalue())
+        self.assertIn("operation=Close category=access_denied", output.getvalue())
+        self.assertIn("operation=Close category=dbus_error", output.getvalue())
+        self.assertNotIn("org.freedesktop.portal.Error.Token_", output.getvalue())
+        self.assertNotIn("P" * 43, output.getvalue())
+        self.assertNotIn("https://auth.openai.com/", output.getvalue())
 
     def test_listener_absence_detects_ipv4_mapped_ipv6_callback_sockets(self):
         listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
@@ -688,6 +898,7 @@ class AuthorizationValidationTests(unittest.TestCase):
             session.identity_path = root / "ssh.identity"
             session.ssh_process = None
             session.proof_path = root / "proof.json"
+            session.cleanup_failures = []
             session._reserve_ipv6_localhost = lambda _port: (_ for _ in ()).throw(
                 auth.AuthSessionError("IPv6 localhost callback collision could not be excluded", 77)
             )
@@ -1146,6 +1357,34 @@ class BrowserAuthProcessTests(unittest.TestCase):
         temporary.cleanup()
         return status, bytes(terminal), evidence_bytes
 
+    def test_cleanup_only_failure_has_its_own_sanitized_diagnostic_and_nonzero_status(self):
+        session = auth.BrowserAuthSession.__new__(auth.BrowserAuthSession)
+        session.status = 0
+        session.failure = None
+        session.cleanup_failures = ["callback listener absence was not proved"]
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            status = session._report_outcome(False)
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            output.getvalue(),
+            "browser authentication cleanup could not be proved: callback listener absence was not proved\n",
+        )
+
+    def test_authentication_failure_is_not_relabelled_as_cleanup_failure(self):
+        session = auth.BrowserAuthSession.__new__(auth.BrowserAuthSession)
+        session.status = 78
+        session.failure = "authorization diagnostics: provider process exited before completion"
+        session.cleanup_failures = []
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            status = session._report_outcome(True)
+        self.assertEqual(status, 78)
+        self.assertEqual(
+            output.getvalue(),
+            "browser authentication failed: authorization diagnostics: provider process exited before completion\n",
+        )
+
     def test_synthetic_oauth_waits_for_forward_and_reaches_fake_callback_target(self):
         status, terminal, _evidence = self._run_session("success")
         self.assertEqual(status, 0, terminal.decode("utf-8", "replace"))
@@ -1159,11 +1398,12 @@ class BrowserAuthProcessTests(unittest.TestCase):
 
     def test_cancel_provider_failure_and_timeout_are_nonzero_and_clean(self):
         cancel_status, _, _ = self._run_session("cancel")
-        failure_status, _, _ = self._run_session("failure")
+        failure_status, failure_terminal, _ = self._run_session("failure")
         status75_process, _, _ = self._run_session("failure75")
         timeout_status, _, _ = self._run_session("timeout", timeout_seconds=1)
         self.assertEqual(cancel_status, 130)
         self.assertEqual(failure_status, 78)
+        self.assertNotIn(b"cleanup could not be proved", failure_terminal)
         self.assertEqual(status75_process, 78)
         self.assertEqual(timeout_status, 124)
 
@@ -1174,8 +1414,9 @@ class BrowserAuthProcessTests(unittest.TestCase):
         self.assertNotEqual(race_status, 0)
 
     def test_occupied_host_callback_port_is_not_taken_over(self):
-        status, _, _ = self._run_session("success", occupied=True)
+        status, terminal, _ = self._run_session("success", occupied=True)
         self.assertNotEqual(status, 0)
+        self.assertNotIn(b"state=", terminal)
 
 
 class LocalOpenSSHForwardingTests(unittest.TestCase):
@@ -1456,7 +1697,7 @@ LogLevel QUIET
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__))
-    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)
     print("BROWSER_AUTH_TESTS_OK")

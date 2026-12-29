@@ -1,0 +1,7 @@
+# Fixed owner protocol preserves only the validated terminal type for SSH/TUI.
+Defaults:%lm-vm-control env_keep += "TERM"
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control ""
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control verify-control-manifest
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive ssh *
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive auth *
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive tui *

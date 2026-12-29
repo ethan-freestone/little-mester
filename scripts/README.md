@@ -35,3 +35,16 @@ NOTE: ticket-discarded-scripts-analysis.md does not exist -- should it be create
 3. **Before syncing to target branch**: run `sync-helper` — blocks if any ticket fails strict validation.
 4. **Before committing code**: run `commit-helper` with a message; it validates tickets and optionally references the ticket number.
 5. **After any script change**: run `./scripts/lib/check-syntax.sh --all`.
+
+## Long-running CI operations
+
+Long-running CI work must report its lifecycle and periodic progress through
+`lib/vm/vm-stage-reporting.py`. In Python, use `Stage` enum members from that
+module for `timed_stage`, `progress`, and subprocess `stage=` arguments; do not
+pass free-form label strings. In shell, pass the enum member name (for example,
+`VALIDATION_HYGIENE`) to the shared reporter CLI, and keep a harness's active
+reference in `stage_report_ref`. The offline stage-contract check reads the
+authoritative enum and validates Python and shell harness references, including
+dormant branches. It runs as part of `scripts/validate all` and the existing CI
+hygiene job. Add a registered enum member when a genuinely new stage is needed;
+do not create a second allowlist.
