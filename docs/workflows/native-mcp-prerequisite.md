@@ -340,19 +340,9 @@ preserve the profile and evidence for review. Otherwise remove only
 `$WORKSPACE/opencode.json`.
 
 For the inherited-environment check, create a harmless guest-visible Node
-preload module in the same workspace:
-
-```sh
-assert_node_options_marker_absent || exit 1
-assert_workspace_has_only_known_sentinels || exit 1
-create_node_options_sentinel || {
-  echo "Cannot create the NODE_OPTIONS sentinel without replacing an entry." >&2
-  exit 1
-}
-NODE_OPTIONS_SENTINEL_STATE=present
-assert_node_options_marker_absent || exit 1
-assert_workspace_has_only_known_sentinels || exit 1
-```
+preload module in the same workspace. The probe block below first defines the
+workspace helpers, verifies that the preload path is absent, and creates the
+exact sentinel without replacing an existing entry.
 
 Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
 guest command environment. Feed it a bounded initialize/initialized/tools-list
@@ -556,6 +546,15 @@ confirm_invalid_store_tui() {
     return 1
   fi
 }
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+create_node_options_sentinel || {
+  echo "Cannot create the NODE_OPTIONS sentinel without replacing an entry." >&2
+  exit 1
+}
+NODE_OPTIONS_SENTINEL_STATE=present
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 PROBE_TITLE="native-mcp-ticket-dir-override-${PROFILE}-${PROBE_SHA}"
 MCP_INDEX_INIT_OUTPUT="$(
   printf '%s\n' \

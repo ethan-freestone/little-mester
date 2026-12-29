@@ -342,6 +342,22 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn('snapshot_assigned_ticket_store "$1" "$2" >/dev/null', exercise)
         self.assertIn(
             'exec -- /usr/bin/python3 - "$TICKET_STORE" "$@" <<\'PY\'', exercise)
+        first_workspace_call = exercise.index("assert_node_options_marker_absent || exit 1")
+        setup_block_start = exercise.rfind("```sh\n", 0, first_workspace_call)
+        setup_block_end = exercise.index("\n```", first_workspace_call)
+        setup_block = exercise[setup_block_start:setup_block_end]
+        for helper_name, call_text in (
+            ("assert_node_options_marker_absent", "assert_node_options_marker_absent || exit 1"),
+            ("assert_workspace_has_only_known_sentinels",
+             "assert_workspace_has_only_known_sentinels || exit 1"),
+            ("create_node_options_sentinel", "create_node_options_sentinel || {"),
+        ):
+            self.assertIn(f"{helper_name}() {{", setup_block)
+            self.assertLess(
+                setup_block.index(f"{helper_name}() {{"),
+                setup_block.index(call_text),
+                helper_name,
+            )
         invalid_store = exercise.split('INVALID_STORE="${TICKET_STORE}-missing"', 1)[1]
         invalid_store = invalid_store.split("### 5. Update to the reviewed SHA", 1)[0]
         self.assertIn(
@@ -865,17 +881,29 @@ os.execv(command[0], command)
                 'confirm_invalid_store_tui "fixture" || exit 1; echo RESTORE'
             )
 
-            failed_tui = subprocess.run(
+            failed_tui_with_confirmation = subprocess.run(
                 ["bash", "-c", script, "bash"],
                 cwd=root,
                 env=dict(os.environ, FAKE_TUI_STATUS="23"),
+                input="FAIL_CLOSED_CONFIRMED\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(failed_tui_with_confirmation.returncode, 0)
+            self.assertNotIn("RESTORE", failed_tui_with_confirmation.stdout)
+
+            successful_tui_without_confirmation = subprocess.run(
+                ["bash", "-c", script, "bash"],
+                cwd=root,
+                env=dict(os.environ, FAKE_TUI_STATUS="0"),
                 input="",
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(failed_tui.returncode, 0)
-            self.assertNotIn("RESTORE", failed_tui.stdout)
+            self.assertNotEqual(successful_tui_without_confirmation.returncode, 0)
+            self.assertNotIn("RESTORE", successful_tui_without_confirmation.stdout)
 
             confirmed_tui = subprocess.run(
                 ["bash", "-c", script, "bash"],
