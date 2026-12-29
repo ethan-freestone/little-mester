@@ -108,8 +108,8 @@ runtime paths, and the MCP child environment is allowlisted.
    Supported writes must preserve index/ticket integrity and avoid lost
    updates; otherwise the supported access mode must reject a second writer.
 6. Evidence-root tests cover default resolution under the user's XDG state
-   root, ownership, mode, containment, symlink rejection, and documented
-   cleanup/retention behavior.
+   root, ownership, mode, containment, symlink and parent-component rejection,
+   and documented cleanup/retention behavior.
 7. Development-scope tests prove it covers the local validation toolchain
    without adding development-only packages to production, hosted CI, or
    owner-acceptance scopes.
@@ -324,25 +324,61 @@ MCP_PROBE_OUTPUT="$(
   exit 1
 }
 case "$MCP_PROBE_OUTPUT" in
-  *'"id":2'*'"tools":'*) ;;
-  *)
-    echo "The trusted MCP launcher did not answer tools/list." >&2
-    exit 1
-    ;;
+  '') echo "The trusted MCP launcher returned no protocol responses." >&2; exit 1 ;;
 esac
+python3 - "$MCP_PROBE_OUTPUT" <<'PY' || exit 1
+import json
+import sys
+
+responses = {}
+for line in sys.argv[1].splitlines():
+    if not line:
+        continue
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        raise SystemExit("The trusted MCP launcher returned a malformed protocol response.")
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        raise SystemExit("The trusted MCP launcher returned a malformed protocol response.")
+    response_id = message.get("id")
+    if response_id in (1, 2):
+        responses[response_id] = message
+
+initialize_response = responses.get(1, {})
+initialize = initialize_response.get("result")
+if ("error" in initialize_response or not isinstance(initialize, dict)
+        or initialize.get("protocolVersion") != "2024-11-05"):
+    raise SystemExit("The trusted MCP launcher did not answer initialize successfully.")
+tools_response = responses.get(2, {})
+tools_result = tools_response.get("result")
+tools = tools_result.get("tools") if isinstance(tools_result, dict) else None
+tool_names = {
+    tool["name"]
+    for tool in tools
+    if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+} if isinstance(tools, list) else set()
+required_tools = {
+    "mester_tickets_create",
+    "mester_tickets_get",
+    "mester_tickets_list",
+    "mester_tickets_update",
+}
+if "error" in tools_response or not required_tools.issubset(tool_names):
+    raise SystemExit("The trusted MCP launcher did not return the required ticket tools.")
+PY
 test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 ```
 
-Confirm the successful `tools/list` response proves the launcher reached the
-MCP server while the environment marker remained absent. The launcher path
-must remain the trusted installed path. Remove only the preload module after
-recording the result. Reopen the TUI, confirm the `little-mester` MCP server
-connects, then create one uniquely named disposable ticket, read it back, and
-update it through that OpenCode session. Inspect the MCP tool schemas and
-confirm no tool accepts a store path or `ticket_dir` override. If a
-model-backed tool invocation requires provider authentication, authenticate
-only inside this disposable profile through the supported owner flow; never
-copy credentials from another profile.
+Confirm the successful `initialize` and `tools/list` responses prove the
+launcher reached the MCP server while the environment marker remained absent.
+The launcher path must remain the trusted installed path. Remove only the
+preload module after recording the result. Reopen the TUI, confirm the
+`little-mester` MCP server connects, then create one uniquely named disposable
+ticket, read it back, and update it through that OpenCode session. Inspect the
+MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
+override. If a model-backed tool invocation requires provider authentication,
+authenticate only inside this disposable profile through the supported owner
+flow; never copy credentials from another profile.
 
 Next stop the profile and assign a distinct, nonexistent guest path. Start
 OpenCode and confirm the MCP server fails closed and no fallback store is
@@ -388,7 +424,46 @@ contains no unapproved outputs.
 ```
 
 Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, then read
-the disposable ticket again through the connected MCP server.
+the implementation-SHA disposable ticket again through the connected MCP
+server. Record the distinct-SHA migration result separately from candidate
+runtime qualification.
+
+Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
+re-create the same project-config sentinel, restart the TUI, and confirm its
+marker is absent; then remove only that sentinel config. Re-create the same
+`NODE_OPTIONS` preload sentinel. Exit the TUI before invoking the trusted
+launcher, then run the exact bounded JSON-RPC probe from Step 4 against the
+candidate-installed launcher. Require successful
+`initialize` and `tools/list` responses containing the four required ticket
+tools, and confirm the preload marker remains absent. Remove only the preload
+module after recording the candidate-SHA outcome.
+
+Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
+a second uniquely named disposable ticket, read it back, and update it. Then
+test fail-closed behavior on the candidate SHA using a distinct nonexistent
+assignment:
+
+```sh
+./lab vm --profile "$PROFILE" down
+INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_CANDIDATE_STORE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+# Confirm the first-party MCP server fails closed and no fallback store appears.
+# Exit the TUI, then confirm the private host workspace is still empty.
+test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
+  echo "Unexpected workspace output; stop and preserve the profile for review." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Confirm both disposable tickets remain readable through the candidate-SHA MCP
+server. Record each behavior against the SHA that actually ran it; an
+implementation-SHA pass does not count as candidate-SHA evidence.
 
 Run the native profile lifecycle acceptance command from an interactive host
 terminal:
@@ -445,14 +520,18 @@ REPORT_DIR="$(dirname "$REPORT_PATH")"
 MANUAL_REPORT="$REPORT_DIR/native-mcp-checks.txt"
 (umask 077; set -o noclobber; cat > "$MANUAL_REPORT" <<EOF
 candidate_sha=$CANDIDATE_SHA
-baseline_no_settings=<PASS|FAIL|BLOCKED>
-mcp_runtime_no_settings=<PASS|FAIL|BLOCKED>
-explicit_disabled=<PASS|FAIL|BLOCKED>
-project_config_isolation=<PASS|FAIL|BLOCKED>
-node_options_probe_handshake_and_sentinel=<PASS|FAIL|BLOCKED>
-valid_store_ticket_create_read_update=<PASS|FAIL|BLOCKED>
-invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
+baseline_sha_no_settings=<PASS|FAIL|BLOCKED>
+implementation_sha_no_settings=<PASS|FAIL|BLOCKED>
+implementation_sha_explicit_disabled=<PASS|FAIL|BLOCKED>
+implementation_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
+implementation_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
+implementation_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
+implementation_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
 distinct_sha_settings_and_ticket_persistence=<PASS|FAIL|BLOCKED>
+candidate_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
+candidate_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
+candidate_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
+candidate_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
 development_validation=<PASS|FAIL|BLOCKED>
 hosted_run_id_and_status=<exact run ID and observed status>
 saved_hosted_evidence_path=<owner-private saved evidence path>

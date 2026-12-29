@@ -285,15 +285,58 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertLess(no_settings_check, disabled_setting)
         self.assertLess(implementation_update, transition.index("profile mcp enable"))
         self.assertNotIn('--sha "$CANDIDATE_SHA" update', transition)
-        self.assertIn("create one uniquely named disposable ticket", exercise)
+        self.assertIn("uniquely named disposable", exercise)
         self.assertIn('"method":"tools/list"', exercise)
+        self.assertIn('python3 - "$MCP_PROBE_OUTPUT" <<\'PY\' || exit 1', exercise)
+        self.assertIn('message.get("id")', exercise)
+        self.assertIn('"mester_tickets_create"', exercise)
+        self.assertIn('"mester_tickets_update"', exercise)
         self.assertLess(
             persistence.index("disposable ticket created"),
             persistence.index('--sha "$CANDIDATE_SHA" update'),
         )
+        self.assertIn("repeat both launcher-isolation checks from Step 4", persistence)
+        self.assertIn("second uniquely named disposable ticket", persistence)
+        self.assertIn("test fail-closed behavior on the candidate SHA", persistence)
+        self.assertIn("candidate_sha_ticket_create_read_update", persistence)
+        self.assertIn("candidate_sha_invalid_store_fail_closed", persistence)
         self.assertIn("./lab vm prepare-dependencies development", persistence)
         self.assertIn("gh-actions-evidence.py", persistence)
         self.assertIn("native-mcp-checks.txt", persistence)
+
+    def test_owner_runbook_mcp_probe_accepts_sdk_response_field_order(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        marker = 'python3 - "$MCP_PROBE_OUTPUT" <<\'PY\' || exit 1\n'
+        self.assertIn(marker, runbook)
+        probe = runbook.split(marker, 1)[1].split("\nPY", 1)[0]
+        messages = [
+            {
+                "result": {"protocolVersion": "2024-11-05"},
+                "jsonrpc": "2.0",
+                "id": 1,
+            },
+            {
+                "result": {
+                    "tools": [
+                        {"name": "mester_tickets_create"},
+                        {"name": "mester_tickets_get"},
+                        {"name": "mester_tickets_list"},
+                        {"name": "mester_tickets_update"},
+                    ],
+                },
+                "jsonrpc": "2.0",
+                "id": 2,
+            },
+        ]
+        output = "\n".join(json.dumps(message) for message in messages)
+        result = subprocess.run(
+            [sys.executable, "-c", probe, output],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

@@ -305,6 +305,34 @@ function transactionIndexTarget(ticketDir: string, indexPath: string): string {
     return `external:${absoluteIndexPath}`;
 }
 
+function assertIndexPathDoesNotCollide(ticketDir: string, indexPath: string): void {
+    const reservedStoreEntry = (name: string): boolean =>
+        name === LOCK_FILENAME
+        || name === AUDIT_FILENAME
+        || name === TRANSACTION_FILENAME
+        || /^ticket-\d+\.json$/.test(name);
+    const rejectCollision = (storePath: string, indexParent: string): void => {
+        if (indexParent === storePath && reservedStoreEntry(path.basename(indexPath))) {
+            throw new Error('Ticket index path collides with a reserved ticket-store entry');
+        }
+    };
+    const absoluteStorePath = path.resolve(ticketDir);
+    const absoluteIndexPath = path.resolve(indexPath);
+    if (absoluteIndexPath === absoluteStorePath) {
+        throw new Error('Ticket index path must be a file, not the ticket-store directory');
+    }
+    rejectCollision(absoluteStorePath, path.dirname(absoluteIndexPath));
+
+    try {
+        rejectCollision(
+            fs.realpathSync(ticketDir),
+            fs.realpathSync(path.dirname(absoluteIndexPath)),
+        );
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+}
+
 function syncDirectory(ticketDir: string): void {
     const directoryFd = fs.openSync(ticketDir, 'r');
     try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
@@ -393,10 +421,7 @@ function applyTransaction(
 
 function recoverPendingTransaction(ticketDir: string, indexPath: string): void {
     if (!decodeTransaction(ticketDir, indexPath)) return;
-    withLock(ticketDir, indexPath, () => {
-        const pending = decodeTransaction(ticketDir, indexPath);
-        if (pending) applyTransaction(ticketDir, indexPath, pending);
-    });
+    withLock(ticketDir, indexPath, () => undefined);
 }
 
 function commitTicketMutation(
@@ -1180,8 +1205,10 @@ export function createTicketEngine({
     indexPath: string;
     displayTicketDir?: string;
 }): TicketEngine {
+    assertIndexPathDoesNotCollide(ticketDir, indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
+    assertIndexPathDoesNotCollide(ticketDir, indexPath);
     recoverPendingTransaction(ticketDir, indexPath);
 
     // Guard against missing/corrupt index → auto-reconstruct from disk.

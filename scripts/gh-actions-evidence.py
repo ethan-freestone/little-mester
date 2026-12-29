@@ -104,6 +104,13 @@ def within(path: pathlib.Path, root: pathlib.Path) -> bool:
         return False
 
 
+def absolute_path_without_parent_traversal(path: pathlib.Path, label: str) -> pathlib.Path:
+    expanded = path.expanduser()
+    if ".." in expanded.parts:
+        raise EvidenceError(f"{label} contains an unsafe parent component")
+    return pathlib.Path(os.path.abspath(expanded))
+
+
 def within_lexical(path: pathlib.Path, root: pathlib.Path) -> bool:
     try:
         pathlib.Path(os.path.abspath(path)).relative_to(pathlib.Path(os.path.abspath(root)))
@@ -149,7 +156,7 @@ def _ensure_private_dir_by_path(path: pathlib.Path) -> pathlib.Path:
 def _evidence_relative_path(path: pathlib.Path) -> pathlib.PurePath:
     if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
         raise EvidenceError("private evidence root is not pinned")
-    absolute = pathlib.Path(os.path.abspath(path))
+    absolute = absolute_path_without_parent_traversal(path, "evidence path")
     try:
         relative = absolute.relative_to(ACTIVE_EVIDENCE_ROOT)
     except ValueError:
@@ -278,7 +285,7 @@ def prepare_evidence_root(path: pathlib.Path, allow_outside: bool) -> pathlib.Pa
 
 def resolve_input_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Path:
     _assert_active_evidence_root()
-    path = pathlib.Path(os.path.abspath(value.expanduser()))
+    path = absolute_path_without_parent_traversal(value, "input path")
     if not within_lexical(path, evidence_root):
         raise EvidenceError("input path is outside the private evidence root")
     reject_symlink_components(path.parent)
@@ -349,7 +356,7 @@ def output_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Pat
     path = value.expanduser()
     if not path.is_absolute():
         path = evidence_root / path
-    absolute = pathlib.Path(os.path.abspath(path))
+    absolute = absolute_path_without_parent_traversal(path, "output path")
     if not within_lexical(absolute, evidence_root):
         raise EvidenceError("output path is outside the private evidence root")
     if ACTIVE_EVIDENCE_ROOT_FD is not None:
@@ -642,7 +649,7 @@ class GitHubAPI:
 
 def private_write(path: pathlib.Path, data: bytes) -> None:
     if ACTIVE_EVIDENCE_ROOT_FD is not None:
-        absolute = pathlib.Path(os.path.abspath(path))
+        absolute = absolute_path_without_parent_traversal(path, "output path")
         parent_fd = _open_evidence_directory(absolute.parent, create=True)
         fd: int | None = None
         created = False

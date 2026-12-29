@@ -675,6 +675,56 @@ describe('TicketEngine', () => {
             expect(index.tickets.map((entry: { number: number }) => entry.number)).toEqual([1, 2]);
             expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
         });
+
+        it('rejects index paths that collide with store entries before changing them', () => {
+            const reservedNames = [
+                'ticket-001.json',
+                '_audit.json',
+                '.engine.lock',
+                '.engine.transaction',
+            ];
+            for (const [caseNumber, name] of reservedNames.entries()) {
+                const store = path.join(tmpDir, `index-collision-${caseNumber}`);
+                fs.mkdirSync(store);
+                const storeIndexPath = path.join(store, '_index.json');
+                const storeEngine = createTicketEngine({ ticketDir: store, indexPath: storeIndexPath });
+                if (name === 'ticket-001.json' || name === '_audit.json') {
+                    storeEngine.create({
+                        acceptance_criteria: ['The reserved entry remains unchanged.'],
+                        title: `Reserved entry ${name}`,
+                    });
+                } else {
+                    fs.writeFileSync(path.join(store, name), `preserve ${name}`);
+                }
+                const reservedPath = path.join(store, name);
+                const before = fs.readFileSync(reservedPath);
+
+                expect(() => createTicketEngine({ ticketDir: store, indexPath: reservedPath }))
+                    .toThrow('Ticket index path collides with a reserved ticket-store entry');
+                expect(fs.readFileSync(reservedPath)).toEqual(before);
+            }
+        });
+
+        it('rejects a reserved index path reached through a symlinked store parent', () => {
+            const store = path.join(tmpDir, 'index-collision-symlink-store');
+            const storeIndexPath = path.join(store, '_index.json');
+            fs.mkdirSync(store);
+            const storeEngine = createTicketEngine({ ticketDir: store, indexPath: storeIndexPath });
+            storeEngine.create({
+                acceptance_criteria: ['The ticket remains unchanged.'],
+                title: 'Symlinked index collision',
+            });
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = fs.readFileSync(ticketPath);
+            const storeAlias = path.join(tmpDir, 'index-collision-symlink-alias');
+            fs.symlinkSync(store, storeAlias, 'dir');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(storeAlias, 'ticket-001.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
+        });
     });
 
     describe('archived files from validate', () => {
@@ -861,6 +911,67 @@ describe('TicketEngine', () => {
                 .toHaveLength(2);
             expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(false);
             expect(reopened.getEnforcement().enforced).toBe(true);
+        });
+
+        it('replays an interrupted transaction to its configured external index', () => {
+            const externalDir = fs.mkdtempSync('/tmp/ticket-engine-external-recovery-');
+            privateTmpDir = externalDir;
+            fs.unlinkSync(indexPath);
+            const externalIndexPath = path.join(externalDir, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+            const original = externalEngine.create({
+                acceptance_criteria: ['External index recovery preserves the mutation.'],
+                title: 'Before external recovery',
+            });
+            const updated = { ...original, title: 'After external recovery' };
+            const index = JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8'));
+            index.tickets[0].status = updated.status;
+            index.tickets[0].area = updated.area;
+            index.updated_at = new Date().toISOString();
+            const audit = JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8'));
+            const auditBase = {
+                timestamp: new Date().toISOString(),
+                operation: 'update',
+                ticket_number: updated.number,
+            };
+            audit.push({
+                ...auditBase,
+                hash: crypto.createHash('sha256')
+                    .update(JSON.stringify(auditBase)).digest('hex'),
+            });
+            const writes = [
+                ['ticket-001.json', JSON.stringify(updated, null, 2)],
+                ['_index.json', JSON.stringify(index, null, 2)],
+                ['_audit.json', JSON.stringify(audit, null, 2)],
+            ].map(([name, content]) => {
+                const bytes = Buffer.from(content);
+                return {
+                    name,
+                    content: bytes.toString('base64'),
+                    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                };
+            });
+            fs.writeFileSync(path.join(tmpDir, '.engine.transaction'), JSON.stringify({
+                schema_version: 1,
+                index_target: `external:${path.resolve(externalIndexPath)}`,
+                writes,
+            }), { mode: 0o600 });
+
+            const reopened = createTicketEngine({ ticketDir: tmpDir, indexPath: externalIndexPath });
+            expect(reopened.list()[0].title).toBe('After external recovery');
+            expect(JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8')).tickets)
+                .toHaveLength(1);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(false);
+            expect(JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8')))
+                .toHaveLength(2);
+            expect(reopened.create({
+                acceptance_criteria: ['Recovery keeps numbering monotonic.'],
+                title: 'After external recovery',
+            }).number).toBe(2);
         });
 
         it('preserves a malformed recovery journal and store state without replaying it', () => {

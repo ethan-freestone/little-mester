@@ -183,6 +183,26 @@ class EvidenceCliTests(unittest.TestCase):
             EVIDENCE.command_archive_extract(self.evidence_root, args, ())
         self.assertFalse((target / "selected").exists())
 
+    def test_archive_extract_rejects_parent_traversal_before_path_normalization(self):
+        EVIDENCE.prepare_evidence_root(self.evidence_root, allow_outside=True)
+        archive = self.evidence_root / "selected.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("job/log.txt", "candidate evidence\n")
+        target = self.evidence_root / "real-output"
+        target.mkdir(mode=0o700)
+        linked_output = self.evidence_root / "linked-output"
+        linked_output.symlink_to(target, target_is_directory=True)
+        args = SimpleNamespace(
+            member=["job/log.txt"],
+            member_regex=None,
+            out_dir=linked_output / ".." / "selected",
+            archive=[archive],
+        )
+
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "unsafe parent component"):
+            EVIDENCE.command_archive_extract(self.evidence_root, args, ())
+        self.assertFalse((self.evidence_root / "selected").exists())
+
     def test_evidence_outputs_are_retained_across_separate_invocations(self):
         historical = self.evidence_root / "run-previous" / "logs" / "snapshot.log"
         historical.parent.mkdir(parents=True, mode=0o700)
