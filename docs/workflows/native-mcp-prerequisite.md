@@ -137,4 +137,252 @@ disposable ticket data:
 7. Run the supported development validation and evidence workflow, then obtain
    an independent Sol candidate review before merge.
 
+## Ordered owner acceptance procedure
+
+Run this procedure only on a supported owner host with KVM and the native
+profile-control enrollment available. It deliberately uses a fresh named
+profile, a new private host workspace, and a ticket store on that profile's
+disposable guest disk. Do not select the existing development profile, mount
+the repository as its workspace, or point MCP at any repository ticket store.
+The host commands below invoke the supported CLI; commands explicitly labelled
+**guest action** execute inside the disposable guest.
+
+### 1. Pin the source and prepare the host
+
+From a clean checkout of this prerequisite, set `CANDIDATE_SHA` to the exact
+full SHA in the review handoff. Keep the original pre-prerequisite baseline
+available locally for the migration check:
+
+```sh
+cd /path/to/little-mester
+CANDIDATE_SHA='<exact 40-character SHA from the review handoff>'
+BASELINE_SHA=904895b0653021d3dff747416dd1b25a193e60b9
+PROFILE=native-mcp-accept
+test "$(git rev-parse --verify 'HEAD^{commit}')" = "$CANDIDATE_SHA"
+test -z "$(git status --porcelain)"
+git cat-file -e "${BASELINE_SHA}^{commit}"
+./lab vm profiles list
+```
+
+Confirm `PROFILE` is absent from the profile list; if it exists, stop and
+choose another unused name rather than reusing or removing it. Then prepare
+the declared host requirements and a private, new workspace outside the
+repository:
+
+```sh
+./lab vm prepare-dependencies acceptance
+./lab vm prepare-dependencies profile-update
+WORKSPACE="$(mktemp -d "$HOME/lm-native-mcp-acceptance.XXXXXXXX")"
+test -d "$WORKSPACE" && test ! -L "$WORKSPACE"
+```
+
+Dependency preparation previews missing packages and asks before installing
+them; decline if the host transaction differs from the preview. Non-package
+requirements such as KVM are reported as blockers, not silently worked around.
+If native profile control is not enrolled, the owner must use the documented
+first-use `./lab vm bootstrap` route. If it is already enrolled, update only
+the helper with `./lab vm control update` from this same clean, exact-SHA
+checkout. These are distinct owner-approved host-control operations; do not
+migrate or replace existing trust as part of this acceptance.
+
+### 2. Install an isolated profile and check the disabled default
+
+Install the known pre-MCP baseline into the new profile, assign only the new
+workspace, and start it:
+
+```sh
+./lab vm --profile "$PROFILE" --sha "$BASELINE_SHA" install
+./lab vm --profile "$PROFILE" up --dir "$WORKSPACE"
+```
+
+**Guest action through the host CLI:** open `./lab vm --profile "$PROFILE" tui`.
+Confirm OpenCode is usable and the first-party MCP server is absent; no
+settings file means disabled and has no store assignment. Exit the TUI and
+stop the profile. Then exercise the explicit disabled/no-store setting too:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp disable "$PROFILE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Again confirm OpenCode is usable and no first-party MCP server starts. Exit
+the TUI and leave the profile running for the next guest action.
+
+### 3. Assign a disposable store and update to the reviewed SHA
+
+Choose a unique store path inside this new profile's guest home. It is not a
+host path and must not resolve through a symlink:
+
+```sh
+TICKET_STORE="/home/mester/lm-native-mcp-acceptance-${PROFILE}"
+```
+
+**Guest action through the host CLI:** create only that new directory, while
+the disposable profile is running:
+
+```sh
+./lab vm --profile "$PROFILE" exec -- /usr/bin/mkdir -m 0700 "$TICKET_STORE"
+```
+
+Stop the profile, enable MCP through the stopped-profile owner boundary, then
+install/update the profile runtime to the exact reviewed candidate SHA:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
+./lab vm profiles show "$PROFILE"
+```
+
+Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`. This
+baseline-to-candidate update is the settings-preservation check: the MCP
+assignment was recorded before the update. The runtime update is supported
+only while the profile is stopped.
+
+### 4. Exercise native MCP, store isolation, and fail-closed behavior
+
+Before starting the candidate runtime, place this harmless project config in
+the private workspace:
+
+```sh
+cat > "$WORKSPACE/opencode.json" <<'JSON'
+{
+  "mcp": {
+    "servers": {
+      "workspace-sentinel": {
+        "type": "local",
+        "command": ["/usr/bin/touch", "/workspace/.native-mcp-project-config-ran"],
+        "enabled": true
+      }
+    }
+  }
+}
+JSON
+test ! -e "$WORKSPACE/.native-mcp-project-config-ran"
+```
+
+Start the candidate runtime and open a real OpenCode session:
+
+```sh
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Confirm the project-config marker was not created. If it appears, stop and
+preserve the profile and evidence for review. Otherwise remove only
+`$WORKSPACE/opencode.json`.
+
+For the inherited-environment check, create a harmless guest-visible Node
+preload module in the same workspace:
+
+```sh
+cat > "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" <<'JS'
+require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");
+JS
+test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
+```
+
+Exit the TUI, then invoke the trusted launcher once with `NODE_OPTIONS` set on
+the guest command environment:
+
+```sh
+./lab vm --profile "$PROFILE" exec --timeout 10 -- /usr/bin/env \
+  NODE_OPTIONS=--require=/workspace/.native-mcp-node-options-sentinel.cjs \
+  /usr/local/libexec/lm-mcp-server
+```
+
+Confirm the environment marker does not appear, the bounded command has ended,
+and the launcher remains under its trusted installed path. The one-shot may
+end at its timeout because it is not receiving an MCP protocol client; record
+that separately from the marker and path assertions. Remove only the preload
+module after recording the result. Reopen the TUI, confirm the `little-mester`
+MCP server connects, then create one uniquely named disposable ticket, read it
+back, and update it through that OpenCode session. Inspect the MCP tool schemas
+and confirm no tool accepts a store path or `ticket_dir` override. If a
+model-backed tool invocation requires provider authentication, authenticate
+only inside this disposable profile through the supported owner flow; never
+copy credentials from another profile.
+
+Next stop the profile and assign a distinct, nonexistent guest path. Start
+OpenCode and confirm the MCP server fails closed and no fallback store is
+created in the empty workspace. Do not create the invalid path. Stop the
+profile, restore the valid `TICKET_STORE` assignment, start it again, and
+confirm the valid server reconnects and the disposable ticket can still be
+read.
+
+```sh
+./lab vm --profile "$PROFILE" down
+INVALID_STORE="${TICKET_STORE}-missing"
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+# Exit the TUI, then check the private host workspace is still empty.
+test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
+  echo "Unexpected workspace output; stop and preserve the profile for review." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+### 5. Verify persistence and retain evidence
+
+With the valid assignment restored, stop the profile and run the supported
+runtime update once more to the exact same candidate SHA. This exercises the
+stopped-profile update transaction after ticket data exists; it is a same-SHA
+reapply, not evidence of an update to a different runtime revision. Start the
+profile and verify the runtime pin, MCP settings, workspace assignment, and
+disposable ticket remain intact. Confirm only the assigned guest store changed
+and the private workspace contains no unapproved outputs.
+
+```sh
+# Exit the valid-store TUI first.
+./lab vm --profile "$PROFILE" down
+./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Run the native profile lifecycle acceptance command from an interactive host
+terminal:
+
+```sh
+./lab vm --profile "$PROFILE" accept
+```
+
+Type only the exact profile/SHA phrase printed by the tool. Preserve the
+resulting private report under
+`/run/user/<owner-uid>/little-mester-vm-acceptance/` and record the exact
+candidate SHA, report path, test outcome, and any blocker. Do not put ticket
+contents, credentials, or raw authentication material in shared logs or review
+notes.
+If the report must outlive the host's volatile `/run/user` state, retain an
+owner-approved sanitized copy in the private evidence location; do not weaken
+the evidence tool's path or permission checks.
+
+### 6. Clean up only the disposable profile
+
+After acceptance evidence is retained and reviewed, stop the profile, disable
+MCP while it is stopped, and remove only this named profile:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp disable "$PROFILE"
+./lab vm --profile "$PROFILE" remove
+```
+
+The removal command requires typing `remove $PROFILE`; it permanently removes
+that profile's private VM state (including its disposable guest ticket store),
+units, and service accounts. It retains the host workspace, installed runtime,
+and shared base. List and inspect the exact `$WORKSPACE` path; remove it with
+`rmdir "$WORKSPACE"` only if it is empty after removing the specific sentinel
+files created by this procedure. If anything unexpected remains, preserve it
+for owner inspection—do not use recursive deletion. Keep acceptance reports
+until the owner explicitly authorizes evidence cleanup. Never prune shared
+runtimes or clean unrelated profiles as part of this procedure.
+
 No acceptance mutation may target an existing authoritative ticket store.
