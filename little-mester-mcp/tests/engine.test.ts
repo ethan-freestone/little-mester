@@ -725,6 +725,66 @@ describe('TicketEngine', () => {
             })).toThrow('Ticket index path collides with a reserved ticket-store entry');
             expect(fs.readFileSync(ticketPath)).toEqual(before);
         });
+
+        it('rejects reserved index ancestors before creating store entries', () => {
+            const store = path.join(tmpDir, 'index-collision-reserved-ancestor-not-created');
+            const reservedDirectory = path.join(store, 'ticket-002.json');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(reservedDirectory, 'index.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.existsSync(reservedDirectory)).toBe(false);
+        });
+
+        it('resolves a dangling symlink parent before creating store entries', () => {
+            const store = path.join(tmpDir, 'index-collision-dangling-link-store');
+            const alias = path.join(tmpDir, 'index-collision-dangling-link-alias');
+            fs.symlinkSync(path.join(store, 'subdirectory'), alias, 'dir');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(alias, 'ticket-003.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+        });
+
+        it('rejects a non-directory index parent before creating the store', () => {
+            const store = path.join(tmpDir, 'index-collision-file-parent-store');
+            const fileParent = path.join(tmpDir, 'index-collision-file-parent');
+            fs.writeFileSync(fileParent, 'not a directory');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(fileParent, 'index.json'),
+            })).toThrow('Ticket path parent is not a directory');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.readFileSync(fileParent, 'utf8')).toBe('not a directory');
+        });
+
+        it('rejects parent traversal before a symlink can redirect the index path', () => {
+            const store = path.join(tmpDir, 'index-collision-traversal-store');
+            fs.mkdirSync(store);
+            const storeEngine = createTicketEngine({ ticketDir: store, indexPath: path.join(store, '_index.json') });
+            storeEngine.create({
+                acceptance_criteria: ['The ticket remains unchanged.'],
+                title: 'Traversal index collision',
+            });
+            const subdirectory = path.join(store, 'subdirectory');
+            fs.mkdirSync(subdirectory);
+            const storeAlias = path.join(tmpDir, 'index-collision-traversal-alias');
+            fs.symlinkSync(subdirectory, storeAlias, 'dir');
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = fs.readFileSync(ticketPath);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: `${storeAlias}/../ticket-001.json`,
+            })).toThrow('Ticket index path contains an unsafe parent component');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
+        });
     });
 
     describe('archived files from validate', () => {

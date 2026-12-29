@@ -305,31 +305,74 @@ function transactionIndexTarget(ticketDir: string, indexPath: string): string {
     return `external:${absoluteIndexPath}`;
 }
 
+function assertPathHasNoParentTraversal(value: string, label: string): void {
+    if (value.split(path.sep).includes('..')) {
+        throw new Error(`${label} contains an unsafe parent component`);
+    }
+}
+
+function resolvePathWithMissingSuffix(targetPath: string, symlinkDepth = 0): string {
+    if (symlinkDepth > 40) throw new Error('Ticket path contains too many symbolic links');
+    let current = path.resolve(targetPath);
+    const missing: string[] = [];
+    while (true) {
+        try {
+            const realCurrent = fs.realpathSync(current);
+            if (!fs.statSync(realCurrent).isDirectory()) {
+                throw new Error('Ticket path parent is not a directory');
+            }
+            return path.resolve(realCurrent, ...missing);
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+            try {
+                if (fs.lstatSync(current).isSymbolicLink()) {
+                    const target = fs.readlinkSync(current);
+                    const resolvedTarget = path.isAbsolute(target)
+                        ? target
+                        : path.resolve(path.dirname(current), target);
+                    return resolvePathWithMissingSuffix(
+                        path.resolve(resolvedTarget, ...missing),
+                        symlinkDepth + 1,
+                    );
+                }
+            } catch (linkError) {
+                const linkCode = (linkError as NodeJS.ErrnoException).code;
+                if (linkCode !== 'ENOENT' && linkCode !== 'ENOTDIR') throw linkError;
+            }
+            const parent = path.dirname(current);
+            if (parent === current) throw error;
+            missing.unshift(path.basename(current));
+            current = parent;
+        }
+    }
+}
+
 function assertIndexPathDoesNotCollide(ticketDir: string, indexPath: string): void {
     const reservedStoreEntry = (name: string): boolean =>
         name === LOCK_FILENAME
         || name === AUDIT_FILENAME
         || name === TRANSACTION_FILENAME
         || /^ticket-\d+\.json$/.test(name);
-    const rejectCollision = (storePath: string, indexParent: string): void => {
-        if (indexParent === storePath && reservedStoreEntry(path.basename(indexPath))) {
-            throw new Error('Ticket index path collides with a reserved ticket-store entry');
-        }
-    };
-    const absoluteStorePath = path.resolve(ticketDir);
-    const absoluteIndexPath = path.resolve(indexPath);
-    if (absoluteIndexPath === absoluteStorePath) {
+    const realStorePath = resolvePathWithMissingSuffix(ticketDir);
+    const realIndexParent = resolvePathWithMissingSuffix(path.dirname(indexPath));
+    const realIndexPath = path.resolve(realIndexParent, path.basename(indexPath));
+    if (realIndexPath === realStorePath) {
         throw new Error('Ticket index path must be a file, not the ticket-store directory');
     }
-    rejectCollision(absoluteStorePath, path.dirname(absoluteIndexPath));
+    const parentRelativeToStore = path.relative(realStorePath, realIndexParent);
+    const parentIsInsideStore = parentRelativeToStore === ''
+        || (parentRelativeToStore !== '..'
+            && !parentRelativeToStore.startsWith(`..${path.sep}`)
+            && !path.isAbsolute(parentRelativeToStore));
+    if (!parentIsInsideStore) return;
 
-    try {
-        rejectCollision(
-            fs.realpathSync(ticketDir),
-            fs.realpathSync(path.dirname(absoluteIndexPath)),
-        );
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const storePathComponents = parentRelativeToStore
+        ? parentRelativeToStore.split(path.sep)
+        : [];
+    storePathComponents.push(path.basename(indexPath));
+    if (storePathComponents.some(reservedStoreEntry)) {
+        throw new Error('Ticket index path collides with a reserved ticket-store entry');
     }
 }
 
@@ -1197,18 +1240,24 @@ function checkQuality(ticketDir: string): QualityResult {
 // ────────────────────────────── engine ──────────────────────────────
 
 export function createTicketEngine({
-    ticketDir,
-    indexPath,
+    ticketDir: requestedTicketDir,
+    indexPath: requestedIndexPath,
     displayTicketDir,
 }: {
     ticketDir: string;
     indexPath: string;
     displayTicketDir?: string;
 }): TicketEngine {
+    assertPathHasNoParentTraversal(requestedTicketDir, 'Ticket directory path');
+    assertPathHasNoParentTraversal(requestedIndexPath, 'Ticket index path');
+    const ticketDir = path.resolve(requestedTicketDir);
+    const indexPath = path.resolve(requestedIndexPath);
     assertIndexPathDoesNotCollide(ticketDir, indexPath);
+    isRegularFile(indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
     assertIndexPathDoesNotCollide(ticketDir, indexPath);
+    isRegularFile(indexPath);
     recoverPendingTransaction(ticketDir, indexPath);
 
     // Guard against missing/corrupt index → auto-reconstruct from disk.
@@ -1266,7 +1315,7 @@ export function createTicketEngine({
 
                 const ticket: Ticket = {
                     id: num,
-                    file_path: path.join(displayTicketDir ?? ticketDir, ticketFileName(num)),
+                    file_path: path.join(displayTicketDir ?? requestedTicketDir, ticketFileName(num)),
                     number:    num,
                     area,
                     type:     typeVal,

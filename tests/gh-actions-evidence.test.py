@@ -87,6 +87,54 @@ class EvidenceCliTests(unittest.TestCase):
         with self.assertRaisesRegex(EVIDENCE.EvidenceError, "symlink"):
             EVIDENCE.prepare_evidence_root(link, allow_outside=True)
 
+    def test_evidence_root_rejects_parent_traversal_before_normalization(self):
+        target = self.root / "target"
+        nested = target / "nested"
+        nested.mkdir(parents=True, mode=0o700)
+        link = self.root / "linked-state"
+        link.symlink_to(nested, target_is_directory=True)
+        explicit_root = link / ".." / "selected"
+
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "unsafe parent component"):
+            EVIDENCE.prepare_evidence_root(explicit_root, allow_outside=True)
+        self.assertFalse((self.root / "selected").exists())
+        self.assertFalse((target / "selected").exists())
+
+        xdg_state = link / ".."
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_state)}, clear=True):
+            default_root = EVIDENCE.default_evidence_root()
+            self.assertIn("..", default_root.parts)
+            with self.assertRaisesRegex(EVIDENCE.EvidenceError, "unsafe parent component"):
+                EVIDENCE.prepare_evidence_root(default_root, allow_outside=True)
+        self.assertFalse((self.root / "little-mester").exists())
+        self.assertFalse((target / "little-mester").exists())
+
+    def test_evidence_path_entrypoints_reject_parent_traversal(self):
+        EVIDENCE.prepare_evidence_root(self.evidence_root, allow_outside=True)
+        target = self.evidence_root / "real-output"
+        nested = target / "nested"
+        nested.mkdir(parents=True, mode=0o700)
+        linked = self.evidence_root / "linked-output"
+        linked.symlink_to(nested, target_is_directory=True)
+        unsafe = linked / ".." / "selected"
+
+        self.assertFalse(EVIDENCE.within(unsafe, self.evidence_root))
+        calls = (
+            lambda: EVIDENCE.resolve_input_path(unsafe / "input.txt", self.evidence_root),
+            lambda: EVIDENCE.read_evidence_file(unsafe / "input.txt"),
+            lambda: EVIDENCE.output_path(unsafe, self.evidence_root),
+            lambda: EVIDENCE.ensure_private_dir(unsafe),
+            lambda: EVIDENCE.private_write(unsafe / "output.txt", b"must not write"),
+            lambda: EVIDENCE._open_evidence_directory(unsafe, create=True),
+        )
+        for call in calls:
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(EVIDENCE.EvidenceError, "unsafe parent component"):
+                    call()
+
+        self.assertFalse((self.evidence_root / "selected").exists())
+        self.assertFalse((target / "selected").exists())
+
     def test_evidence_writes_refuse_root_replacement_after_validation(self):
         root = self.root / "pinned-evidence"
         root.mkdir(mode=0o700)

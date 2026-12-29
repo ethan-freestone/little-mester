@@ -425,8 +425,8 @@ contains no unapproved outputs.
 
 Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, then read
 the implementation-SHA disposable ticket again through the connected MCP
-server. Record the distinct-SHA migration result separately from candidate
-runtime qualification.
+server. Record this as candidate-SHA profile-update/settings/workspace/ticket
+persistence evidence, separately from the implementation-SHA checks.
 
 Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
 re-create the same project-config sentinel, restart the TUI, and confirm its
@@ -440,7 +440,13 @@ module after recording the candidate-SHA outcome.
 
 Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
 a second uniquely named disposable ticket, read it back, and update it. Then
-test fail-closed behavior on the candidate SHA using a distinct nonexistent
+invoke `mester_tickets_create` once with the same required ticket fields and
+an extra `ticket_dir` argument pointing to `/workspace`. Require input/schema
+rejection, verify `mester_tickets_search` finds no ticket with that unique
+probe title, and confirm the private host workspace is still empty. This
+override probe must not create a ticket in either location.
+
+Test fail-closed behavior on the candidate SHA using a distinct nonexistent
 assignment:
 
 ```sh
@@ -464,6 +470,28 @@ test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
 Confirm both disposable tickets remain readable through the candidate-SHA MCP
 server. Record each behavior against the SHA that actually ran it; an
 implementation-SHA pass does not count as candidate-SHA evidence.
+
+While still on the candidate SHA, test explicit disabled/no-store behavior:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp disable "$PROFILE"
+./lab vm profiles show "$PROFILE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Confirm OpenCode remains usable, the first-party MCP server does not start, and
+the disabled setting has no store assignment. Exit the TUI and stop the
+profile. Re-enable the valid `TICKET_STORE`, restart the candidate profile,
+and confirm both disposable tickets are still readable:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
 
 Run the native profile lifecycle acceptance command from an interactive host
 terminal:
@@ -527,11 +555,13 @@ implementation_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
 implementation_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
 implementation_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
 implementation_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
-distinct_sha_settings_and_ticket_persistence=<PASS|FAIL|BLOCKED>
+candidate_sha_profile_update_settings_workspace_ticket_persistence=<PASS|FAIL|BLOCKED>
 candidate_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
 candidate_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
 candidate_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
 candidate_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
+candidate_sha_disabled_no_store=<PASS|FAIL|BLOCKED>
+candidate_sha_store_path_override_rejected_no_write=<PASS|FAIL|BLOCKED>
 development_validation=<PASS|FAIL|BLOCKED>
 hosted_run_id_and_status=<exact run ID and observed status>
 saved_hosted_evidence_path=<owner-private saved evidence path>

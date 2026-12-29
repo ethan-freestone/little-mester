@@ -44,8 +44,7 @@ def default_evidence_root() -> pathlib.Path:
     state_home = pathlib.Path(raw_state_home) if raw_state_home else pathlib.Path.home() / ".local" / "state"
     if not state_home.is_absolute():
         state_home = pathlib.Path.home() / ".local" / "state"
-    return pathlib.Path(os.path.abspath(
-        state_home / "little-mester" / "gh-actions-evidence"))
+    return state_home / "little-mester" / "gh-actions-evidence"
 
 
 DEFAULT_EVIDENCE_ROOT = default_evidence_root()
@@ -98,9 +97,11 @@ def validate_repo(path: pathlib.Path) -> pathlib.Path:
 
 def within(path: pathlib.Path, root: pathlib.Path) -> bool:
     try:
-        path.resolve(strict=False).relative_to(root.resolve())
+        candidate = absolute_path_without_parent_traversal(path, "evidence path")
+        approved_root = absolute_path_without_parent_traversal(root, "evidence root")
+        candidate.resolve(strict=False).relative_to(approved_root.resolve())
         return True
-    except (OSError, ValueError):
+    except (EvidenceError, OSError, ValueError):
         return False
 
 
@@ -113,14 +114,15 @@ def absolute_path_without_parent_traversal(path: pathlib.Path, label: str) -> pa
 
 def within_lexical(path: pathlib.Path, root: pathlib.Path) -> bool:
     try:
-        pathlib.Path(os.path.abspath(path)).relative_to(pathlib.Path(os.path.abspath(root)))
+        absolute_path_without_parent_traversal(path, "evidence path").relative_to(
+            absolute_path_without_parent_traversal(root, "evidence root"))
         return True
-    except (OSError, ValueError):
+    except (EvidenceError, OSError, ValueError):
         return False
 
 
 def reject_symlink_components(path: pathlib.Path) -> None:
-    absolute = pathlib.Path(os.path.abspath(path))
+    absolute = absolute_path_without_parent_traversal(path, "evidence path")
     current = pathlib.Path(absolute.anchor)
     for part in absolute.parts[1:]:
         current = current / part
@@ -138,7 +140,7 @@ def reject_symlink_components(path: pathlib.Path) -> None:
 
 def _ensure_private_dir_by_path(path: pathlib.Path) -> pathlib.Path:
     try:
-        path = pathlib.Path(os.path.abspath(path))
+        path = absolute_path_without_parent_traversal(path, "evidence directory path")
         reject_symlink_components(path)
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         reject_symlink_components(path)
@@ -185,6 +187,7 @@ def _open_directory_path_without_symlinks(path: pathlib.Path) -> int:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     current_fd: int | None = None
     try:
+        path = absolute_path_without_parent_traversal(path, "evidence directory path")
         current_fd = os.open(path.anchor, flags)
         for component in path.parts[1:]:
             next_fd = os.open(component, flags, dir_fd=current_fd)
@@ -204,7 +207,7 @@ def _open_directory_path_without_symlinks(path: pathlib.Path) -> int:
 
 def _open_evidence_directory(path: pathlib.Path, *, create: bool) -> int:
     if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
-        absolute = pathlib.Path(os.path.abspath(path))
+        absolute = absolute_path_without_parent_traversal(path, "evidence directory path")
         return _open_directory_path_without_symlinks(absolute)
 
     _assert_active_evidence_root()
@@ -250,7 +253,7 @@ def _open_evidence_directory(path: pathlib.Path, *, create: bool) -> int:
 def ensure_private_dir(path: pathlib.Path) -> pathlib.Path:
     if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
         return _ensure_private_dir_by_path(path)
-    absolute = pathlib.Path(os.path.abspath(path))
+    absolute = absolute_path_without_parent_traversal(path, "evidence directory path")
     try:
         absolute.relative_to(ACTIVE_EVIDENCE_ROOT)
     except ValueError:
@@ -265,7 +268,7 @@ def prepare_evidence_root(path: pathlib.Path, allow_outside: bool) -> pathlib.Pa
     candidate = path.expanduser()
     if not candidate.is_absolute():
         candidate = pathlib.Path.cwd() / candidate
-    resolved = pathlib.Path(os.path.abspath(candidate))
+    resolved = absolute_path_without_parent_traversal(candidate, "evidence root")
     if not allow_outside and not within_lexical(resolved, APPROVED_EVIDENCE_ROOT):
         raise EvidenceError("evidence root must remain under the approved XDG state directory")
     private = _ensure_private_dir_by_path(resolved)
@@ -303,7 +306,7 @@ def resolve_input_path(value: pathlib.Path, evidence_root: pathlib.Path) -> path
 def read_evidence_file(path: pathlib.Path, *,
                        max_bytes: int = MAX_TOTAL_MEMBER_BYTES) -> bytes:
     """Read an evidence file through a descriptor rooted beneath pinned XDG state."""
-    absolute = pathlib.Path(os.path.abspath(path))
+    absolute = absolute_path_without_parent_traversal(path, "input path")
     parent_fd: int | None = None
     file_fd: int | None = None
     try:
@@ -648,8 +651,9 @@ class GitHubAPI:
 
 
 def private_write(path: pathlib.Path, data: bytes) -> None:
+    path = absolute_path_without_parent_traversal(path, "output path")
     if ACTIVE_EVIDENCE_ROOT_FD is not None:
-        absolute = absolute_path_without_parent_traversal(path, "output path")
+        absolute = path
         parent_fd = _open_evidence_directory(absolute.parent, create=True)
         fd: int | None = None
         created = False
