@@ -351,3 +351,17 @@ hosted CI and owner acceptance.
 Preserve existing security boundaries and qualified functionality.
 Prefer supported upstream mechanisms, reduced complexity and
 measurable improvements over additional custom infrastructure.
+
+### Consolidation child 1: development and performance baseline
+
+Before restructuring the implementation, establish reproducible
+code-size, architecture, resource-use and performance measurements.
+
+Qualify the named-profile self-development workflow, including
+worktree-aware agent review, ticket tooling and CI evidence.
+
+Investigate and address evidenced performance bottlenecks without
+weakening existing qualification or security guarantees.
+
+Retain baseline measurements for comparison during final Phase 1
+qualification.
