@@ -8,7 +8,7 @@
   "title": "Consolidation child 1 — development and performance baseline",
   "objective": "Establish reproducible architecture, code-size, resource-use, and lifecycle/CI performance baselines; investigate the measured startup critical path; implement narrowly scoped evidence-backed improvements without reducing qualification coverage; and make local Git identity configuration portable without disturbing the owner’s local settings.",
   "created_at": "2026-12-30T15:35:55.402Z",
-  "updated_at": "2026-12-30T17:34:03.435Z",
+  "updated_at": "2026-12-30T17:35:10.093Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -93,7 +93,8 @@
       "Actual guest hostname little-mester-profile-lm-dev-vm; supported profile settings report /workspace/docs/tickets.",
       "TUI-held lifecycle operation lock causes arbitrary guest exec to return named-profile-busy; the command is not assumed read-only. Lock unchanged; separate diagnostics UX deferred to consolidation child 4.",
       "Sol's no-findings review covered exact candidate 0bcee427c6b89d1468dff504eafd96ed8ddcbbf2; current edits are not yet committed or reviewed.",
-      "Full local tests/vm-profile-control.test.py: 351 tests ran, with 1 failure, 2 errors, and 6 skipped. Reported errors were a dev mount-boundary refusal during state removal and an unsafe runtime-root identity during pruning; the collision test then observed the mount-boundary refusal instead of its expected duplicate error. The focused HostedProfileTrustBoundaryTests subset passed 12/12."
+      "Full local tests/vm-profile-control.test.py: 351 tests ran, with 1 failure, 2 errors, and 6 skipped. Reported errors were a dev mount-boundary refusal during state removal and an unsafe runtime-root identity during pruning; the collision test then observed the mount-boundary refusal instead of its expected duplicate error. The focused HostedProfileTrustBoundaryTests subset passed 12/12.",
+      "Correction to the preceding review note: the MCP-reference and warm-boot readiness changes are committed as b37c9b46baf8fdcf3ecea20fc877a6885fd32beb. This exact source candidate is awaiting the requested independent Sol review."
     ]
   },
   "models_used": []
