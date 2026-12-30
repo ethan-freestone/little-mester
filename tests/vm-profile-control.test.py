@@ -5192,6 +5192,8 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
         source = inspect.getsource(CI_PROFILE.qualify_populated_mcp_store_update)
         self.assertIn('"--sha", target_sha, "update"', source)
         self.assertIn("profile_mcp_ticket_probe_command", source)
+        self.assertIn('diagnostic_stage="profile_populated_mcp_runtime_update"', source)
+        self.assertIn("primary_evidence", source)
         self.assertIn("disk_before_update == disk_after_update", source)
         self.assertIn("different_mcp_bundle_compatibility=NOT_TESTED", source)
         self.assertIn("same_mcp_bundle=true", source)
@@ -5206,7 +5208,10 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
         enrolled_source = inspect.getsource(CI_PROFILE.qualification_enrolled)
         parent_source = inspect.getsource(CI_PROFILE.qualification)
         self.assertIn('"native_mcp_store_prepare"', enrolled_source)
-        self.assertIn("*enrolled_mode], timeout=4200, check=False", parent_source)
+        self.assertIn("*enrolled_mode], timeout=12600, check=False", parent_source)
+        self.assertIn("capture_diagnostics=True, kill_after=5", parent_source)
+        self.assertIn("_merge_stage_report(stage_report_path)", parent_source)
+        self.assertIn("except (OSError, subprocess.SubprocessError)", parent_source)
         tree = ast.parse(enrolled_source)
         stages = [
             node for node in ast.walk(tree)
@@ -5264,6 +5269,9 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
                 workspace, os.getuid())
             self.assertEqual(
                 (os.lstat(fixture).st_dev, os.lstat(fixture).st_ino), identities["dir:."])
+            self.assertEqual(
+                (os.lstat(workspace).st_dev, os.lstat(workspace).st_ino),
+                identities["workspace"])
             changed = fixture / "src/assigned-workspace.mjs"
             expected = files["src/assigned-workspace.mjs"]
             changed.write_bytes(expected + b"unexpected guest edit\n")
@@ -5277,12 +5285,16 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
             remove_staged = CI_PROFILE._remove_staged_profile_development_fixture
             observed_staging_paths = []
 
-            def verify_staging(path, owner_uid, expected_files, expected_identities):
-                self.assertNotEqual(path.parent, workspace)
+            def verify_staging(staging_fd, fixture_name, owner_uid,
+                               expected_files, expected_identities):
+                staging_info = os.fstat(staging_fd)
+                self.assertTrue(stat.S_ISDIR(staging_info.st_mode))
+                self.assertTrue(fixture_name.startswith(".lm-profile-dev-"))
                 self.assertFalse(fixture.exists(),
                                  "fixture must leave the guest-visible tree before validation")
-                observed_staging_paths.append(path)
-                remove_staged(path, owner_uid, expected_files, expected_identities)
+                observed_staging_paths.append((staging_info.st_dev, staging_info.st_ino))
+                remove_staged(
+                    staging_fd, fixture_name, owner_uid, expected_files, expected_identities)
 
             with mock.patch.object(
                     CI_PROFILE, "_remove_staged_profile_development_fixture",
@@ -5291,6 +5303,102 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
                     workspace, fixture, os.getuid(), files, identities)
             self.assertEqual(len(observed_staging_paths), 1)
             self.assertFalse(fixture.exists())
+
+    def test_development_fixture_cleanup_blocks_writes_after_staging(self):
+        with tempfile.TemporaryDirectory(prefix="profile-development-race-") as raw:
+            workspace = pathlib.Path(raw)
+            workspace.chmod(0o700)
+            fixture, files, identities = CI_PROFILE.create_profile_development_fixture(
+                workspace, os.getuid())
+            source = fixture / "src" / "assigned-workspace.mjs"
+            expected = files["src/assigned-workspace.mjs"]
+            rename = CI_PROFILE._rename_profile_fixture_noreplace
+            changed = False
+
+            def mutate_after_initial_validation(
+                    source_fd, source_name, source_identity,
+                    target_fd, target_name, target_identity):
+                nonlocal changed
+                if source_name == "assigned-workspace.mjs" and not changed:
+                    with self.assertRaises(BlockingIOError):
+                        os.open(
+                            source_name, os.O_WRONLY | os.O_NONBLOCK,
+                            dir_fd=source_fd)
+                    changed = True
+                return rename(
+                    source_fd, source_name, source_identity,
+                    target_fd, target_name, target_identity)
+
+            with mock.patch.object(
+                    CI_PROFILE, "_rename_profile_fixture_noreplace",
+                    side_effect=mutate_after_initial_validation):
+                CI_PROFILE.cleanup_profile_development_fixture(
+                    workspace, fixture, os.getuid(), files, identities)
+            self.assertTrue(changed)
+            self.assertFalse(fixture.exists())
+
+    def test_development_fixture_cleanup_preserves_preexisting_writer_handle(self):
+        with tempfile.TemporaryDirectory(prefix="profile-development-open-writer-") as raw:
+            workspace = pathlib.Path(raw)
+            workspace.chmod(0o700)
+            fixture, files, identities = CI_PROFILE.create_profile_development_fixture(
+                workspace, os.getuid())
+            source = fixture / "src" / "assigned-workspace.mjs"
+            writer_fd = os.open(source, os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "active or unsupported writer"):
+                    CI_PROFILE.cleanup_profile_development_fixture(
+                        workspace, fixture, os.getuid(), files, identities)
+                self.assertEqual(source.read_bytes(), files["src/assigned-workspace.mjs"])
+                self.assertTrue((fixture / "package.json").exists())
+                os.lseek(writer_fd, 0, os.SEEK_SET)
+                payload = b"preserved through retained writer handle\n"
+                os.write(writer_fd, payload)
+                os.ftruncate(writer_fd, len(payload))
+                self.assertEqual(
+                    source.read_bytes(), payload)
+            finally:
+                os.close(writer_fd)
+
+    def test_fixture_rename_uses_opened_parent_identity_and_never_replaces(self):
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-rename-") as raw:
+            root = pathlib.Path(raw)
+            source = root / "source"
+            target = root / "target"
+            redirect = root / "redirect"
+            source.mkdir()
+            target.mkdir()
+            redirect.mkdir()
+            (source / "item").write_text("source", encoding="ascii")
+            source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            target_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                source_info = os.fstat(source_fd)
+                target_info = os.fstat(target_fd)
+                expected_source = (source_info.st_dev, source_info.st_ino)
+                expected_target = (target_info.st_dev, target_info.st_ino)
+                moved_source = root / "source-opened"
+                source.rename(moved_source)
+                source.symlink_to(redirect, target_is_directory=True)
+                CI_PROFILE._rename_profile_fixture_noreplace(
+                    source_fd, "item", expected_source,
+                    target_fd, "item", expected_target)
+                self.assertEqual((target / "item").read_text(encoding="ascii"), "source")
+                self.assertFalse((redirect / "item").exists())
+
+                (moved_source / "blocked").write_text("keep", encoding="ascii")
+                (target / "blocked").write_text("existing", encoding="ascii")
+                with self.assertRaises(FileExistsError):
+                    CI_PROFILE._rename_profile_fixture_noreplace(
+                        source_fd, "blocked", expected_source,
+                        target_fd, "blocked", expected_target)
+                self.assertEqual(
+                    (target / "blocked").read_text(encoding="ascii"), "existing")
+                self.assertEqual(
+                    (moved_source / "blocked").read_text(encoding="ascii"), "keep")
+            finally:
+                os.close(source_fd)
+                os.close(target_fd)
 
     def test_native_mcp_guest_probe_uses_protected_launcher_and_checks_store_integrity(self):
         store = CI_PROFILE.PROFILE_MCP_STORE_PREFIX + "b" * 32
@@ -5314,9 +5422,12 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
         self.assertIn("store_sha256", script)
         self.assertIn("os.umask(0o077)", script)
         self.assertIn("readline(65537)", script)
-        self.assertIn("os.scandir(store_fd)", script)
+        self.assertIn("os.scandir(fd)", script)
         self.assertIn("len(names)>=256", script)
-        self.assertIn("total_size>67108864", script)
+        self.assertIn("total>67108864", script)
+        self.assertLess(script.index("preflight_names=store_names(store_fd)"),
+                        script.index('subprocess.Popen(["/usr/local/libexec/lm-mcp-server"]'))
+        self.assertIn("assigned ticket store changed before post-engine inventory", script)
         self.assertIn("os.O_NONBLOCK", script)
         self.assertNotIn("sudo", script)
 

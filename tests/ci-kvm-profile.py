@@ -11,6 +11,7 @@ import base64
 import contextlib
 import ctypes
 import errno
+import fcntl
 import grp
 import hashlib
 import importlib.machinery
@@ -859,25 +860,29 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
         env: dict[str, str] | None = None, reporter=None, stage: Stage | None = None,
         diagnostic_stage: str | None = None,
         progress_interval: float = 0, progress=None,
-        capture_diagnostics: bool = False) -> subprocess.CompletedProcess:
+        capture_diagnostics: bool = False,
+        kill_after: float = 0) -> subprocess.CompletedProcess:
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
     global PROFILE_LAST_COMMAND_SEQUENCE
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_LAST_COMMAND_SEQUENCE += 1
     PROFILE_LAST_COMMAND = list(argv)
-    PROFILE_LAST_COMMAND_STAGE = stage.value if stage is not None else diagnostic_stage
+    PROFILE_LAST_COMMAND_STAGE = (
+        diagnostic_stage if diagnostic_stage is not None
+        else stage.value if stage is not None else None)
     PROFILE_LAST_COMMAND_RESULT = None
-    if stage is not None:
-        PROFILE_QUALIFICATION_PHASE = stage.value
-    elif diagnostic_stage is not None:
+    if diagnostic_stage is not None:
         PROFILE_QUALIFICATION_PHASE = diagnostic_stage
+    elif stage is not None:
+        PROFILE_QUALIFICATION_PHASE = stage.value
     try:
         if capture_diagnostics:
             result = STAGE_REPORTING.run_process(
                 argv, timeout=timeout, capture=True, stream=True,
                 output_limit=SINGLETON_CI.DIAGNOSTIC_CAPTURE_LIMIT,
                 reporter=reporter, stage=stage, operation=pathlib.Path(argv[0]).name,
-                progress_interval=progress_interval, progress=progress, env=env)
+                progress_interval=progress_interval, progress=progress, env=env,
+                kill_after=kill_after)
             for name in ("stdout", "stderr"):
                 value = getattr(result, name)
                 if isinstance(value, bytes):
@@ -889,6 +894,8 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
                 "truncated": bool(getattr(result, "output_truncated", False)),
             }
         else:
+            if kill_after:
+                raise ValueError("graceful timeout escalation requires diagnostic capture")
             result = SINGLETON_CI.run(
                 argv, timeout=timeout, check=False, capture=False, stream=True, env=env,
                 reporter=reporter, stage=stage, progress_interval=progress_interval,
@@ -1296,13 +1303,15 @@ def _qualification_failure_outcomes(error: BaseException | None) -> list[str]:
 
 def timed_run(label: Stage, argv: list[str], *, timeout: int,
               env: dict[str, str] | None = None, progress=None,
-              check: bool = True, capture_diagnostics: bool = False
+              check: bool = True, capture_diagnostics: bool = False,
+              diagnostic_stage: str | None = None, kill_after: float = 0
               ) -> subprocess.CompletedProcess:
     timer = STAGE_REPORTING.StageTimer()
     with timer.timed_stage(label):
         return run(argv, timeout=timeout, check=check, env=env, reporter=timer,
                    stage=label, progress_interval=15, progress=progress,
-                   capture_diagnostics=capture_diagnostics)
+                   capture_diagnostics=capture_diagnostics,
+                   diagnostic_stage=diagnostic_stage, kill_after=kill_after)
 
 
 def capture_profile_journal_cursor() -> None:
@@ -2500,6 +2509,9 @@ def create_profile_development_fixture(
     filename = ".lm-profile-dev-" + uuid.uuid4().hex
     root = workspace / filename
     files = profile_development_fixture_files("/workspace/" + filename)
+    workspace_info = os.lstat(workspace)
+    if not stat.S_ISDIR(workspace_info.st_mode) or stat.S_ISLNK(workspace_info.st_mode):
+        raise RuntimeError("preserving changed assigned development workspace")
     os.mkdir(root, 0o700)
     os.chmod(root, 0o700, follow_symlinks=False)
     owner_gid = pwd.getpwuid(owner_uid).pw_gid
@@ -2539,9 +2551,16 @@ def create_profile_development_fixture(
             finally:
                 os.close(fd)
         identities = {
+            "workspace": (workspace_info.st_dev, workspace_info.st_ino),
             **{f"dir:{key}": identity for key, identity in created_directories.items()},
             **{f"file:{key}": identity for key, identity in created_files.items()},
         }
+        workspace_after = os.lstat(workspace)
+        if ((workspace_after.st_dev, workspace_after.st_ino)
+                != identities["workspace"]
+                or not stat.S_ISDIR(workspace_after.st_mode)
+                or stat.S_ISLNK(workspace_after.st_mode)):
+            raise RuntimeError("preserving changed assigned development workspace")
         return root, files, identities
     except BaseException:
         for relative, identity in created_files.items():
@@ -2574,69 +2593,145 @@ def create_profile_development_fixture(
 def cleanup_profile_development_fixture(
         workspace: pathlib.Path, fixture: pathlib.Path, owner_uid: int,
         files: dict[str, bytes], identities: dict[str, tuple[int, int]]) -> None:
-    """Move the fixture out of the guest-visible tree before exact-inode cleanup."""
+    """Stage the guest fixture, then remove only exact inodes via held dirfds."""
     if fixture.parent != workspace or re.fullmatch(r"\.lm-profile-dev-[a-f0-9]{32}",
                                                    fixture.name) is None:
         raise RuntimeError("preserving development fixture outside its exact workspace path")
-    root_info = os.lstat(fixture)
-    if ((root_info.st_dev, root_info.st_ino) != identities.get("dir:.")
-            or not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)):
+    workspace_identity = identities.get("workspace")
+    root_identity = identities.get("dir:.")
+    if workspace_identity is None or root_identity is None:
+        raise RuntimeError("preserving development fixture without its parent identity")
+    workspace_fd = os.open(
+        workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    workspace_info = os.fstat(workspace_fd)
+    if ((workspace_info.st_dev, workspace_info.st_ino) != workspace_identity
+            or not stat.S_ISDIR(workspace_info.st_mode)):
+        os.close(workspace_fd)
+        raise RuntimeError("preserving changed assigned development workspace")
+    try:
+        root_info = os.stat(fixture.name, dir_fd=workspace_fd, follow_symlinks=False)
+    except BaseException:
+        os.close(workspace_fd)
+        raise
+    if ((root_info.st_dev, root_info.st_ino) != root_identity
+            or not stat.S_ISDIR(root_info.st_mode)):
+        os.close(workspace_fd)
         raise RuntimeError("preserving changed profile development fixture directory")
 
-    staging_parent = None
-    staging_info = None
+    staging_parent_fd = None
+    staging_name = None
+    staging_fd = None
+    staging_identity = None
     for parent in dict.fromkeys((pathlib.Path(tempfile.gettempdir()), workspace.parent)):
+        base_fd = None
+        candidate_fd = None
+        candidate_name = None
         try:
+            base_fd = os.open(
+                parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             candidate = pathlib.Path(tempfile.mkdtemp(
                 prefix=".lm-profile-dev-cleanup-", dir=parent))
+            candidate_name = candidate.name
+            candidate_info = os.stat(candidate_name, dir_fd=base_fd, follow_symlinks=False)
+            candidate_fd = os.open(
+                candidate_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=base_fd)
+            opened = os.fstat(candidate_fd)
+            if ((opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino)
+                    or not stat.S_ISDIR(opened.st_mode)):
+                continue
+            os.fchmod(candidate_fd, 0o700)
+            opened = os.fstat(candidate_fd)
+            if opened.st_dev == root_info.st_dev:
+                staging_parent_fd = base_fd
+                staging_name = candidate_name
+                staging_fd = candidate_fd
+                staging_identity = (opened.st_dev, opened.st_ino)
+                base_fd = candidate_fd = None
+                break
+            current = os.stat(candidate_name, dir_fd=base_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino):
+                os.rmdir(candidate_name, dir_fd=base_fd)
         except OSError:
-            continue
-        os.chmod(candidate, 0o700, follow_symlinks=False)
-        candidate_info = os.lstat(candidate)
-        if candidate_info.st_dev == root_info.st_dev:
-            staging_parent = candidate
-            staging_info = candidate_info
-            break
-        candidate.rmdir()
-    if staging_parent is None or staging_info is None:
-        raise RuntimeError("preserving development fixture without a same-filesystem private staging path")
-    staging_identity = (staging_info.st_dev, staging_info.st_ino)
-    staged_fixture = staging_parent / fixture.name
-    moved = False
+            pass
+        finally:
+            if candidate_fd is not None:
+                os.close(candidate_fd)
+            if base_fd is not None:
+                os.close(base_fd)
+    if (staging_parent_fd is None or staging_name is None or staging_fd is None
+            or staging_identity is None):
+        os.close(workspace_fd)
+        raise RuntimeError(
+            "preserving development fixture without a same-filesystem private staging path")
+
     try:
-        _rename_profile_fixture_noreplace(fixture, staged_fixture)
-        moved = True
-        staged_info = os.lstat(staged_fixture)
-        if (staged_info.st_dev, staged_info.st_ino) != identities["dir:."]:
-            if not os.path.lexists(fixture):
-                _rename_profile_fixture_noreplace(staged_fixture, fixture)
-                moved = False
+        _rename_profile_fixture_noreplace(
+            workspace_fd, fixture.name, workspace_identity,
+            staging_fd, fixture.name, staging_identity)
+        staged_info = os.stat(fixture.name, dir_fd=staging_fd, follow_symlinks=False)
+        if (staged_info.st_dev, staged_info.st_ino) != root_identity:
+            try:
+                os.stat(fixture.name, dir_fd=workspace_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                _rename_profile_fixture_noreplace(
+                    staging_fd, fixture.name, staging_identity,
+                    workspace_fd, fixture.name, workspace_identity)
             raise RuntimeError("preserving changed profile development fixture directory")
         _remove_staged_profile_development_fixture(
-            staged_fixture, owner_uid, files, identities)
-        moved = False
-        os.rmdir(staging_parent)
+            staging_fd, fixture.name, owner_uid, files, identities)
+        current_staging = os.stat(
+            staging_name, dir_fd=staging_parent_fd, follow_symlinks=False)
+        if (current_staging.st_dev, current_staging.st_ino) != staging_identity:
+            raise RuntimeError("preserving replaced profile development staging directory")
+        os.rmdir(staging_name, dir_fd=staging_parent_fd)
     except BaseException:
-        if moved and os.path.lexists(staged_fixture) and not os.path.lexists(fixture):
+        try:
+            staged_info = os.stat(fixture.name, dir_fd=staging_fd, follow_symlinks=False)
             try:
-                _rename_profile_fixture_noreplace(staged_fixture, fixture)
-                moved = False
-            except OSError:
+                os.stat(fixture.name, dir_fd=workspace_fd, follow_symlinks=False)
+                source_present = True
+            except FileNotFoundError:
+                source_present = False
+        except FileNotFoundError:
+            staged_info = None
+            source_present = True
+        if (staged_info is not None
+                and (staged_info.st_dev, staged_info.st_ino) == root_identity
+                and not source_present):
+            try:
+                _rename_profile_fixture_noreplace(
+                    staging_fd, fixture.name, staging_identity,
+                    workspace_fd, fixture.name, workspace_identity)
+            except (OSError, RuntimeError):
                 pass
         try:
-            current_staging = os.lstat(staging_parent)
+            current_staging = os.stat(
+                staging_name, dir_fd=staging_parent_fd, follow_symlinks=False)
             if ((current_staging.st_dev, current_staging.st_ino) == staging_identity
                     and stat.S_ISDIR(current_staging.st_mode)
                     and current_staging.st_uid == owner_uid
                     and stat.S_IMODE(current_staging.st_mode) == 0o700):
-                staging_parent.rmdir()
+                os.rmdir(staging_name, dir_fd=staging_parent_fd)
         except OSError:
             pass
         raise
+    finally:
+        os.close(staging_fd)
+        os.close(staging_parent_fd)
+        os.close(workspace_fd)
 
 
-def _rename_profile_fixture_noreplace(source: pathlib.Path, target: pathlib.Path) -> None:
-    """Atomically rename a fixture path without replacing a guest-created target."""
+def _rename_profile_fixture_noreplace(
+        source_parent_fd: int, source_name: str,
+        source_parent_identity: tuple[int, int],
+        target_parent_fd: int, target_name: str,
+        target_parent_identity: tuple[int, int]) -> None:
+    """Rename between verified directory descriptors without replacing a target."""
+    if any(not name or name in (".", "..") or "/" in name
+           for name in (source_name, target_name)):
+        raise RuntimeError("fixture rename names must be single path components")
     try:
         renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
     except AttributeError as error:
@@ -2644,58 +2739,89 @@ def _rename_profile_fixture_noreplace(source: pathlib.Path, target: pathlib.Path
     renameat2.argtypes = (
         ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     renameat2.restype = ctypes.c_int
-    source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        target_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            result = renameat2(
-                source_fd, os.fsencode(source.name), target_fd, os.fsencode(target.name), 1)
-            if result != 0:
-                error_number = ctypes.get_errno()
-                raise OSError(error_number, os.strerror(error_number), str(target))
-        finally:
-            os.close(target_fd)
-    finally:
-        os.close(source_fd)
+    for fd, expected in ((source_parent_fd, source_parent_identity),
+                         (target_parent_fd, target_parent_identity)):
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+            raise RuntimeError("preserving replaced fixture rename directory")
+    result = renameat2(
+        source_parent_fd, os.fsencode(source_name),
+        target_parent_fd, os.fsencode(target_name), 1)
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), target_name)
 
 
 def _remove_staged_profile_development_fixture(
-        fixture: pathlib.Path, owner_uid: int, files: dict[str, bytes],
+        staging_fd: int, fixture_name: str, owner_uid: int, files: dict[str, bytes],
         identities: dict[str, tuple[int, int]]) -> None:
-    """Remove validated fixture entries after the root is no longer guest-visible."""
+    """Remove validated fixture entries through held descriptors and checked renames."""
     owner_gid = pwd.getpwuid(owner_uid).pw_gid
     expected_keys = {"dir:."}
-    expected_keys.update(f"dir:{pathlib.PurePosixPath(relative).parent.name}"
-                         for relative in files
-                         if pathlib.PurePosixPath(relative).parent != pathlib.PurePosixPath("."))
+    expected_keys.update(
+        f"dir:{pathlib.PurePosixPath(relative).parent}"
+        for relative in files
+        if pathlib.PurePosixPath(relative).parent != pathlib.PurePosixPath("."))
     expected_keys.update(f"file:{relative}" for relative in files)
-    if set(identities) != expected_keys:
-        raise RuntimeError("preserving profile development fixture with an invalid identity manifest")
+    if set(identities) - {"workspace"} != expected_keys:
+        raise RuntimeError(
+            "preserving profile development fixture with an invalid identity manifest")
 
-    for key in sorted(expected_keys):
-        if not key.startswith("dir:"):
-            continue
-        relative = key.removeprefix("dir:")
-        directory = fixture if relative == "." else fixture / relative
-        info = os.lstat(directory)
-        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or (info.st_dev, info.st_ino) != identities[key]
-                or info.st_uid != owner_uid or info.st_gid != owner_gid
-                or stat.S_IMODE(info.st_mode) != 0o700):
-            raise RuntimeError("preserving changed profile development fixture directory")
+    staging_info = os.fstat(staging_fd)
+    staging_identity = (staging_info.st_dev, staging_info.st_ino)
+    root_fd = os.open(
+        fixture_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=staging_fd)
+    opened_root = os.fstat(root_fd)
+    if ((opened_root.st_dev, opened_root.st_ino) != identities["dir:."]
+            or opened_root.st_uid != owner_uid or opened_root.st_gid != owner_gid
+            or stat.S_IMODE(opened_root.st_mode) != 0o700):
+        os.close(root_fd)
+        raise RuntimeError("preserving changed profile development fixture directory")
+    directory_fds = {".": root_fd}
+    file_fds: dict[str, int] = {}
+    leased_fds: set[int] = set()
+    moved_name = None
+    move_restore = None
+    previous_sigio = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        for key in sorted(expected_keys):
+            if not key.startswith("dir:") or key == "dir:.":
+                continue
+            relative = key.removeprefix("dir:")
+            directory_fd = os.open(
+                relative, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=root_fd)
+            directory_info = os.fstat(directory_fd)
+            if ((directory_info.st_dev, directory_info.st_ino) != identities[key]
+                    or directory_info.st_uid != owner_uid
+                    or directory_info.st_gid != owner_gid
+                    or stat.S_IMODE(directory_info.st_mode) != 0o700):
+                os.close(directory_fd)
+                raise RuntimeError("preserving changed profile development fixture directory")
+            directory_fds[relative] = directory_fd
 
-    for relative, expected in files.items():
-        path = fixture / relative
-        info = os.lstat(path)
-        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or (info.st_dev, info.st_ino) != identities[f"file:{relative}"]
-                or info.st_uid != owner_uid or info.st_gid != owner_gid
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_nlink != 1 or info.st_size != len(expected)):
-            raise RuntimeError("preserving changed profile development fixture file")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
+        for relative, expected in files.items():
+            parts = pathlib.PurePosixPath(relative)
+            parent_key = str(parts.parent)
+            parent_fd = directory_fds[parent_key]
+            fd = os.open(
+                parts.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=parent_fd)
+            file_fds[relative] = fd
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            except OSError as error:
+                raise RuntimeError("preserving profile development fixture with an active "
+                                   "or unsupported writer") from error
+            leased_fds.add(fd)
             opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != identities[f"file:{relative}"]
+                    or opened.st_uid != owner_uid or opened.st_gid != owner_gid
+                    or stat.S_IMODE(opened.st_mode) != 0o600
+                    or opened.st_nlink != 1 or opened.st_size != len(expected)):
+                raise RuntimeError("preserving changed profile development fixture file")
             observed = bytearray()
             while len(observed) <= len(expected):
                 block = os.read(fd, len(expected) + 1 - len(observed))
@@ -2703,34 +2829,142 @@ def _remove_staged_profile_development_fixture(
                     break
                 observed.extend(block)
             after = os.fstat(fd)
-            current = os.lstat(path)
+            current = os.stat(parts.name, dir_fd=parent_fd, follow_symlinks=False)
             if (observed != expected
-                    or (opened.st_dev, opened.st_ino) != identities[f"file:{relative}"]
                     or (after.st_dev, after.st_ino) != identities[f"file:{relative}"]
                     or (current.st_dev, current.st_ino) != identities[f"file:{relative}"]
                     or after.st_size != len(expected) or current.st_size != len(expected)):
                 raise RuntimeError("preserving changed profile development fixture file")
-        finally:
-            os.close(fd)
 
-    for relative in files:
-        (fixture / relative).unlink()
-    for directory in sorted(
-            (path for path in (fixture / "test", fixture / "src") if path.exists()),
-            key=lambda path: len(path.parts), reverse=True):
-        info = os.lstat(directory)
-        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or (info.st_dev, info.st_ino) != identities[f"dir:{directory.name}"]
-                or info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700):
+        for relative, expected in files.items():
+            parts = pathlib.PurePosixPath(relative)
+            parent_key = str(parts.parent)
+            parent_fd = directory_fds[parent_key]
+            parent_identity = identities[f"dir:{parent_key}"]
+            quarantine = ".lm-profile-dev-file-" + uuid.uuid4().hex
+            _rename_profile_fixture_noreplace(
+                parent_fd, parts.name, parent_identity,
+                staging_fd, quarantine, staging_identity)
+            moved_name = quarantine
+            move_restore = (parent_fd, parts.name, parent_identity)
+            info = os.stat(quarantine, dir_fd=staging_fd, follow_symlinks=False)
+            expected_identity = identities[f"file:{relative}"]
+            if (info.st_dev, info.st_ino) != expected_identity:
+                _rename_profile_fixture_noreplace(
+                    staging_fd, quarantine, staging_identity,
+                    parent_fd, parts.name, parent_identity)
+                moved_name = None
+                move_restore = None
+                raise RuntimeError("preserving replaced profile development fixture file")
+            fd = os.open(
+                quarantine, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=staging_fd)
+            try:
+                opened = os.fstat(fd)
+                observed = bytearray()
+                while len(observed) <= len(expected):
+                    block = os.read(fd, len(expected) + 1 - len(observed))
+                    if not block:
+                        break
+                    observed.extend(block)
+                after = os.fstat(fd)
+                if ((opened.st_dev, opened.st_ino) != expected_identity
+                        or (after.st_dev, after.st_ino) != expected_identity
+                        or observed != expected or after.st_size != len(expected)
+                        or after.st_uid != owner_uid or after.st_gid != owner_gid
+                        or stat.S_IMODE(after.st_mode) != 0o600 or after.st_nlink != 1):
+                    _rename_profile_fixture_noreplace(
+                        staging_fd, quarantine, staging_identity,
+                        parent_fd, parts.name, parent_identity)
+                    moved_name = None
+                    move_restore = None
+                    raise RuntimeError("preserving changed profile development fixture file")
+            finally:
+                os.close(fd)
+            os.unlink(quarantine, dir_fd=staging_fd)
+            moved_name = None
+            move_restore = None
+
+        for relative in sorted(directory_fds, key=len, reverse=True):
+            if relative == ".":
+                continue
+            directory_fd = directory_fds[relative]
+            if os.listdir(directory_fd):
+                raise RuntimeError("preserving unexpected profile development fixture entries")
+            quarantine = ".lm-profile-dev-dir-" + uuid.uuid4().hex
+            _rename_profile_fixture_noreplace(
+                root_fd, relative, identities["dir:."],
+                staging_fd, quarantine, staging_identity)
+            moved_name = quarantine
+            move_restore = (root_fd, relative, identities["dir:."])
+            info = os.stat(quarantine, dir_fd=staging_fd, follow_symlinks=False)
+            expected_identity = identities[f"dir:{relative}"]
+            if (info.st_dev, info.st_ino) != expected_identity:
+                _rename_profile_fixture_noreplace(
+                    staging_fd, quarantine, staging_identity,
+                    root_fd, relative, identities["dir:."])
+                moved_name = None
+                move_restore = None
+                raise RuntimeError("preserving replaced profile development fixture directory")
+            if os.listdir(directory_fd):
+                _rename_profile_fixture_noreplace(
+                    staging_fd, quarantine, staging_identity,
+                    root_fd, relative, identities["dir:."])
+                moved_name = None
+                move_restore = None
+                raise RuntimeError("preserving changed profile development fixture directory")
+            os.rmdir(quarantine, dir_fd=staging_fd)
+            moved_name = None
+            move_restore = None
+
+        if os.listdir(root_fd):
+            raise RuntimeError("preserving unexpected profile development fixture entries")
+        quarantine = ".lm-profile-dev-root-" + uuid.uuid4().hex
+        _rename_profile_fixture_noreplace(
+            staging_fd, fixture_name, staging_identity,
+            staging_fd, quarantine, staging_identity)
+        moved_name = quarantine
+        move_restore = (staging_fd, fixture_name, staging_identity)
+        info = os.stat(quarantine, dir_fd=staging_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != identities["dir:."]:
+            _rename_profile_fixture_noreplace(
+                staging_fd, quarantine, staging_identity,
+                staging_fd, fixture_name, staging_identity)
+            moved_name = None
+            move_restore = None
+            raise RuntimeError("preserving replaced profile development fixture directory")
+        if os.listdir(root_fd):
+            _rename_profile_fixture_noreplace(
+                staging_fd, quarantine, staging_identity,
+                staging_fd, fixture_name, staging_identity)
+            moved_name = None
+            move_restore = None
             raise RuntimeError("preserving changed profile development fixture directory")
-        directory.rmdir()
-    root_info = os.lstat(fixture)
-    if ((root_info.st_dev, root_info.st_ino) != identities["dir:."]
-            or root_info.st_uid != owner_uid or root_info.st_gid != owner_gid
-            or stat.S_IMODE(root_info.st_mode) != 0o700):
-        raise RuntimeError("preserving changed profile development fixture directory")
-    fixture.rmdir()
-
+        os.rmdir(quarantine, dir_fd=staging_fd)
+        moved_name = None
+        move_restore = None
+    finally:
+        if moved_name is not None and move_restore is not None:
+            parent_fd, original_name, parent_identity = move_restore
+            try:
+                _rename_profile_fixture_noreplace(
+                    staging_fd, moved_name, staging_identity,
+                    parent_fd, original_name, parent_identity)
+            except (OSError, RuntimeError):
+                # A replacement at the old name is never overwritten.
+                pass
+        for fd in leased_fds:
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            except OSError:
+                pass
+        for fd in file_fds.values():
+            os.close(fd)
+        for relative, fd in directory_fds.items():
+            if relative != ".":
+                os.close(fd)
+        os.close(root_fd)
+        signal.signal(signal.SIGIO, previous_sigio)
 
 def profile_mcp_store_prepare_command(ticket_store: str) -> str:
     """Build the one bounded guest command that creates a private store directory."""
@@ -2763,6 +2997,40 @@ store=request["ticket_store"]
 os.umask(0o077)
 selected=subprocess.run(["/usr/bin/python3","-I","/usr/local/libexec/mcp-profile-settings.py","--ticket-store"],env={"PATH":"/usr/bin:/bin"},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5,check=True).stdout.strip()
 if selected!=store: raise SystemExit("protected ticket-store assignment changed")
+def open_store():
+ info=os.lstat(store)
+ if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+  raise RuntimeError("assigned ticket store identity changed")
+ fd=os.open(store,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+ opened=os.fstat(fd)
+ if (opened.st_dev,opened.st_ino)!=(info.st_dev,info.st_ino):
+  os.close(fd); raise RuntimeError("assigned ticket store changed while opening")
+ return fd,opened
+def store_names(fd):
+ names=[]
+ with os.scandir(fd) as entries:
+  for entry in entries:
+   if len(names)>=256: raise RuntimeError("assigned ticket store has too many entries")
+   names.append(entry.name)
+ return sorted(names)
+def store_size(fd,names):
+ total=0
+ for name in names:
+  if len(os.fsencode(name))>255: raise RuntimeError("assigned ticket-store name exceeded its fixed bound")
+  item=os.stat(name,dir_fd=fd,follow_symlinks=False)
+  total+=item.st_size
+  if (not stat.S_ISREG(item.st_mode) or item.st_uid!=os.getuid()
+      or item.st_nlink!=1 or item.st_mode&0o077 or item.st_size>16777216
+      or total>67108864):
+   raise RuntimeError("assigned ticket store contains an unsafe or oversized entry")
+ return total
+store_fd,preflight_info=open_store()
+try:
+ preflight_names=store_names(store_fd)
+ store_size(store_fd,preflight_names)
+ if request["action"]=="create" and preflight_names:
+  raise RuntimeError("new disposable ticket store is not empty")
+finally: os.close(store_fd)
 server=subprocess.Popen(["/usr/local/libexec/lm-mcp-server"],cwd="/tmp",env={"PATH":"/usr/bin:/bin"},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
 def send(value):
  server.stdin.write(json.dumps(value,separators=(",",":"))+"\n"); server.stdin.flush()
@@ -2807,27 +3075,15 @@ info=os.lstat(store)
 if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
  raise RuntimeError("assigned ticket store identity changed")
 digest=hashlib.sha256()
-store_fd=os.open(store,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+store_fd,store_opened=open_store()
 try:
- store_opened=os.fstat(store_fd)
- if (store_opened.st_dev,store_opened.st_ino)!=(info.st_dev,info.st_ino):
-  raise RuntimeError("assigned ticket store changed before inventory")
- names=[]
- with os.scandir(store_fd) as entries:
-  for entry in entries:
-   if len(names)>=256: raise RuntimeError("assigned ticket store has too many entries")
-   names.append(entry.name)
- names.sort()
+ if (store_opened.st_dev,store_opened.st_ino)!=(preflight_info.st_dev,preflight_info.st_ino):
+  raise RuntimeError("assigned ticket store changed before post-engine inventory")
+ names=store_names(store_fd)
  if not names: raise RuntimeError("assigned ticket store is empty")
- total_size=0
+ store_size(store_fd,names)
  for name in names:
-  if len(os.fsencode(name))>255: raise RuntimeError("assigned ticket-store name exceeded its fixed bound")
   before=os.stat(name,dir_fd=store_fd,follow_symlinks=False)
-  total_size+=before.st_size
-  if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid()
-      or before.st_nlink!=1 or before.st_mode&0o077 or before.st_size>16777216
-      or total_size>67108864):
-   raise RuntimeError("assigned ticket store contains an unsafe or oversized entry")
   fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=store_fd)
   try:
    opened=os.fstat(fd)
@@ -2849,9 +3105,14 @@ try:
       or len(data)>16777216):
    raise RuntimeError("assigned ticket store entry changed while reading")
   digest.update(os.fsencode(name)+b"\0"+data+b"\0")
- final_store=os.lstat(store)
+ final_names=store_names(store_fd)
+ final_store=os.fstat(store_fd)
+ final_path=os.lstat(store)
  if ((store_opened.st_dev,store_opened.st_ino)!=(final_store.st_dev,final_store.st_ino)
-     or final_store.st_uid!=os.getuid() or stat.S_IMODE(final_store.st_mode)!=0o700):
+     or (final_store.st_dev,final_store.st_ino)!=(final_path.st_dev,final_path.st_ino)
+     or final_store.st_uid!=os.getuid() or stat.S_IMODE(final_store.st_mode)!=0o700
+     or final_store.st_mtime_ns!=store_opened.st_mtime_ns
+     or final_store.st_ctime_ns!=store_opened.st_ctime_ns or names!=final_names):
   raise RuntimeError("assigned ticket store identity changed during inventory")
 finally: os.close(store_fd)
 print("PROFILE_MCP_RESULT="+json.dumps({"action":request["action"],"ticket_number":number,"store_sha256":digest.hexdigest(),"validated":True},sort_keys=True,separators=(",",":")))
@@ -7819,20 +8080,29 @@ def qualification(*, service_only: bool = False) -> None:
         stage_report_path = pathlib.Path(raw_report_dir) / "profile-stage-report.json"
         enrolled_mode = _enrolled_qualification_mode(
             service_only=service_only, stage_report_path=stage_report_path)
+        enrolled_error = None
+        result = None
         with gha_group("Enrolled workspace/profile qualification"):
-            result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
-                          f"--preserve-env={preserve_environment}",
-                          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-                          *enrolled_mode], timeout=4200, check=False,
-                         capture_diagnostics=True)
+            try:
+                # Leave room for earlier qualification and the populated-store
+                # update's nested start/update/stop bounds. TERM gives the
+                # enrolled process time to publish its stage handoff.
+                result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
+                              f"--preserve-env={preserve_environment}",
+                              "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
+                              *enrolled_mode], timeout=12600, check=False,
+                             capture_diagnostics=True, kill_after=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                enrolled_error = error
         try:
             _merge_stage_report(stage_report_path)
         except (OSError, ValueError, json.JSONDecodeError) as error:
             record_profile_stage(
                 "workspace_services" if service_only else "profile_functional",
-                "PASS" if result.returncode == 0 else "FAIL",
-                reason=(f"qualification returned {result.returncode}; stage details unavailable "
-                        f"({type(error).__name__})"),
+                "FAIL",
+                reason=(f"qualification stage report unavailable "
+                        f"({type(error).__name__}); nested result "
+                        f"{'unknown' if result is None else result.returncode}"),
                 duration_ms=None)
             if "proc_security" not in PROFILE_SUMMARY_STAGES:
                 record_profile_stage(
@@ -7841,6 +8111,18 @@ def qualification(*, service_only: bool = False) -> None:
                     duration_ms=None)
             print(f"profile_stage_report=unavailable ({type(error).__name__})",
                   file=sys.stderr, flush=True)
+            if enrolled_error is None:
+                enrolled_error = RuntimeError("enrolled qualification stage report was unavailable")
+        if enrolled_error is not None:
+            record_profile_stage(
+                "workspace_services" if service_only else "profile_functional",
+                "FAIL",
+                reason=(f"enrolled qualification did not complete "
+                        f"({type(enrolled_error).__name__})"),
+                duration_ms=None)
+            raise RuntimeError(
+                f"enrolled profile qualification did not complete "
+                f"({type(enrolled_error).__name__})") from enrolled_error
         require(result.returncode == 0,
                 f"enrolled profile qualification returned {result.returncode}")
 
@@ -8228,6 +8510,8 @@ def qualify_populated_mcp_store_update(
         env: dict[str, str]):
     """Verify protected settings, assigned ticket bytes, and workspace across a stopped update."""
     global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
+    global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE
+    global PROFILE_LAST_COMMAND_RESULT, PROFILE_LAST_COMMAND_SEQUENCE
     target_sha = PROFILE_MCP_UPDATE_REFERENCE_SHA
     require(SHA_RE.fullmatch(source_sha) is not None and source_sha != target_sha,
             "populated-store update requires two distinct full runtime SHAs")
@@ -8288,8 +8572,9 @@ def qualify_populated_mcp_store_update(
         timed_run(
             Stage.PROFILE_FUNCTIONAL_ACCEPTANCE,
             [str(REPO / "lab"), "vm", "--profile", instance.name,
-             "--sha", target_sha, "update"],
-            timeout=1800, env=env, capture_diagnostics=True)
+              "--sha", target_sha, "update"],
+            timeout=1800, env=env, capture_diagnostics=True,
+            diagnostic_stage="profile_populated_mcp_runtime_update")
 
         mapping_after_update = json.loads(
             SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
@@ -8349,21 +8634,32 @@ def qualify_populated_mcp_store_update(
               f"mcp_bundle_fingerprint={source_bundle}", flush=True)
         return target_instance
     finally:
-        if PROFILE_STARTED:
-            PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_update_cleanup"
-            try:
-                run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-                    timeout=90, check=False, env=env,
-                    progress=_profile_shutdown_progress(instance))
-                profile_units_stopped(
-                    instance, "MCP update cleanup could not stop the disposable profile")
-            except BaseException as error:  # noqa: BLE001 - preserve started-state for outer cleanup
-                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:300]
-                print("profile_populated_mcp_cleanup=FAIL "
-                      f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
-            else:
-                PROFILE_STARTED = False
-        remove_workspace_marker(workspace, workspace_marker, instance.owner_uid)
+        active_error = sys.exc_info()[1]
+        primary_evidence = (
+            PROFILE_QUALIFICATION_PHASE, PROFILE_LAST_COMMAND,
+            PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT,
+            PROFILE_LAST_COMMAND_SEQUENCE)
+        try:
+            if PROFILE_STARTED:
+                PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_update_cleanup"
+                try:
+                    run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
+                        timeout=90, check=False, env=env,
+                        progress=_profile_shutdown_progress(instance))
+                    profile_units_stopped(
+                        instance, "MCP update cleanup could not stop the disposable profile")
+                except BaseException as error:  # noqa: BLE001 - preserve started-state for outer cleanup
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:300]
+                    print("profile_populated_mcp_cleanup=FAIL "
+                          f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
+                else:
+                    PROFILE_STARTED = False
+            remove_workspace_marker(workspace, workspace_marker, instance.owner_uid)
+        finally:
+            if active_error is not None:
+                (PROFILE_QUALIFICATION_PHASE, PROFILE_LAST_COMMAND,
+                 PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT,
+                 PROFILE_LAST_COMMAND_SEQUENCE) = primary_evidence
 
 
 def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
@@ -9046,6 +9342,40 @@ def main() -> int:
 
     PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
     exit_status = 0
+    stage_report_written_early = False
+    previous_sigterm_handler = None
+
+    def write_enrolled_timeout_stage_report() -> None:
+        nonlocal stage_report_written_early
+        if not enrolled or PROFILE_STAGE_REPORT_PATH is None or stage_report_written_early:
+            return
+        stage = "workspace_services" if service_only else "profile_functional"
+        record_profile_stage(
+            stage, "FAIL",
+            reason="enrolled qualification was interrupted by its parent deadline",
+            duration_ms=None)
+        if "cleanup" not in PROFILE_SUMMARY_STAGES:
+            record_profile_stage(
+                "cleanup", "NOT RUN",
+                reason="always-run workflow cleanup must verify interrupted qualification",
+                duration_ms=None)
+        try:
+            _write_stage_report(PROFILE_STAGE_REPORT_PATH)
+        except (OSError, ValueError) as error:
+            print(f"profile_timeout_stage_report=unavailable ({type(error).__name__})",
+                  file=sys.stderr, flush=True)
+        else:
+            stage_report_written_early = True
+
+    def enrolled_sigterm(signum: int, _frame) -> None:
+        try:
+            write_enrolled_timeout_stage_report()
+        finally:
+            raise SystemExit(128 + signum)
+
+    if enrolled:
+        previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, enrolled_sigterm)
     try:
         if enrolled:
             qualification_enrolled(service_only=service_only)
@@ -9057,6 +9387,9 @@ def main() -> int:
             exit_status = 0
     except BaseException as error:  # noqa: BLE001 - retain evidence but stop a started guest
         exit_status = 1
+        if (enrolled and isinstance(error, SystemExit)
+                and error.code == 128 + signal.SIGTERM):
+            write_enrolled_timeout_stage_report()
         if (PROFILE_QUALIFICATION_PHASE == Stage.PROFILE_PREFLIGHT.value
                 and "preflight" not in PROFILE_SUMMARY_STAGES):
             record_profile_stage(
@@ -9110,7 +9443,7 @@ def main() -> int:
                     reason="no started services; always-run cleanup performs final verification",
                     duration_ms=None)
         emit_profile_terminal_summary()
-        if PROFILE_STAGE_REPORT_PATH is not None:
+        if PROFILE_STAGE_REPORT_PATH is not None and not stage_report_written_early:
             try:
                 _write_stage_report(PROFILE_STAGE_REPORT_PATH)
             except (OSError, ValueError) as error:
@@ -9125,6 +9458,8 @@ def main() -> int:
                     print("::error title=VM workspace/profile acceptance failed::"
                           "See bounded diagnostics and stage summary.", flush=True)
             write_profile_step_summary()
+        if previous_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
     return exit_status
 
 
