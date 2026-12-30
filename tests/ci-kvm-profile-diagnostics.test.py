@@ -7176,6 +7176,11 @@ class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
         ]
         failed_status = [*record[:-1], 1]
         failed_code = [*record[:-2], 2, 0]
+        duplicate_key_json = json.dumps(
+            {"type": "a(sasbttttuii)", "data": [record]},
+            separators=(",", ":")).encode("ascii")
+        duplicate_key_json = duplicate_key_json.replace(
+            b'{"type":', b'{"type":"a(sasbttttuii)","type":', 1)
         cases = (
             self._render_output([wrong_executable]),
             self._render_output([ambiguous_argv]),
@@ -7188,9 +7193,7 @@ class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
             self._render_output(
                 [record], exec_start_json=b'{"type":"a(sasbttttuii)","data":['
                 b'["/lib/systemd/systemd-networkd-wait-online"]]}'),
-            self._render_output(
-                [record], exec_start_json=b'{"type":"a(sasbttttuii)",'
-                b'"type":"a(sasbttttuii)","data":[]}'),
+            self._render_output([record], exec_start_json=duplicate_key_json),
             self._render_output([record], need_reload="yes"),
             self._render_output([record], main_status="1", result="exit-code"),
             self._render_output([record], invocation_before="b" * 32),
