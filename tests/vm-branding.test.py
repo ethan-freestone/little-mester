@@ -46,6 +46,9 @@ class BrandingTests(unittest.TestCase):
     def test_single_managed_plugin_has_safe_layout_and_terminal_fallbacks(self):
         self.assertFalse((ROOT / "agent/opencode/plugins/little-mester-logo.tsx").exists())
         self.assertFalse((ROOT / "agent/opencode/little-mester-logo.txt").exists())
+        legacy_logo_link = ROOT / "agent/opencode/plugins/little-mester-logo.txt"
+        self.assertFalse(legacy_logo_link.exists())
+        self.assertFalse(legacy_logo_link.is_symlink())
         plugin = (ROOT / "agent/opencode/plugins/little-mester-logo/tui.tsx").read_text(
             encoding="utf-8")
         for expected in (

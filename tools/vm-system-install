@@ -1473,11 +1473,6 @@ def _record_bootstrap_control_gid() -> None:
     _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
 
 
-def _control_candidate_record(record: dict | None, payload: bytes, mode: int) -> dict:
-    return {"state": record, "candidate": {"mode": mode,
-            "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}}
-
-
 def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[str, bytes],
                      runtime_root: pathlib.Path, *,
                      transaction_id: str | None = None) -> dict[pathlib.Path, tuple[bytes, int]]:
