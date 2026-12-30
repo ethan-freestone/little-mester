@@ -159,6 +159,7 @@ SH
 }
 
 @test ".little-mester.conf is ignored local configuration, not tracked application state" {
-  ! git -C "$LAB_DIR" ls-files --error-unmatch -- .little-mester.conf >/dev/null 2>&1
+  run git -C "$LAB_DIR" ls-files --error-unmatch -- .little-mester.conf
+  [ "$status" -eq 1 ]
   git -C "$LAB_DIR" check-ignore -q -- .little-mester.conf
 }

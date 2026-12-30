@@ -8,13 +8,13 @@
   "title": "Consolidation child 1 — development and performance baseline",
   "objective": "Establish reproducible architecture, code-size, resource-use, and lifecycle/CI performance baselines; investigate the measured startup critical path; implement narrowly scoped evidence-backed improvements without reducing qualification coverage; and make local Git identity configuration portable without disturbing the owner’s local settings.",
   "created_at": "2026-12-30T15:35:55.402Z",
-  "updated_at": "2026-12-30T16:07:47.519Z",
+  "updated_at": "2026-12-30T16:12:26.149Z",
   "acceptance_criteria": [
     {
       "id": "A1",
       "text": "Record a reproducible baseline at the merged native-MCP prerequisite SHA for source/test/documentation/workflow size, architecture boundaries, hosted CI job and stage timings, and VM lifecycle/provisioning work. Distinguish measured values from configured limits and unavailable evidence.",
       "status": "in-progress",
-      "evidence": "At 02506acc74152336e723f3261a684649e95bdce7, Run #479 / Actions 52769865675 passed 10/10 in about 31m34s; profile job about 31m26s, qualification 1,785s, default-VM job 825s. Inventory method: recursively count tracked parent-SHA blobs that decode as UTF-8 and contain no NUL; category by repository path; count Python str.splitlines(). Result: 392 files, 193,158 lines — product-source 58/54,636; tests 115/90,965; docs 112/27,295; workflow-config 3/574; other-config-tooling 104/19,688 (files/lines). Guest sample: 2 vCPU, MemTotal 4,004,496 kB, MemAvailable 2,933,424 kB at one point in time. Host QEMU/cgroup peak use and remaining architecture/resource evidence still require owner access."
+      "evidence": "At 02506acc74152336e723f3261a684649e95bdce7, Run #479 / Actions 52769865675 passed 10/10 in about 31m34s; profile job about 31m26s, qualification 1,785s, default-VM job 825s. Inventory method: recursively count tracked parent-SHA blobs that decode as UTF-8 and contain no NUL; count Python str.splitlines(). Path categories, applied in this order: tests = tests/** and little-mester-mcp/tests/**; docs = docs/** plus root README.md, DECISIONS.md, SECURITY.md; workflow-config = .github/**; product-source = lib/**, tools/**, little-mester-mcp/src/** plus root lab and lab-vm; other-config-tooling = all remaining tracked text paths. Result: 392 files, 193,158 lines — product-source 58/54,636; tests 115/90,965; docs 112/27,295; workflow-config 3/574; other-config-tooling 104/19,688 (files/lines). Guest sample: 2 vCPU, MemTotal 4,004,496 kB, MemAvailable 2,933,424 kB at one point in time. Host QEMU/cgroup peak use and remaining architecture/resource evidence still require owner access."
     },
     {
       "id": "A2",
@@ -80,7 +80,8 @@
       "Full local Python validation was attempted; unrelated host prerequisites are missing (QEMU, OpenSSH/sudo), and environment-sensitive tests failed. No full local pass is claimed.",
       "Parent baseline native ticket validation reported 71 valid tickets and 1,031 audit entries; after adding ticket #73, native validation reported 72 valid tickets and 1,033 intact audit entries.",
       "Correction to earlier ticket timing entries: the previously stated ~1,474.8s profile inner-readiness total is superseded. Sanitized Run #479 logs contain eight actual profile starts totaling 1,461.981s in comparable inner readiness timers; outer operations overlap those starts. The 0.832s record was a readiness verification, not a boot.",
-      "Correction to earlier inventory totals: reproducible parent-SHA UTF-8/non-NUL inventory using Python str.splitlines() is 392 files / 193,158 lines, with categories and per-category file counts documented in A1; earlier total of 193,157 omitted one split line."
+      "Correction to earlier inventory totals: reproducible parent-SHA UTF-8/non-NUL inventory using Python str.splitlines() is 392 files / 193,158 lines, with categories and per-category file counts documented in A1; earlier total of 193,157 omitted one split line.",
+      "Inventory path-category rules added to A1: tests/** and little-mester-mcp/tests/**; docs/** plus root README.md, DECISIONS.md, SECURITY.md; .github/**; lib/**, tools/**, little-mester-mcp/src/** plus root lab and lab-vm; all remaining tracked text paths are other-config-tooling."
     ]
   },
   "models_used": []
