@@ -412,6 +412,8 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("name: VM guest integration tests", transient)
         self.assertIn("name: VM default instance integration tests", production)
         self.assertIn("name: VM profile integration tests", profile)
+        self.assertIn("timeout-minutes: 90", profile)
+        self.assertIn("timeout-minutes: 40", profile)
         self.assertIn("runs-on: ubuntu-26.04", production)
         self.assertIn("GITHUB_SHA", production)
         self.assertIn("tests/ci-kvm-system-unit.py", production)

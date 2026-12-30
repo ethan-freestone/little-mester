@@ -896,7 +896,9 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
                   reassign: bool = False,
                   guest_command: list[str] | None = None,
-                  command_timeout_seconds: int = 300) -> int:
+                  command_timeout_seconds: int = 300,
+                  mcp_enabled: bool | None = None,
+                  ticket_store: str | None = None) -> int:
     """Dispatch profile work through the fixed boundary, with auth run as owner."""
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise GateError("BLOCKED", "profile name is outside the fixed grammar")
@@ -979,6 +981,19 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
         request = {"schema_version": 1, "operation": "exec", "name": name,
                    "guest_command": guest_command,
                    "command_timeout_seconds": command_timeout_seconds}
+    elif operation == "mcp":
+        if (repository is not None or sha is not None or prefix is not None
+                or workspace_dir is not None or unsafe_recurse or reassign
+                or type(mcp_enabled) is not bool):
+            raise GateError("BLOCKED", "profile MCP settings require only an explicit enabled state")
+        request = {"schema_version": 1, "operation": "mcp", "name": name,
+                   "mcp_enabled": mcp_enabled}
+        if mcp_enabled:
+            if not isinstance(ticket_store, str):
+                raise GateError("BLOCKED", "enabling profile MCP requires an explicit ticket store")
+            request["ticket_store"] = ticket_store
+        elif ticket_store is not None:
+            raise GateError("BLOCKED", "disabled profile MCP settings do not accept a ticket store")
     elif operation in ("up", "down", "status", "ssh", "auth", "tui", "reset", "remove"):
         if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
             raise GateError("BLOCKED", "workspace options are supported only with profile up")
@@ -3527,7 +3542,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
                                                 "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "auth", "tui", "exec", "reset", "remove"),
+    p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "auth", "tui", "exec", "reset", "remove", "mcp"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profiles-operation", choices=("list", "show"),
@@ -3543,8 +3558,13 @@ def parser() -> argparse.ArgumentParser:
                    help="explicitly replace a stopped profile workspace assignment")
     p.add_argument("--profile-command-timeout", type=int,
                    help=argparse.SUPPRESS)
-    p.add_argument("--prepare-dependencies", choices=("production", "profile-update",
-                                                       "acceptance", "system-install"),
+    p.add_argument("--mcp-mode", choices=("enabled", "disabled"),
+                   help="set native profile MCP enablement through the stopped-profile boundary")
+    p.add_argument("--ticket-store",
+                   help="explicit canonical guest-visible ticket-store path when enabling MCP")
+    p.add_argument("--prepare-dependencies", choices=("production", "development",
+                                                        "profile-update", "acceptance",
+                                                        "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
     p.add_argument("--approve-system-vm-lifecycle", action="store_true",
                    help="explicitly authorize system VM lifecycle acceptance")
@@ -3636,7 +3656,8 @@ def main(argv: list[str] | None = None) -> int:
             return 3
     if (args.profile_operation or args.profile_name or args.profile_dir
             or args.profile_unsafe_recurse or args.profile_reassign
-            or args.profile_command is not None or args.profile_command_timeout is not None):
+            or args.profile_command is not None or args.profile_command_timeout is not None
+            or args.mcp_mode is not None or args.ticket_store is not None):
         if (not args.profile_operation or not args.profile_name or args.system_vm
                 or args.approve_system_vm_lifecycle or args.workspace_dir
                 or args.unsafe_recurse or args.reassign
@@ -3671,9 +3692,17 @@ def main(argv: list[str] | None = None) -> int:
                                else args.profile_command_timeout)
             if not 1 <= timeout_seconds <= 3600:
                 parser().error("profile exec timeout must be between 1 and 3600 seconds")
+        elif args.profile_operation == "mcp":
+            if (args.sha or args.sha_explicit or args.repo or args.prefix is not None
+                    or args.profile_dir or args.profile_unsafe_recurse or args.profile_reassign
+                    or args.profile_command is not None or args.profile_command_timeout is not None
+                    or args.mcp_mode is None
+                    or (args.mcp_mode == "enabled") != (args.ticket_store is not None)):
+                parser().error("profile MCP requires --mcp-mode and only enabled mode accepts --ticket-store")
         elif (args.sha or args.sha_explicit or args.repo or args.prefix is not None or args.profile_dir
               or args.profile_unsafe_recurse or args.profile_reassign
-              or args.profile_command is not None or args.profile_command_timeout is not None):
+              or args.profile_command is not None or args.profile_command_timeout is not None
+              or args.mcp_mode is not None or args.ticket_store is not None):
             parser().error("profile lifecycle operations other than install/up do not accept path or SHA options")
         try:
             repo = pathlib.Path(args.repo).resolve(strict=True) if args.repo else None
@@ -3689,6 +3718,11 @@ def main(argv: list[str] | None = None) -> int:
                 profile_options.update({
                     "guest_command": args.profile_command,
                     "command_timeout_seconds": timeout_seconds,
+                })
+            if args.profile_operation == "mcp":
+                profile_options.update({
+                    "mcp_enabled": args.mcp_mode == "enabled",
+                    "ticket_store": args.ticket_store,
                 })
             return owner_profile(args.profile_operation, args.profile_name,
                                  **profile_options)

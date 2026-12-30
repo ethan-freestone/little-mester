@@ -1672,6 +1672,51 @@ class OwnerAcceptanceTests(unittest.TestCase):
             workspace_dir=None, unsafe_recurse=False, reassign=False,
             sha_explicit=True)
 
+    def test_profile_mcp_cli_requires_explicit_enablement_and_store(self):
+        store = "/workspace/acceptance-tickets"
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "mcp", "--profile-name", "ci-profile",
+                "--mcp-mode", "enabled", "--ticket-store", store])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "mcp", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            mcp_enabled=True, ticket_store=store)
+
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "mcp", "--profile-name", "ci-profile",
+                "--mcp-mode", "disabled"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "mcp", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            mcp_enabled=False, ticket_store=None)
+
+    def test_profile_mcp_owner_request_is_explicit_and_disabled_has_no_store(self):
+        store = "/workspace/acceptance-tickets"
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 0, b"", b""))) as run:
+            self.assertEqual(acceptance.owner_profile(
+                "mcp", "ci-profile", mcp_enabled=True, ticket_store=store), 0)
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "mcp", "name": "ci-profile",
+            "mcp_enabled": True, "ticket_store": store,
+        })
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 0, b"", b""))) as run:
+            self.assertEqual(acceptance.owner_profile(
+                "mcp", "ci-profile", mcp_enabled=False), 0)
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "mcp", "name": "ci-profile",
+            "mcp_enabled": False,
+        })
+
+        with self.assertRaisesRegex(acceptance.GateError, "explicit ticket store"):
+            acceptance.owner_profile("mcp", "ci-profile", mcp_enabled=True)
+
     def test_profile_exec_cli_passes_the_bounded_guest_argv_and_timeout(self):
         command = ["/usr/bin/printf", "-n", "literal-guest-argument", "--",
                    " leading and trailing ", "", "--profile-name", "other"]

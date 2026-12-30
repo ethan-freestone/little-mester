@@ -311,18 +311,32 @@ Transient. Exists only while a write is running:
 |---|---|
 | Absent | Normal — no write in progress |
 | Present, live PID | A write is in progress; other writers refuse to start |
-| Present, dead PID | Stale lock from a crash; cleared automatically on the next write |
-| Corrupt/unparseable | Treated as stale; cleared |
+| Present, dead PID | Stale lock from a crash; writers refuse until explicit cleanup |
+| Corrupt/unparseable | Treated as an incomplete lock; writers refuse |
 
-`validate` reports a stale lock as an error (exit `1`) but does not remove it. The next
-write does.
+`validate` reports a stale lock as an error (exit `1`) and does not remove it. Stop all
+writers, confirm the recorded PID is gone, and remove `.engine.lock` before retrying. A
+lock with incomplete metadata is also left in place: it may belong to a writer that has
+created the file but has not finished writing its metadata yet.
+
+## Transaction recovery
+
+`.engine.transaction` is a reserved, recovery-critical file. It records the complete
+after-state for one ticket and `_index.json`; when the audit changes, it also records
+the complete `_audit.json` after-state. The journal is size-checked before publication
+and written mode `0600`; the files are atomically replaced. If a process stops
+mid-write, the next engine open replays the same replacements before accepting another
+mutation. Never delete this file as stale-lock cleanup: stop all writers, confirm the
+lock PID is gone, remove only `.engine.lock`, then let the next engine open recover
+`.engine.transaction`. A corrupt or unsupported transaction fails closed and must be
+preserved for inspection.
 
 ---
 
 ## File naming
 
 - Ticket files: `ticket-NNN.json`, zero-padded to at least 3 digits (`ticket-042.json`).
-- `_index.json`, `_audit.json`, and `.engine.lock` are reserved names.
+- `_index.json`, `_audit.json`, `.engine.lock`, and `.engine.transaction` are reserved names.
 - Other files (for example `architecture/DECISIONS.md`, `archive/*.md`) are ignored by the
   engine's ticket scan.
 

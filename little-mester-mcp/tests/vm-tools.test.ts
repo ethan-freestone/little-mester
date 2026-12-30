@@ -7,23 +7,36 @@ import * as path from 'node:path';
 const serverPath = path.resolve(__dirname, '../dist/mcp-server.js');
 
 async function connectOrdinaryServer(env: Record<string, string>, cwd = path.resolve(__dirname, '../..')) {
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-tools-ticket-store-'));
+    const ticketDir = path.join(storeRoot, 'tickets');
+    fs.mkdirSync(ticketDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(ticketDir, '_index.json'), JSON.stringify({
+        schemaVersion: 1,
+        tickets: [],
+        updated_at: new Date().toISOString(),
+    }));
     const client = new Client({ name: 'vm-boundary-test', version: '1.0.0' }, { capabilities: {} });
     const transport = new StdioClientTransport({
         command: process.execPath,
         args: [serverPath, '--vm-host', '--workspace=/etc', '--role=host-owner'],
         cwd,
-        env: { ...process.env, ...env } as Record<string, string>,
+        env: { ...process.env, ...env, TICKET_DIR: ticketDir } as Record<string, string>,
         stderr: 'pipe',
     });
-    await client.connect(transport);
-    return { client, transport };
+    try {
+        await client.connect(transport);
+        return { client, transport, storeRoot };
+    } catch (error) {
+        fs.rmSync(storeRoot, { recursive: true, force: true });
+        throw error;
+    }
 }
 
 describe('host-only VM MCP boundary', () => {
     it('ordinary ticket stdio server does not register lifecycle tools under hostile env and args', async () => {
         const marker = path.join(os.tmpdir(), `vm-core-called-${process.pid}`);
         fs.rmSync(marker, { force: true });
-        const { client, transport } = await connectOrdinaryServer({
+        const { client, transport, storeRoot } = await connectOrdinaryServer({
             MESTER_VM_HOST_MODE: '1',
             MESTER_VM_INSTALL_ROOT: '/tmp/forged-install',
             MESTER_VM_CORE: `touch ${marker}`,
@@ -55,6 +68,7 @@ describe('host-only VM MCP boundary', () => {
             await client.close();
             await transport.close();
             fs.rmSync(marker, { force: true });
+            fs.rmSync(storeRoot, { recursive: true, force: true });
         }
     });
 
@@ -70,7 +84,7 @@ describe('host-only VM MCP boundary', () => {
         fs.chmodSync(path.join(workspace, '.little-mester.conf'), 0o666);
         const marker = '/tmp/vm-workspace-config-executed';
         fs.rmSync(marker, { force: true });
-        const { client, transport } = await connectOrdinaryServer({
+        const { client, transport, storeRoot } = await connectOrdinaryServer({
             MESTER_VM_HOST_MODE: '1', MESTER_VM_CORE: `touch ${marker}`,
         }, workspace);
 
@@ -85,6 +99,7 @@ describe('host-only VM MCP boundary', () => {
             await transport.close();
             fs.rmSync(workspace, { recursive: true, force: true });
             fs.rmSync(marker, { force: true });
+            fs.rmSync(storeRoot, { recursive: true, force: true });
         }
     });
 

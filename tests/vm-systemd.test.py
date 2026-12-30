@@ -4174,6 +4174,13 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                             installed / "opencode-version.py")
             shutil.copyfile(ROOT / "lib/vm/opencode-cli-config.py",
                             installed / "opencode-cli-config.py")
+            for relative in ("lib/vm/mcp-profile-settings.py",
+                             "lib/vm/little-mester-mcp.cjs"):
+                destination, mode = system_installer.FILES[relative]
+                self.assertEqual(pathlib.Path(destination).parent.name,
+                                 "little-mester-vm")
+                self.assertEqual(mode, 0o644)
+                shutil.copyfile(ROOT / relative, installed / pathlib.Path(destination).name)
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
             shutil.copyfile(source_plugins / "package.json", plugin_dir / "package.json")
             shutil.copyfile(source_plugins / "tui.tsx", plugin_dir / "tui.tsx")

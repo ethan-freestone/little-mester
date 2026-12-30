@@ -73,6 +73,16 @@ PROFILE_UPDATE_REQUIREMENTS = (
 
 
 REQUIREMENTS = {
+    "development": (
+        Requirement("Bats", "/usr/bin/bats", packages=(
+            ("apt", "bats"), ("pacman", "bats"))),
+        Requirement("ShellCheck", "/usr/bin/shellcheck", packages=(
+            ("apt", "shellcheck"), ("pacman", "shellcheck"))),
+        Requirement("Node.js 20 or newer", capability="node-20", packages=(
+            ("apt", "nodejs"), ("pacman", "nodejs"))),
+        Requirement("npm", "/usr/bin/npm", packages=(
+            ("apt", "npm"), ("pacman", "npm"))),
+    ),
     "production": PRODUCTION_REQUIREMENTS,
     "profile-update": PROFILE_UPDATE_REQUIREMENTS,
     "acceptance": (
@@ -153,6 +163,23 @@ def _capability(requirement: Requirement) -> tuple[bool, str]:
         except OSError:
             return False, f"{PYTHON}: import {requirement.module} unavailable"
         return result.returncode == 0, f"{PYTHON}: import {requirement.module}"
+    if requirement.capability == "node-20":
+        executable = "/usr/bin/node"
+        if not _executable(executable):
+            return False, f"{executable} must be Node.js 20 or newer"
+        try:
+            result = subprocess.run(
+                [executable, "--version"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, f"{executable} must be Node.js 20 or newer"
+        match = re.fullmatch(r"v?([0-9]+)\.[0-9]+\.[0-9]+", result.stdout.strip())
+        if result.returncode != 0 or match is None or int(match.group(1)) < 20:
+            version = result.stdout.strip() or "unavailable"
+            return False, f"{executable} reports {version}; Node.js 20 or newer is required"
+        return True, f"{executable} ({result.stdout.strip()})"
     if requirement.capability == "kvm":
         try:
             info = os.stat("/dev/kvm", follow_symlinks=False)

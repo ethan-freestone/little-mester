@@ -30,17 +30,17 @@ two front-ends: a CLI and an MCP server.
 ## For AI agents (hard rules)
 
 1. **Do not hand-write ticket data.** Never create, edit, move, or delete
-   `ticket-NNN.json`, `_index.json`, or `_audit.json` directly.
+   `ticket-NNN.json`, `_index.json`, `_audit.json`, or `.engine.transaction` directly.
 2. Use `little-mester-mcp/scripts/ticket-engine ...` or the `mester_tickets_*` tools.
 3. Every ticket needs **at least one acceptance criterion** and a test ledger. Put the
    criterion in `acceptance_criteria`, never in `objective` or a comment.
 4. If `validate` reports an **orphan** or a **stale lock**, stop and ask a human. Do not
-   delete or "fix" the files yourself.
+   delete or "fix" the files yourself; a recovery journal must be preserved.
 5. `audit --baseline` is the only adoption path, and only when a human asks for it.
 6. Follow `doc → test → code → commit` (see [`docs/workflows.md`](../../docs/workflows.md)).
 
-Why: the index and audit log are derived data. A hand edit silently drifts them. The
-engine cannot prevent it, but `validate` makes it visible.
+Why: the index and audit log are derived data. Direct hand edits can silently drift
+them. Validation makes drift visible, and mutations fail closed on invalid audit data.
 
 ---
 
@@ -153,12 +153,17 @@ The engine makes bypasses **visible**, it does not try to make them impossible. 
 rationale and invariants: [`architecture/DECISIONS.md` §I](../../docs/tickets/architecture/DECISIONS.md).
 
 - **Transient lock.** A write acquires `.engine.lock` (PID + timestamp), does its work,
-  and releases it in `finally`. A live PID blocks other writers. A dead PID is stale and
-  is cleared automatically on the next write.
+  and releases it in `finally`. Any existing lock blocks other writers. A stale or
+  incomplete lock requires explicit cleanup after all writers are stopped; automatic
+  removal could race a new writer and lose ticket data. Preserve any `.engine.transaction`;
+  the next engine open replays it after stale-lock cleanup.
 - **Audit log.** Every create/update/archive appends one entry:
   `{ timestamp, operation, ticket_number, hash }`. `hash` is
   `sha256(canonical_json({timestamp, operation, ticket_number}))`. Editing those fields
-  breaks the hash. It is not a chain.
+  breaks the hash. It is not a chain. Invalid audit data blocks mutations.
+- **Transaction recovery.** `.engine.transaction` is a reserved, size-checked recovery
+  journal for ticket/index replacements and any changed audit state. Keep it after a
+  crash; the engine replays it before accepting another mutation.
 - **Orphans.** A `ticket-NNN.json` with no audit entry is an orphan. It is flagged for
   human review and never auto-deleted or auto-adopted. `audit --baseline` is the explicit
   one-time adoption path for stores created before enforcement.
@@ -166,8 +171,9 @@ rationale and invariants: [`architecture/DECISIONS.md` §I](../../docs/tickets/a
   resolved with `audit --merge <their-log>`, which verifies both logs and never drops an
   entry. Runbook: [`SCHEMA.md`](SCHEMA.md#merging-ticket-stores) and
   [`docs/DECISIONS.md` §C.5](../../docs/DECISIONS.md).
-- **Fail-open writes, loud validation.** Writes still work if the store is suspicious.
-  `validate` exits `1` for out-of-sync index, tampered audit, stale lock, or orphans.
+- **Fail-closed mutations, loud validation.** Mutations refuse invalid audit data or an
+  unresolved transaction. `validate` exits `1` for out-of-sync index, tampered audit,
+  stale lock, or orphans.
 
 ---
 
@@ -271,9 +277,9 @@ The suites cover:
 | Symptom | Meaning | What to do |
 |---|---|---|
 | `validate` → `Orphans: N ticket file(s)` | Files exist with no audit entry (likely hand-written). | Review them. Ask a human. Adopt with `audit --baseline` or remove deliberately. Never blind-delete. |
-| `validate` → `❌ Lock: Stale lock from dead PID` | A writer crashed. | Safe to clear; the next write clears it automatically. |
+| `validate` → `❌ Lock: Stale lock from dead PID` | A writer crashed. | Stop all writers, confirm the PID is gone, then remove only `.engine.lock`. Preserve `.engine.transaction`; the next engine open replays it. |
 | `validate` → `❌ Audit: Audit hash mismatch` | An audit entry was edited by hand. | Stop. Investigate. Do not append. |
-| `validate` → `OUT OF SYNC` | Index and files disagree. | Run `list` and inspect; the engine will reconcile on the next write, but find out why first. |
+| `validate` → `OUT OF SYNC` | Index and files disagree. | Inspect the affected ticket and index, then choose an explicit repair; do not assume a later unrelated write will reconcile all entries. |
 | Ticket written to `little-mester-mcp/docs/tickets/` | Ran the CLI from the module dir with an old wrapper. | Use the wrapper (it pins `TICKET_DIR`) or pass `--ticket-dir`. |
 
 ---

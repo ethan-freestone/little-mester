@@ -21,16 +21,20 @@ If a stage blocks you, you do not skip ahead. You write down *why* in the doc an
 ### Roles and proportionality
 
 For nontrivial development, the owner defines the objective and requirements;
-Sol investigates the architecture, trust boundaries, alternatives and a small
-acceptance plan; Luna implements that agreed plan; Sol independently reviews
-the actual candidate; and the owner accepts the result and authorizes any
-publication or merge. Keep planning, tests and review proportional: a small,
-obvious localized fix does not need an extensive planning cycle.
+Luna gathers and synthesizes evidence, proposes the architecture, trust
+boundaries, alternatives and a small acceptance plan, and implements the
+agreed design; Sol independently reviews the design and actual candidate; and
+the owner accepts the result and authorizes any publication or merge. Luna may
+delegate bounded evidence gathering and mechanical checks without transferring
+implementation or acceptance authority. Keep planning, tests and review
+proportional: a small, obvious localized fix does not need an extensive
+planning cycle.
 
-Sol's plan must separate security invariants from mutable guest configuration,
-compatibility requirements and incidental implementation assumptions. If
-review finds a fundamental design flaw, return to planning and simplify or
-replace the design rather than accumulating defensive machinery by default.
+The proposal must separate security invariants from mutable guest
+configuration, compatibility requirements and incidental implementation
+assumptions. If review finds a fundamental design flaw, return to planning and
+simplify or replace the design rather than accumulating defensive machinery by
+default.
 Do not duplicate this general workflow in tickets; tickets record the specific
 objective, acceptance evidence and remaining gates.
 
