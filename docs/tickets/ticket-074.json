@@ -8,7 +8,7 @@
   "title": "Consolidation child 2 — legacy implementation removal",
   "objective": "Audit legacy and overlapping VM paths against real consumers, public interfaces, state ownership and migration requirements; remove only proven obsolete code/assets without affecting qualified VM workflows or persistent data, and record any material-retirement decision that requires owner input.",
   "created_at": "2026-12-30T19:13:05.319Z",
-  "updated_at": "2026-12-30T19:31:34.737Z",
+  "updated_at": "2026-12-30T19:37:48.315Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -20,13 +20,13 @@
       "id": "A2",
       "text": "Remove only proven-unreferenced implementation or obsolete tracked assets, update meaningful regressions and stale docs/tickets, and preserve every supported workflow and data path.",
       "status": "in-progress",
-      "evidence": "Removed the dangling symlink agent/opencode/plugins/little-mester-logo.txt, added a regression that checks both path absence and non-symlink state, removed the unreferenced three-line _control_candidate_record helper, and corrected docs/opencode.md. Parent lifecycle and shared runtime modules remain unchanged."
+      "evidence": "Removed the dangling symlink and unreferenced installer helper; branding regression and docs correction are present. Sol found one remaining stale fixture comment in tests/vm-profile-install-smoke.test.py; Luna is correcting it in this follow-up. Parent and shared runtime paths remain unchanged."
     },
     {
       "id": "A3",
       "text": "Validate the changed behavior and adjacent VM/profile installer contracts locally, validate the authoritative ticket store, and receive a no-blocker exact-candidate-SHA Sol review before handoff.",
       "status": "in-progress",
-      "evidence": "Focused local results pass: branding 4/4; profile-install smoke 8/8; ProfileGuestExecCliTests 89/89 with 2 skips; SystemdPolicyTests 61/61; compile and diff checks pass. scripts/validate --serial stops at unavailable bats. Full Python validation is not green: an unmasked run had 6 failing suites; rerun under umask 022 had 5. Remaining failures include missing QEMU/OpenSSH/sudo, diagnostic/system-unit fixture mismatches and profile-control host mount/runtime-path failures. No gates were weakened; exact-candidate Sol review is pending."
+      "evidence": "Focused local results: branding 4/4; profile-install smoke 8/8; ProfileGuestExecCliTests ran 89, with 87 passed and 2 skipped; SystemdPolicyTests 61/61; compilation and diff checks pass. Sol reviewed exact SHA 840cb4d597768532ca34ec76bceb06f987c5bee4 as PASS WITH CONCERNS: no code/security blocker, but flagged the test-count wording and stale symlink comment. Both are being corrected; final delta review and full local/hosted limitations remain."
     },
     {
       "id": "A4",
@@ -56,7 +56,9 @@
       "python3 -W error -m py_compile tests/vm-branding.test.py tools/vm-system-install and git diff --check — PASS.",
       "./scripts/validate --serial — BLOCKED at the first Bats group because bats is not installed.",
       "./scripts/validate python-tests — not green: 6 suites failed; missing /usr/bin/qemu-system-x86_64, missing OpenSSH/sudo, local fixture/output mismatches, and pre-existing host mount/runtime-path failures. No test or gate was weakened.",
-      "Rerun `umask 022; ./scripts/validate python-tests`: 5 suites still fail (host-dependencies, profile-diagnostics, system-unit, profile-control, systemd); vm-guest-user-dirs passes under the documented umask. Missing host tools and independent fixture/path failures remain; this is not a full local pass."
+      "Rerun `umask 022; ./scripts/validate python-tests`: 5 suites still fail (host-dependencies, profile-diagnostics, system-unit, profile-control, systemd); vm-guest-user-dirs passes under the documented umask. Missing host tools and independent fixture/path failures remain; this is not a full local pass.",
+      "Correction to earlier ledger wording: ProfileGuestExecCliTests ran 89 tests, of which 87 passed and 2 were skipped (not 89 passed plus 2 skipped).",
+      "Sol exact-SHA review of 840cb4d597768532ca34ec76bceb06f987c5bee4: PASS WITH CONCERNS; no code/security remediation required, with low findings for the test-count record and stale fixture comment. Follow-up correction is underway."
     ],
     "cases": [
       "Caller/consumer audit includes lab-vm parent/system dispatch, system-vm/profile/smoke/CI imports, protected installer/runtime inventories, owner acceptance procedures and parent persistent-data path.",

@@ -97,8 +97,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                     destination.mkdir(parents=True, exist_ok=True)
                     continue
                 if member.issym():
-                    # The repository contains one unrelated symlink asset; no
-                    # executable policy or candidate payload uses it.
+                    # Keep the fixture to regular payload files; never follow archive links.
                     continue
                 if not member.isfile() or member.name in observed:
                     raise AssertionError(f"committed source has an unsafe member: {member.name}")
