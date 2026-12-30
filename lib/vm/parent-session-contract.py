@@ -15,6 +15,9 @@ GUEST_HELPER = pathlib.Path(__file__).with_name("guest-user-dirs.py").read_bytes
 CLOUD_INIT_STATUS_HELPER = pathlib.Path(__file__).with_name("cloud-init-status.py").read_bytes()
 PARENT_GUEST_PROBES_HELPER = pathlib.Path(__file__).with_name("parent-guest-probes.py").read_bytes()
 OPENCODE_CLI_CONFIG_HELPER = pathlib.Path(__file__).with_name("opencode-cli-config.py").read_bytes()
+MCP_PROFILE_SETTINGS_HELPER = pathlib.Path(__file__).with_name(
+    "mcp-profile-settings.py").read_bytes()
+MCP_SERVER_BUNDLE = pathlib.Path(__file__).with_name("little-mester-mcp.cjs").read_bytes()
 
 TUI_LAUNCHER_TEMPLATE = b"""#!/bin/sh
 set -eu
@@ -26,6 +29,16 @@ fi
 umask 077
 cd @WORKSPACE@
 exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin TERM=${TERM:-xterm-256color} LANG=C.UTF-8 XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/home/mester/.config /usr/local/libexec/lm-opencode "$@"
+"""
+MCP_LAUNCHER = b"""#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+  printf '%s\\n' 'REFUSED: unsupported protected MCP server arguments' >&2
+  exit 64
+fi
+ticket_dir=$(/usr/bin/python3 -I /usr/local/libexec/mcp-profile-settings.py --ticket-store) || exit 78
+cd /usr/local/libexec
+exec /usr/bin/env -i HOME=/home/mester PATH=/usr/bin:/bin LANG=C.UTF-8 TICKET_DIR="$ticket_dir" /usr/bin/node /usr/local/libexec/little-mester-mcp.cjs
 """
 DEFAULT_WORKSPACE = "/home/mester/workspace"
 SYSTEM_WORKSPACE = "/workspace"
@@ -53,19 +66,13 @@ TUI_LAUNCHER = TUI_LAUNCHER_TEMPLATE.replace(b"@WORKSPACE@", DEFAULT_WORKSPACE.e
 
 PROFILE_CLI_CONFIG_SCRIPT = (
     "export XDG_CONFIG_HOME=/home/mester/.config\n"
-    "OPENCODE_CLI_CONFIG_CONTENT='{"
-    "\"plugins\":[\"/etc/opencode/plugins/little-mester-exit-confirm\"],"
-    "\"keybinds\":{\"app.exit\":\"none\",\"prompt.clear\":\"none\"}}'\n"
     "if [ -r /etc/opencode/plugins/little-mester-host-metrics-tui/package.json ]; then\n"
-    "  if cli_config=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py --host-metrics); then\n"
-    "    OPENCODE_CLI_CONFIG_CONTENT=$cli_config\n"
-    "  fi\n"
+    "  OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py --host-metrics) || exit 78\n"
     "else\n"
-    "  if cli_config=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py); then\n"
-    "    OPENCODE_CLI_CONFIG_CONTENT=$cli_config\n"
-    "  fi\n"
+    "  OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py) || exit 78\n"
     "fi\n"
-    "export OPENCODE_CLI_CONFIG_CONTENT\n"
+    "OPENCODE_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py --server-config) || exit 78\n"
+    "export OPENCODE_CLI_CONFIG_CONTENT OPENCODE_CONFIG_CONTENT\n"
 )
 
 OPENCODE_RUNNER = b"""#!/bin/sh
@@ -77,7 +84,8 @@ if [ -r /etc/opencode/plugins/little-mester-host-metrics-tui/package.json ]; the
 else
   OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py)
 fi
-export OPENCODE_CONFIG OPENCODE_CLI_CONFIG_CONTENT
+OPENCODE_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-opencode-cli-config.py --server-config)
+export OPENCODE_CONFIG OPENCODE_CLI_CONFIG_CONTENT OPENCODE_CONFIG_CONTENT
 export METRICS_MODE=vm
 export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128
 export http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128
@@ -132,6 +140,11 @@ ASSETS = {
         (PARENT_GUEST_PROBES_HELPER, "0644"),
     "/usr/local/libexec/lm-opencode-cli-config.py":
         (OPENCODE_CLI_CONFIG_HELPER, "0644"),
+    "/usr/local/libexec/mcp-profile-settings.py":
+        (MCP_PROFILE_SETTINGS_HELPER, "0644"),
+    "/usr/local/libexec/little-mester-mcp.cjs":
+        (MCP_SERVER_BUNDLE, "0644"),
+    "/usr/local/libexec/lm-mcp-server": (MCP_LAUNCHER, "0755"),
 }
 
 INSTALL_ROOT = pathlib.Path(__file__).resolve().parents[2]

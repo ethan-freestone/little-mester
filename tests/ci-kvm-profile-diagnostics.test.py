@@ -5076,6 +5076,12 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                 PROFILE.record_profile_stage(
                     "interactive_ssh", "PASS",
                     reason="guest shell readiness and sentinel passed", duration_ms=1)
+                PROFILE.record_profile_stage(
+                    "named_profile_development", "PASS",
+                    reason="assigned workspace smoke passed", duration_ms=1)
+                PROFILE.record_profile_stage(
+                    "populated_mcp_update", "PASS",
+                    reason="same-bundle persistence passed", duration_ms=1)
                 PROFILE.finish_profile_functional_acceptance(time.monotonic() - 1)
 
             patchers = (
@@ -5439,6 +5445,57 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
 
 
 class ProfileNativeSummaryTests(unittest.TestCase):
+    def test_enrolled_parent_deadline_signal_writes_child_stage_handoff(self):
+        with tempfile.TemporaryDirectory(prefix="profile-deadline-report-") as raw:
+            report = pathlib.Path(raw) / "profile-stage-report.json"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+
+            def interrupt_child(**_kwargs):
+                signal.raise_signal(signal.SIGTERM)
+
+            with (
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": raw}),
+                mock.patch.object(PROFILE.sys, "argv", [
+                    "ci-kvm-profile.py", "--enrolled-profile",
+                    "--stage-report", str(report)]),
+                mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+                mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                mock.patch.object(PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+                mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                mock.patch.object(
+                    PROFILE, "qualification_enrolled", side_effect=interrupt_child),
+                mock.patch.object(PROFILE, "report_profile_startup_diagnostics"),
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            ):
+                self.assertEqual(PROFILE.main(), 1)
+
+            payload = json.loads(report.read_text(encoding="utf-8"))
+            stages = {record["stage"]: record for record in payload["stages"]}
+            self.assertEqual(stages["profile_functional"]["status"], "FAIL")
+            self.assertEqual(stages["cleanup"]["status"], "NOT RUN")
+            self.assertIn("parent deadline", stages["profile_functional"]["reason"])
+            self.assertIn("SystemExit: 143", stderr.getvalue())
+
+    def test_populated_update_phase_survives_shared_stage_timer_label(self):
+        phase = "profile_populated_mcp_runtime_update"
+        completed = subprocess.CompletedProcess(["lab"], 0, stdout="", stderr="")
+        with (mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "before-update"),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_SEQUENCE", 0),
+              mock.patch.object(PROFILE.SINGLETON_CI, "run", return_value=completed)):
+            result = PROFILE.timed_run(
+                PROFILE.Stage.PROFILE_FUNCTIONAL_ACCEPTANCE, ["lab", "vm", "update"],
+                timeout=1800, diagnostic_stage=phase)
+            self.assertIs(result, completed)
+            self.assertEqual(PROFILE.PROFILE_QUALIFICATION_PHASE, phase)
+            self.assertEqual(PROFILE.PROFILE_LAST_COMMAND_STAGE, phase)
+
     def test_startup_failure_marks_functional_acceptance_fail_without_running_later_stages(self):
         with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
               mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
@@ -6405,6 +6462,23 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             "public_profile_verify"], ("profile_vm_start",))
         self.assertIn("public_profile_verify",
                       PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
+            "named_profile_development"], ("profile_vm_start",))
+        self.assertIn("named_profile_development",
+                      PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertEqual(
+            PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["native_mcp_store_prepare"],
+            ("profile_vm_start",))
+        self.assertIn(
+            "native_mcp_store_prepare",
+            PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertIn("populated_mcp_update",
+                      PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        with mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "workspace-services-only"):
+            not_applicable = PROFILE._profile_summary_not_applicable()
+        self.assertIn("named_profile_development", not_applicable)
+        self.assertIn("native_mcp_store_prepare", not_applicable)
+        self.assertIn("populated_mcp_update", not_applicable)
 
         with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
             PROFILE.record_profile_stage(
@@ -6412,9 +6486,20 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             PROFILE.record_profile_stage(
                 "public_profile_verify", "PASS",
                 reason="public read-only verification passed", duration_ms=5)
+            PROFILE.record_profile_stage(
+                "native_mcp_store_prepare", "PASS",
+                reason="private assigned-store directory prepared", duration_ms=3)
+            PROFILE.record_profile_stage(
+                "populated_mcp_update", "PASS",
+                reason=("same MCP bundle persistence; different-bundle compatibility "
+                        "NOT TESTED"),
+                duration_ms=7)
             rendered = PROFILE.render_profile_step_summary()
         self.assertIn("| Public read-only profile verification | functional | PASS | 0.005s |",
                       rendered)
+        self.assertIn(
+            "same MCP bundle persistence; different-bundle compatibility NOT TESTED",
+            rendered)
 
     def test_profile_run_capture_diagnostics_returns_text(self):
         completed = subprocess.CompletedProcess(

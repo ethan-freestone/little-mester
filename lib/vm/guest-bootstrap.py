@@ -33,6 +33,13 @@ NPM_PREFIX = "/usr/local"
 NPM_GUEST_HELPER = "/usr/local/libexec/mester-vm-guest-bootstrap.py"
 CLOUD_INIT_STATUS_HELPER = "/usr/local/libexec/mester-vm-cloud-init-status.py"
 HOST_METRICS_CONTRACT_HELPER = "/usr/local/libexec/mester-vm-host-metrics-contract.py"
+NETWORKD_WAIT_ONLINE_DROPIN = (
+    "/etc/systemd/system/systemd-networkd-wait-online.service.d/"
+    "90-little-mester-routable.conf")
+NETWORKD_WAIT_ONLINE_DROPIN_CONTENT = (
+    "[Service]\n"
+    "ExecStart=\n"
+    "ExecStart=/lib/systemd/systemd-networkd-wait-online --any -o routable\n")
 OPENCODE_PACKAGE_JSON = pathlib.Path(
     "/usr/local/lib/node_modules/@opencode/cli/package.json")
 
@@ -701,7 +708,7 @@ def host_metrics_contract_payload() -> str:
 
 
 def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helper: str) -> dict:
-    """Build common proxy, rootless Docker, user-directory and OpenCode setup."""
+    """Build common proxy, routable-network, Docker, workspace, and OpenCode setup."""
     _safe(name, uid, ssh_key, workspace, helper)
     profile = (
         "export HTTP_PROXY=http://10.0.2.100:3128\n"
@@ -718,6 +725,14 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
         "users": [{"name": "mester", "uid": uid, "primary_group": "mester",
                    "shell": "/bin/bash", "lock_passwd": True, "ssh_authorized_keys": [ssh_key]}],
         "write_files": [
+            # QEMU exposes the allowlisted proxy at a fixed guestfwd address;
+            # guest DNS is intentionally absent. Defer this drop-in until
+            # cloud-init's final stage so first-boot network-online keeps its
+            # baseline wait; subsequent boots need only a routable link. Keep
+            # strict cloud-init and pinned-SSH readiness enforced by the host.
+            {"path": NETWORKD_WAIT_ONLINE_DROPIN, "owner": "root:root",
+             "permissions": "0644", "defer": True,
+             "content": NETWORKD_WAIT_ONLINE_DROPIN_CONTENT},
             {"path": "/etc/profile.d/mester-vm.sh", "owner": "root:root", "permissions": "0644", "content": profile},
             {"path": "/etc/apt/apt.conf.d/80mester-proxy", "owner": "root:root", "permissions": "0644",
              "content": 'Acquire::http::Proxy "http://10.0.2.100:3128";\nAcquire::https::Proxy "http://10.0.2.100:3128";\n'},

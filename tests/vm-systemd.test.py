@@ -3743,6 +3743,15 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertEqual(data["hostname"], "little-mester-system-vm")
         self.assertTrue(data["ssh_keys"]["ed25519_private"].startswith("private-key"))
         files = {item["path"]: item for item in data["write_files"]}
+        network_wait = files[bootstrap.NETWORKD_WAIT_ONLINE_DROPIN]
+        self.assertEqual((network_wait["owner"], network_wait["permissions"]),
+                         ("root:root", "0644"))
+        self.assertIs(network_wait.get("defer"), True)
+        self.assertEqual(network_wait["content"],
+                         "[Service]\nExecStart=\n"
+                         "ExecStart=/lib/systemd/systemd-networkd-wait-online "
+                         "--any -o routable\n")
+        self.assertNotIn("--dns", network_wait["content"])
         self.assertIn("/usr/local/bin/lm-opencode", files)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", files)
         self.assertIn("/usr/local/libexec/lm-guest-user-dirs.py", files)
@@ -4174,6 +4183,13 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                             installed / "opencode-version.py")
             shutil.copyfile(ROOT / "lib/vm/opencode-cli-config.py",
                             installed / "opencode-cli-config.py")
+            for relative in ("lib/vm/mcp-profile-settings.py",
+                             "lib/vm/little-mester-mcp.cjs"):
+                destination, mode = system_installer.FILES[relative]
+                self.assertEqual(pathlib.Path(destination).parent.name,
+                                 "little-mester-vm")
+                self.assertEqual(mode, 0o644)
+                shutil.copyfile(ROOT / relative, installed / pathlib.Path(destination).name)
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
             shutil.copyfile(source_plugins / "package.json", plugin_dir / "package.json")
             shutil.copyfile(source_plugins / "tui.tsx", plugin_dir / "tui.tsx")

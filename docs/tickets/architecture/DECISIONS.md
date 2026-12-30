@@ -300,7 +300,8 @@ per-entry hash, and orphan detection. It does **not** try to make bypasses impos
 
 > **TL;DR for a future agent:** Never hand-write `ticket-NNN.json`, `_index.json`, or
 > `_audit.json`. Use `ticket-engine` or the `mester_tickets_*` tools. If `validate` reports
-> an orphan or a stale lock, stop and ask a human — do not delete anything.
+> an orphan or a stale lock, stop and ask a human. Remove a stale lock only after all
+> writers are stopped and its PID is confirmed gone; preserve any pending transaction.
 
 ### I.1 Why enforce at all?
 
@@ -309,29 +310,35 @@ the index silently drifts and every later query is wrong. The engine cannot prev
 human or agent from using a text editor. What it *can* do is leave a trail that makes a
 bypass obvious during `validate`, so drift is caught before it spreads.
 
-This is **detection, not prevention**:
+This is **primarily detection, with fail-closed mutation checks**:
 - We do not sign entries. Anyone with write access could forge the log.
 - We do not chain hashes. A chain adds complexity without a meaningful threat-model gain
   for a single-user local tool.
-- We do not fail closed. A suspicious store still works; the human is asked to look.
+- A malformed or tampered audit log blocks new ticket mutations. Read-only inspection
+  reports the problem; the human decides how to repair it.
 
 ### I.2 The lock is transient
 
 `.engine.lock` exists **only while a write is in progress**:
 
 ```
-acquire → write ticket file → update index → append audit entry → release
+acquire → verify audit → write durable transaction intent → atomically replace
+ticket, index, and audit → remove intent → release
 ```
 
 - The file contains `{ "pid": <process id>, "acquired_at": "<ISO-8601>" }`.
 - `acquireLock()` refuses to proceed if the lock belongs to a **live** process
   (`process.kill(pid, 0)` succeeds or returns `EPERM`).
-- If the owning PID is **dead** (`ESRCH`), the lock is stale: the engine logs that it is
-  clearing it and continues. This is the recovery path after a crash or `kill -9`.
-- A corrupt/unparseable lock is treated as stale and cleared. It cannot protect anything.
+- A dead-PID, corrupt, or incomplete lock blocks writers. Stop all writers, verify the
+  recorded PID is gone, and remove the lock manually; the engine never unlinks a lock
+  automatically because another writer may have replaced it.
 - `releaseLock()` removes the lock only if it still belongs to this process.
 - Release always happens in a `finally` block, so a thrown error does not leave a lock
   behind.
+- `.engine.transaction` records the complete after-state for the ticket, index, and audit.
+  If a write fails or the process dies after publishing the intent, the next engine open
+  replays those same atomic replacements and removes the intent. If a stale lock also
+  remains, clear only that lock after all writers are stopped; do not delete the intent.
 
 A lock present at `validate` time is therefore either a live write (informational) or a
 stale lock (an error worth raising). A **missing** lock is normal.

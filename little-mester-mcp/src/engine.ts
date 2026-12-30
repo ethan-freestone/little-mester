@@ -1,7 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { atomicWriteFile, readIndex, writeIndex, reconstructIndex } from './index';
+import {
+    atomicWriteFile,
+    isRegularFile,
+    readIndex,
+    readRegularFile,
+    readRegularFileIfExists,
+    writeIndex,
+    reconstructIndex,
+} from './index';
 
 const VALID_TYPES = new Set(['spike', 'feature', 'bug', 'improvement', 'doc', 'infra']);
 const STATUS_TRANSITIONS: Record<string, string[]> = {
@@ -21,9 +29,9 @@ const STATUS_TRANSITIONS: Record<string, string[]> = {
 //
 // How it works:
 //   1. Lock file (.engine.lock) — exists ONLY while a write is running.
-//      It records the owning PID. A live PID blocks other writers; a
-//      dead PID means the previous writer crashed, so the lock is stale
-//      and is cleared automatically. No lock present is the normal state.
+//      It records the owning PID. Any existing lock blocks another writer.
+//      Stale or incomplete locks require explicit cleanup after all writers
+//      are stopped; an automatic unlink could remove a newly acquired lock.
 //   2. Audit log (_audit.json) — append-only JSON array, one lean entry
 //      per engine write. Each entry has a SHA-256 hash of its own
 //      timestamp+operation+ticket_number. If those fields are edited by
@@ -50,6 +58,8 @@ import * as crypto from 'crypto';
 
 const LOCK_FILENAME = '.engine.lock';
 const AUDIT_FILENAME = '_audit.json';
+const TRANSACTION_FILENAME = '.engine.transaction';
+const MAX_TRANSACTION_BYTES = 256 * 1024 * 1024;
 
 export type AuditOperation = 'create' | 'update' | 'archive' | 'baseline' | 'privacy-redaction';
 
@@ -126,8 +136,8 @@ export interface ValidateResult {
 
 // ── Lock management ───────────────────────────────────────────────
 // The lock is TRANSIENT: acquired immediately before a write, released
-// in a finally block. If the process dies mid-write, the next writer
-// sees a dead PID and clears the stale lock.
+// in a finally block. If the process dies mid-write, later writers fail
+// closed until an operator confirms that no writer remains and clears it.
 
 /** True if a process with this PID exists (EPERM also means it exists). */
 function isPidAlive(pid: number): boolean {
@@ -141,7 +151,7 @@ function isPidAlive(pid: number): boolean {
 
 function readLockFile(lockPath: string): { pid?: number; acquired_at?: string } | null {
     try {
-        return JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
+        return JSON.parse(readRegularFile(lockPath));
     } catch {
         return null;
     }
@@ -154,33 +164,33 @@ function acquireLock(ticketDir: string): void {
         acquired_at: new Date().toISOString(),
     }, null, 2);
 
-    // Two attempts: 'wx' fails if another writer won the race. On EEXIST we
-    // either refuse (live owner) or clear the stale/corrupt file and retry.
-    for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-            fs.writeFileSync(lockPath, payload, { encoding: 'utf-8', flag: 'wx' });
-            return;
-        } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    try {
+        fs.writeFileSync(lockPath, payload, { encoding: 'utf-8', flag: 'wx' });
+        return;
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
 
-            const existing = readLockFile(lockPath);
-            if (existing && typeof existing.pid === 'number' && isPidAlive(existing.pid)) {
-                throw new Error(
-                    `Ticket directory is locked by live process PID ${existing.pid}` +
-                    (existing.acquired_at ? ` (acquired ${existing.acquired_at})` : '')
-                );
-            }
-
-            // Dead PID or corrupt lock: clear it and retry once.
-            try {
-                fs.unlinkSync(lockPath);
-            } catch (unlinkErr) {
-                if ((unlinkErr as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkErr;
-            }
+        const existing = readLockFile(lockPath);
+        if (existing && typeof existing.pid === 'number' && isPidAlive(existing.pid)) {
+            throw new Error(
+                `Ticket directory is locked by live process PID ${existing.pid}` +
+                (existing.acquired_at ? ` (acquired ${existing.acquired_at})` : '')
+            );
         }
+        if (existing && typeof existing.pid === 'number') {
+            throw new Error(
+                `Ticket directory contains a stale lock from PID ${existing.pid}; ` +
+                'verify all writers are stopped and remove .engine.lock before retrying'
+            );
+        }
+        // A lock may be visible between exclusive creation and its JSON write.
+        // Treat incomplete/corrupt metadata as contention, never as permission
+        // to unlink a file another writer may still be initializing.
+        throw new Error(
+            'Ticket directory contains an incomplete or corrupt lock; ' +
+            'verify all writers are stopped and remove .engine.lock before retrying'
+        );
     }
-
-    throw new Error('Could not acquire the ticket engine lock (unexpected contention)');
 }
 
 function releaseLock(ticketDir: string): void {
@@ -196,9 +206,11 @@ function releaseLock(ticketDir: string): void {
 }
 
 /** Run `fn` inside the write lock, always releasing it afterwards. */
-function withLock<T>(ticketDir: string, fn: () => T): T {
+function withLock<T>(ticketDir: string, indexPath: string, fn: () => T): T {
     acquireLock(ticketDir);
     try {
+        const pending = decodeTransaction(ticketDir, indexPath);
+        if (pending) applyTransaction(ticketDir, indexPath, pending);
         return fn();
     } finally {
         releaseLock(ticketDir);
@@ -207,7 +219,7 @@ function withLock<T>(ticketDir: string, fn: () => T): T {
 
 function inspectLock(ticketDir: string): LockStatus {
     const lockPath = path.join(ticketDir, LOCK_FILENAME);
-    if (!fs.existsSync(lockPath)) {
+    if (!isRegularFile(lockPath)) {
         return {
             state: 'absent',
             message: 'No lock held (normal — the lock only exists during writes)',
@@ -218,7 +230,7 @@ function inspectLock(ticketDir: string): LockStatus {
     if (!data || typeof data.pid !== 'number') {
         return {
             state: 'stale',
-            message: 'Stale/corrupt lock file (no valid PID) — safe to clear',
+            message: 'Stale/corrupt lock file (no valid PID) — cleanup requires stopped writers',
         };
     }
 
@@ -238,7 +250,7 @@ function inspectLock(ticketDir: string): LockStatus {
         acquired_at: data.acquired_at,
         message: `Stale lock from dead PID ${data.pid}` +
             (data.acquired_at ? ` (acquired ${data.acquired_at})` : '') +
-            ' — safe to clear',
+            ' — cleanup requires stopped writers',
     };
 }
 
@@ -247,8 +259,9 @@ function inspectLock(ticketDir: string): LockStatus {
 /** Read the audit log. Missing file = empty log; corrupt file throws. */
 function readAuditLog(ticketDir: string): AuditEntry[] {
     const auditPath = path.join(ticketDir, AUDIT_FILENAME);
-    if (!fs.existsSync(auditPath)) return [];
-    const parsed = JSON.parse(fs.readFileSync(auditPath, 'utf-8'));
+    const contents = readRegularFileIfExists(auditPath);
+    if (contents === undefined) return [];
+    const parsed = JSON.parse(contents);
     if (!Array.isArray(parsed)) {
         throw new Error('Audit log is not a JSON array');
     }
@@ -269,12 +282,281 @@ function writeAuditLog(ticketDir: string, entries: AuditEntry[]): void {
     atomicWriteFile(auditPath, JSON.stringify(entries, null, 2), 0o666);
 }
 
-function syncAuditDurability(ticketDir: string): void {
-    const auditFd = fs.openSync(path.join(ticketDir, AUDIT_FILENAME),
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try { fs.fsyncSync(auditFd); } finally { fs.closeSync(auditFd); }
+interface TransactionWrite {
+    name: string;
+    content: string;
+    sha256: string;
+}
+
+interface EngineTransaction {
+    schema_version: 1;
+    index_target?: string;
+    writes: TransactionWrite[];
+}
+
+function transactionIndexTarget(ticketDir: string, indexPath: string): string {
+    const absoluteTicketDir = path.resolve(ticketDir);
+    const absoluteIndexPath = path.resolve(indexPath);
+    const relative = path.relative(absoluteTicketDir, absoluteIndexPath);
+    if (relative !== '' && relative !== '..'
+            && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        return `store:${relative}`;
+    }
+    return `external:${absoluteIndexPath}`;
+}
+
+function assertPathHasNoParentTraversal(value: string, label: string): void {
+    if (value.split(path.sep).includes('..')) {
+        throw new Error(`${label} contains an unsafe parent component`);
+    }
+}
+
+function resolvePathWithMissingSuffix(targetPath: string): string {
+    let current = path.resolve(targetPath);
+    const missing: string[] = [];
+    while (true) {
+        try {
+            const realCurrent = fs.realpathSync.native(current);
+            if (!fs.statSync(realCurrent).isDirectory()) {
+                throw new Error('Ticket path parent is not a directory');
+            }
+            return path.resolve(realCurrent, ...missing);
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+            try {
+                const info = fs.lstatSync(current);
+                if (info.isSymbolicLink()) {
+                    throw new Error('Ticket path contains a dangling symbolic-link component');
+                }
+                if (!info.isDirectory()) {
+                    throw new Error('Ticket path parent is not a directory');
+                }
+            } catch (statError) {
+                const statCode = (statError as NodeJS.ErrnoException).code;
+                if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') throw statError;
+            }
+            const parent = path.dirname(current);
+            if (parent === current) throw error;
+            missing.unshift(path.basename(current));
+            current = parent;
+        }
+    }
+}
+
+function isDescriptorAnchoredPath(targetPath: string): boolean {
+    const prefix = '/proc/self/fd/';
+    return targetPath.startsWith(prefix)
+        && /^\d+(?:\/|$)/.test(targetPath.slice(prefix.length));
+}
+
+function assertIndexPathDoesNotCollide(ticketDir: string, indexPath: string): void {
+    const reservedStoreEntry = (name: string): boolean =>
+        name === LOCK_FILENAME
+        || name === AUDIT_FILENAME
+        || name === TRANSACTION_FILENAME
+        || /^ticket-\d+\.json$/.test(name);
+    const realStorePath = resolvePathWithMissingSuffix(ticketDir);
+    const realIndexParent = resolvePathWithMissingSuffix(path.dirname(indexPath));
+    const realIndexPath = path.resolve(realIndexParent, path.basename(indexPath));
+    if (realIndexPath === realStorePath) {
+        throw new Error('Ticket index path must be a file, not the ticket-store directory');
+    }
+    const storeRelativeToIndex = path.relative(realIndexPath, realStorePath);
+    const indexIsStoreAncestor = storeRelativeToIndex === ''
+        || (storeRelativeToIndex !== '..'
+            && !storeRelativeToIndex.startsWith(`..${path.sep}`)
+            && !path.isAbsolute(storeRelativeToIndex));
+    if (indexIsStoreAncestor) {
+        throw new Error('Ticket index path cannot be an ancestor of the ticket store');
+    }
+    const parentRelativeToStore = path.relative(realStorePath, realIndexParent);
+    const parentIsInsideStore = parentRelativeToStore === ''
+        || (parentRelativeToStore !== '..'
+            && !parentRelativeToStore.startsWith(`..${path.sep}`)
+            && !path.isAbsolute(parentRelativeToStore));
+    if (!parentIsInsideStore) return;
+
+    const storePathComponents = parentRelativeToStore
+        ? parentRelativeToStore.split(path.sep)
+        : [];
+    storePathComponents.push(path.basename(indexPath));
+    if (storePathComponents.some(reservedStoreEntry)) {
+        throw new Error('Ticket index path collides with a reserved ticket-store entry');
+    }
+}
+
+function syncDirectory(ticketDir: string): void {
     const directoryFd = fs.openSync(ticketDir, 'r');
     try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
+}
+
+function transactionFilePath(ticketDir: string): string {
+    return path.join(ticketDir, TRANSACTION_FILENAME);
+}
+
+function decodeTransaction(ticketDir: string, indexPath: string): EngineTransaction | undefined {
+    const raw = readRegularFileIfExists(transactionFilePath(ticketDir), MAX_TRANSACTION_BYTES);
+    if (raw === undefined) return undefined;
+    let value: unknown;
+    try {
+        value = JSON.parse(raw);
+    } catch {
+        throw new Error('Ticket directory has a corrupt pending write transaction; preserve it for recovery');
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Ticket directory has a malformed pending write transaction; preserve it for recovery');
+    }
+    const transaction = value as Partial<EngineTransaction>;
+    const expectedIndexTarget = transactionIndexTarget(ticketDir, indexPath);
+    if (transaction.schema_version !== 1 || !Array.isArray(transaction.writes)
+            || (transaction.writes.length !== 2 && transaction.writes.length !== 3)
+            || (transaction.index_target !== undefined
+                && (typeof transaction.index_target !== 'string'
+                    || transaction.index_target !== expectedIndexTarget))
+            || (transaction.index_target === undefined
+                && expectedIndexTarget !== 'store:_index.json')) {
+        throw new Error('Ticket directory has an unsupported pending write transaction; preserve it for recovery');
+    }
+    const names = new Set<string>();
+    for (const candidate of transaction.writes) {
+        if (!candidate || typeof candidate !== 'object'
+                || typeof candidate.name !== 'string'
+                || typeof candidate.content !== 'string'
+                || typeof candidate.sha256 !== 'string'
+                || (!/^ticket-\d+\.json$/.test(candidate.name)
+                    && candidate.name !== '_index.json' && candidate.name !== AUDIT_FILENAME)
+                || names.has(candidate.name)
+                || !/^[a-f0-9]{64}$/.test(candidate.sha256)) {
+            throw new Error('Ticket directory has a malformed pending write transaction; preserve it for recovery');
+        }
+        names.add(candidate.name);
+        let content: Buffer;
+        try {
+            content = Buffer.from(candidate.content, 'base64');
+        } catch {
+            throw new Error('Ticket directory has a malformed pending write transaction; preserve it for recovery');
+        }
+        if (content.toString('base64') !== candidate.content
+                || content.length > MAX_TRANSACTION_BYTES
+                || crypto.createHash('sha256').update(content).digest('hex') !== candidate.sha256) {
+            throw new Error('Ticket directory has a corrupt pending write transaction; preserve it for recovery');
+        }
+    }
+    if (!names.has('_index.json')
+            || (transaction.writes.length === 3 && !names.has(AUDIT_FILENAME))
+            || (transaction.writes.length === 2 && names.has(AUDIT_FILENAME))
+            || ![...names].some(name => /^ticket-\d+\.json$/.test(name))) {
+        throw new Error('Ticket directory has an incomplete pending write transaction; preserve it for recovery');
+    }
+    return transaction as EngineTransaction;
+}
+
+function applyTransaction(
+    ticketDir: string,
+    indexPath: string,
+    transaction: EngineTransaction,
+): void {
+    for (const write of transaction.writes) {
+        const bytes = Buffer.from(write.content, 'base64');
+        if (crypto.createHash('sha256').update(bytes).digest('hex') !== write.sha256) {
+            throw new Error('Pending ticket-store transaction failed its content digest');
+        }
+        const destination = write.name === '_index.json'
+            ? indexPath
+            : path.join(ticketDir, write.name);
+        atomicWriteFile(destination, bytes.toString('utf-8'), 0o666);
+    }
+    syncDirectory(ticketDir);
+    fs.unlinkSync(transactionFilePath(ticketDir));
+    syncDirectory(ticketDir);
+}
+
+function recoverPendingTransaction(ticketDir: string, indexPath: string): void {
+    if (!decodeTransaction(ticketDir, indexPath)) return;
+    withLock(ticketDir, indexPath, () => undefined);
+}
+
+function commitTicketMutation(
+    ticketDir: string,
+    indexPath: string,
+    ticket: Ticket,
+    operation: Exclude<AuditOperation, 'baseline'>,
+    options: { appendAudit?: boolean } = {},
+): void {
+    if (decodeTransaction(ticketDir, indexPath)) {
+        throw new Error('Ticket directory has an unresolved write transaction; retry recovery before writing');
+    }
+    const currentAudit = readAuditLog(ticketDir);
+    const auditStatus = verifyAuditEntries(currentAudit);
+    if (!auditStatus.valid) {
+        throw new Error(`Audit log is invalid: ${auditStatus.messages.join('; ')}`);
+    }
+    const index = readIndex(indexPath);
+    const existing = index.tickets.find(entry => entry.number === ticket.number);
+    const replacement = {
+        number: ticket.number,
+        file_path: ticketFileName(ticket.number),
+        status: ticket.status,
+        area: ticket.area,
+    };
+    if (existing) {
+        Object.assign(existing, replacement);
+    } else {
+        index.tickets.push(replacement);
+    }
+    index.updated_at = new Date().toISOString();
+    const nextAudit = options.appendAudit === false
+        ? currentAudit
+        : [...currentAudit, makeAuditEntry(operation, ticket.number)];
+    const values = [
+        {
+            name: ticketFileName(ticket.number),
+            content: JSON.stringify({ ...ticket }, null, 2),
+        },
+        {
+            name: '_index.json',
+            content: JSON.stringify(index, null, 2),
+        },
+    ];
+    if (options.appendAudit !== false) {
+        values.push({
+            name: AUDIT_FILENAME,
+            content: JSON.stringify(nextAudit, null, 2),
+        });
+    }
+    const transaction: EngineTransaction = {
+        schema_version: 1,
+        index_target: transactionIndexTarget(ticketDir, indexPath),
+        writes: values.map(value => {
+            const bytes = Buffer.from(value.content, 'utf-8');
+            return {
+                name: value.name,
+                content: bytes.toString('base64'),
+                sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+            };
+        }),
+    };
+    const serializedTransaction = JSON.stringify(transaction);
+    if (Buffer.byteLength(serializedTransaction, 'utf-8') > MAX_TRANSACTION_BYTES) {
+        throw new Error(
+            `Ticket-store transaction exceeds the ${MAX_TRANSACTION_BYTES}-byte recovery limit`,
+        );
+    }
+    atomicWriteFile(
+        transactionFilePath(ticketDir),
+        serializedTransaction,
+        0o600,
+    );
+    applyTransaction(ticketDir, indexPath, transaction);
+}
+
+function readOpenedRegularFile(fd: number, label: string): string {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile()) {
+        throw new Error(`Refusing non-regular store entry: ${label}`);
+    }
+    return fs.readFileSync(fd, 'utf-8');
 }
 
 /** Validate a private archive inode and recover only its matching temporary hard link. */
@@ -301,8 +583,21 @@ function validatePrivateArchiveLinks(
         const alias = fs.lstatSync(aliasPath);
         if (alias.isSymbolicLink() || !alias.isFile() || alias.dev !== archive.dev
                 || alias.ino !== archive.ino) continue;
+        let aliasFd = -1;
+        let aliasContents: string | undefined;
+        try {
+            aliasFd = fs.openSync(aliasPath,
+                fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            const openedAlias = fs.fstatSync(aliasFd);
+            if (openedAlias.dev !== alias.dev || openedAlias.ino !== alias.ino) {
+                throw new Error('private evidence temporary link changed while opening');
+            }
+            aliasContents = readOpenedRegularFile(aliasFd, name);
+        } finally {
+            if (aliasFd >= 0) fs.closeSync(aliasFd);
+        }
         if (alias.uid !== ownerUid || (alias.mode & 0o777) !== 0o600
-                || fs.readFileSync(aliasPath, 'utf-8') !== expectedContents) {
+                || aliasContents !== expectedContents) {
             throw new Error('private evidence temporary link is unsafe');
         }
         aliases.push({ name, pid: Number(match[1]) });
@@ -342,15 +637,6 @@ function makeAuditEntry(operation: AuditOperation, ticketNumber: number, timesta
         ticket_number: ticketNumber,
     };
     return { ...base, hash: entryHash(base) };
-}
-
-function appendAuditEntry(
-    ticketDir: string,
-    entry: { operation: Exclude<AuditOperation, 'baseline'>; ticket_number: number }
-): void {
-    const entries = readAuditLog(ticketDir);
-    entries.push(makeAuditEntry(entry.operation, entry.ticket_number));
-    writeAuditLog(ticketDir, entries);
 }
 
 /** Verify all audit entries have valid hashes and non-decreasing timestamps. */
@@ -761,7 +1047,9 @@ function assertTransition(from: string, to: string): void {
 
 function validateData(data: Record<string, unknown> | Ticket): void {
     if (typeof data.number !== 'number') throw new TypeError('ticket.number missing');
-    if (typeof data.area !== 'string' || !data.area) throw new TypeError('ticket.area required');
+    // Empty area is the established default for tickets created without an
+    // explicit area; it remains a valid, filterable "unassigned" area.
+    if (typeof data.area !== 'string') throw new TypeError('ticket.area must be a string');
     if (!VALID_TYPES.has(data.type as string)) throw new TypeError(`Invalid type '${data.type}'`);
     if (typeof data.status !== 'string') throw new TypeError('ticket.status missing');
     if (typeof data.title !== 'string' || !data.title) throw new TypeError('ticket.title required');
@@ -805,7 +1093,7 @@ function checkQuality(ticketDir: string): QualityResult {
         const number = parseInt(file.match(/\d+/)![0], 10);
         let data: Ticket;
         try {
-            data = JSON.parse(fs.readFileSync(path.join(ticketDir, file), 'utf-8')) as Ticket;
+            data = JSON.parse(readRegularFile(path.join(ticketDir, file))) as Ticket;
         } catch {
             issues.push({
                 ticket_number: number,
@@ -962,14 +1250,36 @@ function checkQuality(ticketDir: string): QualityResult {
 // ────────────────────────────── engine ──────────────────────────────
 
 export function createTicketEngine({
-    ticketDir,
-    indexPath,
+    ticketDir: requestedTicketDir,
+    indexPath: requestedIndexPath,
+    displayTicketDir,
 }: {
     ticketDir: string;
     indexPath: string;
+    displayTicketDir?: string;
 }): TicketEngine {
+    assertPathHasNoParentTraversal(requestedTicketDir, 'Ticket directory path');
+    assertPathHasNoParentTraversal(requestedIndexPath, 'Ticket index path');
+    const requestedTicketPath = path.resolve(requestedTicketDir);
+    const requestedIndexPathAbsolute = path.resolve(requestedIndexPath);
+    // Ordinary paths retain canonical I/O and recovery identity. The native
+    // caller's procfs paths must stay descriptor-anchored across renames.
+    const ticketDir = isDescriptorAnchoredPath(requestedTicketPath)
+        ? requestedTicketPath
+        : resolvePathWithMissingSuffix(requestedTicketPath);
+    const indexPath = isDescriptorAnchoredPath(requestedIndexPathAbsolute)
+        ? requestedIndexPathAbsolute
+        : path.resolve(
+            resolvePathWithMissingSuffix(path.dirname(requestedIndexPathAbsolute)),
+            path.basename(requestedIndexPathAbsolute),
+        );
+    assertIndexPathDoesNotCollide(ticketDir, indexPath);
+    isRegularFile(indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
+    assertIndexPathDoesNotCollide(ticketDir, indexPath);
+    isRegularFile(indexPath);
+    recoverPendingTransaction(ticketDir, indexPath);
 
     // Guard against missing/corrupt index → auto-reconstruct from disk.
     // Corruption includes JSON parse failures from an unresolved merge.
@@ -987,42 +1297,16 @@ export function createTicketEngine({
     }
 
     function writeFromScratch(): void {
-        const rebuilt = reconstructIndex(ticketDir);
-        writeIndex(indexPath, { ...rebuilt });
+        withLock(ticketDir, indexPath, () => {
+            if (isRegularFile(indexPath) && indexIsUsable()) return;
+            const rebuilt = reconstructIndex(ticketDir);
+            writeIndex(indexPath, { ...rebuilt });
+        });
     }
 
     function nextNumber(): number {
         const idx = readIndex(indexPath);
         return idx.tickets.length ? Math.max(...idx.tickets.map(e => e.number)) + 1 : 1;
-    }
-
-    function persist(ticket: Ticket): void {
-        atomicWriteFile(path.join(ticketDir, ticketFileName(ticket.number)),
-            JSON.stringify({ ...ticket }, null, 2), 0o666);
-
-        const idx = readIndex(indexPath);
-        let found = false;
-        for (let i = 0; i < idx.tickets.length; i++) {
-            if (idx.tickets[i].number === ticket.number) {
-                idx.tickets[i] = {
-                    number: ticket.number,
-                    file_path: ticketFileName(ticket.number),
-                    status: ticket.status,
-                    area: ticket.area,
-                };
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            idx.tickets.push({
-                number: ticket.number,
-                file_path: ticketFileName(ticket.number),
-                status: ticket.status,
-                area: ticket.area,
-            });
-        }
-        writeIndex(indexPath, idx);
     }
 
     return {
@@ -1045,14 +1329,14 @@ export function createTicketEngine({
             const acceptanceCriteria = normalizeAcceptanceCriteria(params.acceptance_criteria);
             const tests = normalizeTests(params.tests);
 
-            return withLock(ticketDir, () => {
+            return withLock(ticketDir, indexPath, () => {
                 const now  = new Date().toISOString();
                 const num  = nextNumber();
                 const file = path.join(ticketDir, ticketFileName(num));
 
                 const ticket: Ticket = {
                     id: num,
-                    file_path: file,
+                    file_path: path.join(displayTicketDir ?? requestedTicketDir, ticketFileName(num)),
                     number:    num,
                     area,
                     type:     typeVal,
@@ -1080,11 +1364,7 @@ export function createTicketEngine({
                 };
 
                 // Enforcement: persist + audit inside one locked write window.
-                persist(ticket);
-                appendAuditEntry(ticketDir, {
-                    operation: 'create',
-                    ticket_number: num,
-                });
+                commitTicketMutation(ticketDir, indexPath, ticket, 'create');
 
                 return ticket;
             });
@@ -1106,21 +1386,23 @@ export function createTicketEngine({
             }
 
             return entries
-                .filter(e => fs.existsSync(path.join(ticketDir, ticketFileName(e.number))))
                 .map(e => {
-                    const raw = fs.readFileSync(path.join(ticketDir, ticketFileName(e.number)), 'utf-8');
+                    const raw = readRegularFileIfExists(
+                        path.join(ticketDir, ticketFileName(e.number)));
+                    if (raw === undefined) return undefined;
                     const data: Ticket = JSON.parse(raw);
                     validateData(data);
                     return data;
-            });
+                })
+                .filter((ticket): ticket is Ticket => ticket !== undefined);
         },
 
         update(number: number, patch: TicketPatch): Ticket | undefined {
             const file = path.join(ticketDir, ticketFileName(number));
-            if (!fs.existsSync(file)) return undefined;
+            if (!isRegularFile(file)) return undefined;
 
-            return withLock(ticketDir, () => {
-                const raw      = fs.readFileSync(file, 'utf-8');
+            return withLock(ticketDir, indexPath, () => {
+                const raw      = readRegularFile(file);
                 const data:    Ticket              = JSON.parse(raw);
                 validateData(data);
 
@@ -1152,11 +1434,7 @@ export function createTicketEngine({
                 data.updated_at = new Date().toISOString();
 
                 // Enforcement: persist + audit inside one locked write window.
-                persist(data);
-                appendAuditEntry(ticketDir, {
-                    operation: 'update',
-                    ticket_number: number,
-                });
+                commitTicketMutation(ticketDir, indexPath, data, 'update');
 
                 return data;
             });
@@ -1215,12 +1493,14 @@ export function createTicketEngine({
 
             const file = path.join(ticketDir, ticketFileName(number));
             try {
-                return withLock(ticketDir, () => {
-                const raw = fs.readFileSync(file, 'utf-8');
+                return withLock(ticketDir, indexPath, () => {
+                const raw = readRegularFile(file);
                 const data: Ticket = JSON.parse(raw);
                 validateData(data);
                 if (data.number !== number) throw new Error('ticket-054 persisted identity mismatch');
                 if (!data.tests) throw new Error('ticket-054 test ledger is missing');
+                const initialAuditStatus = verifyAuditLog(ticketDir);
+                if (!initialAuditStatus.valid) throw new Error('audit log is invalid');
                 const cases = data.tests.cases;
                 const marker = 'OWNER-REPORTED HOST-KEY FINGERPRINT CHECK (2026-11-12; post-failure state):';
                 const sanitized = 'OWNER-REPORTED HOST-KEY CHECK (2026-11-12; post-failure state): '
@@ -1240,7 +1520,7 @@ export function createTicketEngine({
                     }
                     if (existingFd >= 0) {
                         try {
-                            const archivedContents = fs.readFileSync(existingFd, 'utf-8');
+                            const archivedContents = readOpenedRegularFile(existingFd, path.basename(archivePath));
                             const archived = JSON.parse(archivedContents);
                             if (archived.ticket_number === number
                                 && typeof archived.evidence === 'string'
@@ -1252,11 +1532,6 @@ export function createTicketEngine({
                                 // have all been verified.
                                 validatePrivateArchiveLinks(existingFd, archiveDirectoryFd,
                                     archivedContents, archivedContents, uid);
-                                const index = readIndex(indexPath);
-                                const indexed = index.tickets.find(entry => entry.number === number);
-                                if (!indexed || indexed.status !== data.status || indexed.area !== data.area) {
-                                    persist(data);
-                                }
                                 const auditStatus = verifyAuditLog(ticketDir);
                                 if (!auditStatus.valid) throw new Error('audit log is invalid');
                                 const auditEntries = readAuditLog(ticketDir);
@@ -1267,12 +1542,20 @@ export function createTicketEngine({
                                             operation: entry.operation,
                                             ticket_number: entry.ticket_number,
                                         }));
-                                if (!matchingAuditEvent) {
-                                    appendAuditEntry(ticketDir, {
-                                        operation: 'privacy-redaction', ticket_number: number,
-                                    });
+                                const index = readIndex(indexPath);
+                                const indexed = index.tickets.find(entry => entry.number === number);
+                                const indexNeedsRepair = !indexed
+                                    || indexed.file_path !== ticketFileName(number)
+                                    || indexed.status !== data.status || indexed.area !== data.area;
+                                if (indexNeedsRepair || !matchingAuditEvent) {
+                                    commitTicketMutation(
+                                        ticketDir,
+                                        indexPath,
+                                        data,
+                                        'privacy-redaction',
+                                        { appendAudit: !matchingAuditEvent },
+                                    );
                                 }
-                                syncAuditDurability(ticketDir);
                                 return data;
                             }
                         } finally {
@@ -1302,7 +1585,8 @@ export function createTicketEngine({
                 if (existingFd >= 0) {
                     try {
                         validatePrivateArchiveLinks(existingFd, archiveDirectoryFd,
-                            archivedContent, fs.readFileSync(existingFd, 'utf-8'), uid);
+                                archivedContent, readOpenedRegularFile(
+                                    existingFd, path.basename(archivePath)), uid);
                         fs.fsyncSync(existingFd);
                     } finally {
                         fs.closeSync(existingFd);
@@ -1331,7 +1615,8 @@ export function createTicketEngine({
                                 fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
                             try {
                                 validatePrivateArchiveLinks(racedFd, archiveDirectoryFd,
-                                    archivedContent, fs.readFileSync(racedFd, 'utf-8'), uid);
+                                    archivedContent, readOpenedRegularFile(
+                                        racedFd, path.basename(archivePath)), uid);
                             } finally {
                                 fs.closeSync(racedFd);
                             }
@@ -1347,10 +1632,7 @@ export function createTicketEngine({
 
                 data.tests.cases[matches[0].index] = sanitized;
                 data.updated_at = new Date().toISOString();
-                const auditStatus = verifyAuditLog(ticketDir);
-                if (!auditStatus.valid) throw new Error('audit log is invalid');
-                persist(data);
-                appendAuditEntry(ticketDir, { operation: 'privacy-redaction', ticket_number: number });
+                commitTicketMutation(ticketDir, indexPath, data, 'privacy-redaction');
                 return data;
                 });
             } finally {
@@ -1360,10 +1642,10 @@ export function createTicketEngine({
 
         archive(number: number): Ticket | undefined {
             const file = path.join(ticketDir, ticketFileName(number));
-            if (!fs.existsSync(file)) return undefined;
+            if (!isRegularFile(file)) return undefined;
 
-            return withLock(ticketDir, () => {
-                const raw     = fs.readFileSync(file, 'utf-8');
+            return withLock(ticketDir, indexPath, () => {
+                const raw     = readRegularFile(file);
                 const data: Ticket = JSON.parse(raw);
                 validateData(data);
 
@@ -1371,11 +1653,7 @@ export function createTicketEngine({
                 data.updated_at  = new Date().toISOString();
 
                 // Enforcement: persist + audit inside one locked write window.
-                persist(data);
-                appendAuditEntry(ticketDir, {
-                    operation: 'archive',
-                    ticket_number: number,
-                });
+                commitTicketMutation(ticketDir, indexPath, data, 'archive');
 
                 return data;
             });
@@ -1455,7 +1733,7 @@ export function createTicketEngine({
                 throw new Error('incoming audit log must be a JSON array');
             }
 
-            return withLock(this.ticketDir, () => {
+            return withLock(this.ticketDir, indexPath, () => {
                 const current = readAuditLog(this.ticketDir);
                 const currentStatus = verifyAuditEntries(current);
                 if (!currentStatus.valid) {
@@ -1497,7 +1775,7 @@ export function createTicketEngine({
         },
 
         baseline(): AuditEntry[] {
-            return withLock(this.ticketDir, () => {
+            return withLock(this.ticketDir, indexPath, () => {
                 // Never append to a log we cannot trust.
                 const audit = verifyAuditLog(this.ticketDir);
                 if (!audit.valid) {

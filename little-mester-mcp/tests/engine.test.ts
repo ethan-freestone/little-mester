@@ -296,6 +296,26 @@ describe('TicketEngine', () => {
             expect(fixtureEngine.getAuditLog()).toHaveLength(auditBefore.length + 1);
         });
 
+        it('repairs stale index on an idempotent retry without rewriting existing audit bytes', () => {
+            const { fixtureEngine, archive, authorizedCaseSha256 } = fixtureWithSensitiveCase();
+            fixtureEngine.reconcileTicket054FingerprintCase(archive, authorizedCaseSha256);
+            const ticketDir = path.join(tmpDir, 'fixture-repo', 'docs', 'tickets');
+            const indexPath = path.join(ticketDir, '_index.json');
+            const auditPath = path.join(ticketDir, '_audit.json');
+            const auditBefore = fs.readFileSync(auditPath, 'utf-8');
+            const auditEntriesBefore = fixtureEngine.getAuditLog();
+            const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+            index.tickets.find((entry: { number: number }) => entry.number === 54).area = 'stale-area';
+            fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
+
+            fixtureEngine.reconcileTicket054FingerprintCase(archive, authorizedCaseSha256);
+
+            expect(fs.readFileSync(auditPath, 'utf-8')).toBe(auditBefore);
+            expect(fixtureEngine.getAuditLog()).toHaveLength(auditEntriesBefore.length);
+            expect(JSON.parse(fs.readFileSync(indexPath, 'utf-8')).tickets
+                .find((entry: { number: number }) => entry.number === 54).area).toBe('test');
+        });
+
         it('resumes after audit replacement failure without rewriting prior entries', () => {
             const { fixtureEngine, original, archive, authorizedCaseSha256 } = fixtureWithSensitiveCase();
             const before = fixtureEngine.getAuditLog();
@@ -318,6 +338,42 @@ describe('TicketEngine', () => {
                 operation: 'privacy-redaction', ticket_number: 54,
             });
             expect(fixtureEngine.validate().enforcement.audit.valid).toBe(true);
+        });
+
+        it('checks the audit before repairing an already-redacted ticket and stale index', () => {
+            const { fixtureEngine, original, archive, authorizedCaseSha256 } = fixtureWithSensitiveCase();
+            const sanitized = 'OWNER-REPORTED HOST-KEY CHECK (2026-11-12; post-failure state): '
+                + 'expected persistent host-key vs pinned known_hosts comparison: MATCH. '
+                + 'Guest-disk active public host-key fingerprint: UNKNOWN (guestfish unavailable). '
+                + 'No guest mismatch/root-cause inference or M1a acceptance; exact private evidence '
+                + 'is retained outside the repository.';
+            fs.writeFileSync(
+                archive,
+                JSON.stringify({ ticket_number: 54, evidence: original }, null, 2) + '\n',
+                { mode: 0o600 },
+            );
+            fs.chmodSync(archive, 0o600);
+
+            const ticketPath = path.join(tmpDir, 'fixture-repo', 'docs', 'tickets', 'ticket-054.json');
+            const ticket = JSON.parse(fs.readFileSync(ticketPath, 'utf-8'));
+            ticket.tests.cases = [sanitized];
+            fs.writeFileSync(ticketPath, JSON.stringify(ticket, null, 2));
+            const indexPath = path.join(tmpDir, 'fixture-repo', 'docs', 'tickets', '_index.json');
+            const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+            index.tickets.find((entry: { number: number }) => entry.number === 54).area = 'stale-area';
+            fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
+
+            const ticketBefore = fs.readFileSync(ticketPath, 'utf-8');
+            const indexBefore = fs.readFileSync(indexPath, 'utf-8');
+            const auditPath = path.join(path.dirname(ticketPath), '_audit.json');
+            const invalidAudit = '{"not":"an audit array"}';
+            fs.writeFileSync(auditPath, invalidAudit);
+
+            expect(() => fixtureEngine.reconcileTicket054FingerprintCase(
+                archive, authorizedCaseSha256)).toThrow('audit log is invalid');
+            expect(fs.readFileSync(ticketPath, 'utf-8')).toBe(ticketBefore);
+            expect(fs.readFileSync(indexPath, 'utf-8')).toBe(indexBefore);
+            expect(fs.readFileSync(auditPath, 'utf-8')).toBe(invalidAudit);
         });
 
         it('refuses symlinked archive ancestry without changing the ticket', () => {
@@ -571,6 +627,224 @@ describe('TicketEngine', () => {
             expect(ticket.number).toBe(1);
             expect(fresh.validate().synced).toBe(true);
         });
+
+        it('keeps an externally configured _index.json in sync across creates', () => {
+            const externalDir = fs.mkdtempSync('/tmp/ticket-engine-external-index-');
+            privateTmpDir = externalDir;
+            fs.unlinkSync(indexPath);
+            const externalIndexPath = path.join(externalDir, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+
+            expect(externalEngine.create({
+                acceptance_criteria: ['First external-index create succeeds.'],
+                title: 'External index one',
+            }).number).toBe(1);
+            expect(externalEngine.create({
+                acceptance_criteria: ['Second external-index create gets a new number.'],
+                title: 'External index two',
+            }).number).toBe(2);
+
+            const index = JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8'));
+            expect(index.tickets.map((entry: { number: number }) => entry.number)).toEqual([1, 2]);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+            const reopened = createTicketEngine({ ticketDir: tmpDir, indexPath: externalIndexPath });
+            expect(reopened.create({
+                acceptance_criteria: ['A reopened engine keeps the configured index.'],
+                title: 'External index three',
+            }).number).toBe(3);
+        });
+
+        it('keeps a caller-configured custom index basename in sync across creates', () => {
+            fs.unlinkSync(indexPath);
+            const customIndexPath = path.join(tmpDir, 'tickets-index.json');
+            const customEngine = createTicketEngine({ ticketDir: tmpDir, indexPath: customIndexPath });
+
+            expect(customEngine.create({
+                acceptance_criteria: ['First custom-index create succeeds.'],
+                title: 'Custom index one',
+            }).number).toBe(1);
+            expect(customEngine.create({
+                acceptance_criteria: ['Second custom-index create gets a new number.'],
+                title: 'Custom index two',
+            }).number).toBe(2);
+
+            const index = JSON.parse(fs.readFileSync(customIndexPath, 'utf-8'));
+            expect(index.tickets.map((entry: { number: number }) => entry.number)).toEqual([1, 2]);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+        });
+
+        it('rejects index paths that collide with store entries before changing them', () => {
+            const reservedNames = [
+                'ticket-001.json',
+                '_audit.json',
+                '.engine.lock',
+                '.engine.transaction',
+            ];
+            for (const [caseNumber, name] of reservedNames.entries()) {
+                const store = path.join(tmpDir, `index-collision-${caseNumber}`);
+                fs.mkdirSync(store);
+                const storeIndexPath = path.join(store, '_index.json');
+                const storeEngine = createTicketEngine({ ticketDir: store, indexPath: storeIndexPath });
+                if (name === 'ticket-001.json' || name === '_audit.json') {
+                    storeEngine.create({
+                        acceptance_criteria: ['The reserved entry remains unchanged.'],
+                        title: `Reserved entry ${name}`,
+                    });
+                } else {
+                    fs.writeFileSync(path.join(store, name), `preserve ${name}`);
+                }
+                const reservedPath = path.join(store, name);
+                const before = fs.readFileSync(reservedPath);
+
+                expect(() => createTicketEngine({ ticketDir: store, indexPath: reservedPath }))
+                    .toThrow('Ticket index path collides with a reserved ticket-store entry');
+                expect(fs.readFileSync(reservedPath)).toEqual(before);
+            }
+        });
+
+        it('rejects a reserved index path reached through a symlinked store parent', () => {
+            const store = path.join(tmpDir, 'index-collision-symlink-store');
+            const storeIndexPath = path.join(store, '_index.json');
+            fs.mkdirSync(store);
+            const storeEngine = createTicketEngine({ ticketDir: store, indexPath: storeIndexPath });
+            storeEngine.create({
+                acceptance_criteria: ['The ticket remains unchanged.'],
+                title: 'Symlinked index collision',
+            });
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = fs.readFileSync(ticketPath);
+            const storeAlias = path.join(tmpDir, 'index-collision-symlink-alias');
+            fs.symlinkSync(store, storeAlias, 'dir');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(storeAlias, 'ticket-001.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
+        });
+
+        it('rejects reserved index ancestors before creating store entries', () => {
+            const store = path.join(tmpDir, 'index-collision-reserved-ancestor-not-created');
+            const reservedDirectory = path.join(store, 'ticket-002.json');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(reservedDirectory, 'index.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.existsSync(reservedDirectory)).toBe(false);
+        });
+
+        it('resolves a dangling symlink parent before creating store entries', () => {
+            const store = path.join(tmpDir, 'index-collision-dangling-link-store');
+            const alias = path.join(tmpDir, 'index-collision-dangling-link-alias');
+            fs.symlinkSync(path.join(store, 'subdirectory'), alias, 'dir');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(alias, 'ticket-003.json'),
+            })).toThrow('Ticket path contains a dangling symbolic-link component');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+        });
+
+        it('rejects a dangling symlink whose target contains parent traversal', () => {
+            const parent = path.join(tmpDir, 'index-collision-symlink-target-parent');
+            const nested = path.join(parent, 'nested');
+            const target = path.join(nested, 'target');
+            const store = path.join(nested, 'index-collision-symlink-target-store');
+            const linkComponent = path.join(parent, 'jump');
+            const indexAlias = path.join(parent, 'index-collision-symlink-target-alias');
+            fs.mkdirSync(target, { recursive: true });
+            fs.symlinkSync(target, linkComponent, 'dir');
+            fs.symlinkSync(
+                `jump/../${path.basename(store)}`,
+                indexAlias,
+                'dir',
+            );
+            fs.mkdirSync(store);
+            expect(fs.realpathSync.native(indexAlias)).toBe(store);
+            fs.rmdirSync(store);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(indexAlias, 'ticket-004.json'),
+            })).toThrow('Ticket path contains a dangling symbolic-link component');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.lstatSync(indexAlias).isSymbolicLink()).toBe(true);
+        });
+
+        it('uses the OS-resolved path for an existing symlink target with parent traversal', () => {
+            const parent = path.join(tmpDir, 'index-collision-existing-symlink-parent');
+            const nested = path.join(parent, 'nested');
+            const target = path.join(nested, 'target');
+            const store = path.join(nested, 'index-collision-existing-symlink-store');
+            const linkComponent = path.join(parent, 'jump');
+            const indexAlias = path.join(parent, 'index-collision-existing-symlink-alias');
+            fs.mkdirSync(store, { recursive: true });
+            fs.mkdirSync(target);
+            fs.symlinkSync(target, linkComponent, 'dir');
+            fs.symlinkSync(`jump/../${path.basename(store)}`, indexAlias, 'dir');
+            expect(fs.realpathSync.native(indexAlias)).toBe(store);
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = Buffer.from('preserve ticket bytes');
+            fs.writeFileSync(ticketPath, before);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(indexAlias, 'ticket-001.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
+        });
+
+        it('rejects a non-directory index parent before creating the store', () => {
+            const store = path.join(tmpDir, 'index-collision-file-parent-store');
+            const fileParent = path.join(tmpDir, 'index-collision-file-parent');
+            fs.writeFileSync(fileParent, 'not a directory');
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(fileParent, 'index.json'),
+            })).toThrow('Ticket path parent is not a directory');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.readFileSync(fileParent, 'utf8')).toBe('not a directory');
+        });
+
+        it('rejects an index path that would become an ancestor of the store', () => {
+            const indexPath = path.join(tmpDir, 'index-collision-store-ancestor');
+            const store = path.join(indexPath, 'ticket-store');
+
+            expect(() => createTicketEngine({ ticketDir: store, indexPath })).toThrow(
+                'Ticket index path cannot be an ancestor of the ticket store',
+            );
+            expect(fs.existsSync(indexPath)).toBe(false);
+            expect(fs.existsSync(store)).toBe(false);
+        });
+
+        it('rejects parent traversal before a symlink can redirect the index path', () => {
+            const store = path.join(tmpDir, 'index-collision-traversal-store');
+            fs.mkdirSync(store);
+            const storeEngine = createTicketEngine({ ticketDir: store, indexPath: path.join(store, '_index.json') });
+            storeEngine.create({
+                acceptance_criteria: ['The ticket remains unchanged.'],
+                title: 'Traversal index collision',
+            });
+            const subdirectory = path.join(store, 'subdirectory');
+            fs.mkdirSync(subdirectory);
+            const storeAlias = path.join(tmpDir, 'index-collision-traversal-alias');
+            fs.symlinkSync(subdirectory, storeAlias, 'dir');
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = fs.readFileSync(ticketPath);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: `${storeAlias}/../ticket-001.json`,
+            })).toThrow('Ticket index path contains an unsafe parent component');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
+        });
     });
 
     describe('archived files from validate', () => {
@@ -648,6 +922,289 @@ describe('TicketEngine', () => {
             expect(result.messages.some(m => m.includes('hash mismatch'))).toBe(true);
         });
 
+        it('refuses a malformed audit log before changing ticket or index files', () => {
+            const auditPath = path.join(tmpDir, '_audit.json');
+            fs.writeFileSync(auditPath, '{"not":"an audit array"}');
+            const indexBefore = fs.readFileSync(indexPath, 'utf-8');
+
+            expect(() => engine.create({
+                acceptance_criteria: ['The mutation must not begin.'],
+                area: 'auth',
+                title: 'Audit preflight',
+            })).toThrow(/Audit log is not a JSON array/);
+
+            expect(fs.readdirSync(tmpDir).filter(file => /^ticket-\d+\.json$/.test(file)))
+                .toHaveLength(0);
+            expect(fs.readFileSync(indexPath, 'utf-8')).toBe(indexBefore);
+            expect(fs.readFileSync(auditPath, 'utf-8')).toBe('{"not":"an audit array"}');
+        });
+
+        it('rejects symlink and FIFO store metadata without following or blocking', () => {
+            const outside = path.join(tmpDir, 'outside.json');
+            fs.writeFileSync(outside, '[]');
+
+            const auditPath = path.join(tmpDir, '_audit.json');
+            fs.symlinkSync(outside, auditPath);
+            expect(() => engine.create({
+                acceptance_criteria: ['Must not persist through an audit symlink.'],
+                area: 'auth',
+                title: 'Audit symlink',
+            })).toThrow();
+            expect(fs.readdirSync(tmpDir).filter(file => /^ticket-\d+\.json$/.test(file)))
+                .toHaveLength(0);
+            fs.unlinkSync(auditPath);
+
+            execFileSync('/usr/bin/mkfifo', ['-m', '600', auditPath]);
+            expect(() => engine.create({
+                acceptance_criteria: ['Must not block on a FIFO audit entry.'],
+                area: 'auth',
+                title: 'Audit FIFO',
+            })).toThrow();
+            expect(fs.readdirSync(tmpDir).filter(file => /^ticket-\d+\.json$/.test(file)))
+                .toHaveLength(0);
+            fs.unlinkSync(auditPath);
+
+            const lockPath = path.join(tmpDir, '.engine.lock');
+            fs.symlinkSync(outside, lockPath);
+            expect(() => engine.create({
+                acceptance_criteria: ['Must not follow a lock symlink.'],
+                area: 'auth',
+                title: 'Lock symlink',
+            })).toThrow(/incomplete or corrupt lock/);
+            fs.unlinkSync(lockPath);
+
+            execFileSync('/usr/bin/mkfifo', ['-m', '600', lockPath]);
+            expect(() => engine.create({
+                acceptance_criteria: ['Must not block on a FIFO lock entry.'],
+                area: 'auth',
+                title: 'Lock FIFO',
+            })).toThrow(/incomplete or corrupt lock/);
+            fs.unlinkSync(lockPath);
+
+            fs.unlinkSync(indexPath);
+            fs.symlinkSync(outside, indexPath);
+            expect(() => createTicketEngine({ ticketDir: tmpDir, indexPath })).toThrow();
+        });
+
+        it('rolls a pending multi-file transaction forward exactly once on engine reopen', () => {
+            const original = engine.create({
+                acceptance_criteria: ['The interrupted mutation is recovered.'],
+                area: 'auth',
+                title: 'Before recovery',
+            });
+            const ticketPath = path.join(tmpDir, 'ticket-001.json');
+            const updated = { ...original, title: 'After recovery' };
+            const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+            index.tickets[0].status = updated.status;
+            index.tickets[0].area = updated.area;
+            index.updated_at = new Date().toISOString();
+            const audit = JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8'));
+            const auditBase = {
+                timestamp: new Date().toISOString(),
+                operation: 'update',
+                ticket_number: updated.number,
+            };
+            audit.push({
+                ...auditBase,
+                hash: crypto.createHash('sha256')
+                    .update(JSON.stringify(auditBase)).digest('hex'),
+            });
+            const contents = [
+                ['ticket-001.json', JSON.stringify(updated, null, 2)],
+                ['_index.json', JSON.stringify(index, null, 2)],
+                ['_audit.json', JSON.stringify(audit, null, 2)],
+            ].map(([name, content]) => {
+                const bytes = Buffer.from(content);
+                return {
+                    name,
+                    content: bytes.toString('base64'),
+                    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                };
+            });
+            fs.writeFileSync(ticketPath, JSON.stringify(updated, null, 2));
+            fs.writeFileSync(path.join(tmpDir, '.engine.transaction'),
+                JSON.stringify({
+                    schema_version: 1,
+                    index_target: 'store:_index.json',
+                    writes: contents,
+                }), { mode: 0o600 });
+
+            const storeAlias = path.join(tmpDir, 'store-alias');
+            fs.symlinkSync(tmpDir, storeAlias, 'dir');
+            const reopened = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: path.join(storeAlias, '_index.json'),
+            });
+            expect(reopened.indexPath).toBe(indexPath);
+            expect(reopened.list()[0].title).toBe('After recovery');
+            expect(JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8')))
+                .toHaveLength(2);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(false);
+            expect(reopened.getEnforcement().enforced).toBe(true);
+        });
+
+        it('replays an interrupted transaction to its configured external index', () => {
+            const externalDir = fs.mkdtempSync('/tmp/ticket-engine-external-recovery-');
+            privateTmpDir = externalDir;
+            fs.unlinkSync(indexPath);
+            const externalIndexPath = path.join(externalDir, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+            const original = externalEngine.create({
+                acceptance_criteria: ['External index recovery preserves the mutation.'],
+                title: 'Before external recovery',
+            });
+            const updated = { ...original, title: 'After external recovery' };
+            const index = JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8'));
+            index.tickets[0].status = updated.status;
+            index.tickets[0].area = updated.area;
+            index.updated_at = new Date().toISOString();
+            const audit = JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8'));
+            const auditBase = {
+                timestamp: new Date().toISOString(),
+                operation: 'update',
+                ticket_number: updated.number,
+            };
+            audit.push({
+                ...auditBase,
+                hash: crypto.createHash('sha256')
+                    .update(JSON.stringify(auditBase)).digest('hex'),
+            });
+            const writes = [
+                ['ticket-001.json', JSON.stringify(updated, null, 2)],
+                ['_index.json', JSON.stringify(index, null, 2)],
+                ['_audit.json', JSON.stringify(audit, null, 2)],
+            ].map(([name, content]) => {
+                const bytes = Buffer.from(content);
+                return {
+                    name,
+                    content: bytes.toString('base64'),
+                    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                };
+            });
+            fs.writeFileSync(path.join(tmpDir, '.engine.transaction'), JSON.stringify({
+                schema_version: 1,
+                index_target: `external:${path.resolve(externalIndexPath)}`,
+                writes,
+            }), { mode: 0o600 });
+
+            const reopened = createTicketEngine({ ticketDir: tmpDir, indexPath: externalIndexPath });
+            expect(reopened.list()[0].title).toBe('After external recovery');
+            expect(JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8')).tickets)
+                .toHaveLength(1);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(false);
+            expect(JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8')))
+                .toHaveLength(2);
+            expect(reopened.create({
+                acceptance_criteria: ['Recovery keeps numbering monotonic.'],
+                title: 'After external recovery',
+            }).number).toBe(2);
+        });
+
+        it('does not replay an external transaction through a retargeted index alias', () => {
+            const externalRoot = fs.mkdtempSync('/tmp/ticket-engine-retargeted-index-');
+            privateTmpDir = externalRoot;
+            const firstParent = path.join(externalRoot, 'first');
+            const secondParent = path.join(externalRoot, 'second');
+            const indexAlias = path.join(externalRoot, 'index-parent');
+            fs.mkdirSync(firstParent);
+            fs.mkdirSync(secondParent);
+            fs.symlinkSync(firstParent, indexAlias, 'dir');
+
+            const externalIndexPath = path.join(indexAlias, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+            const original = externalEngine.create({
+                acceptance_criteria: ['Recovery must not follow a retargeted alias.'],
+                title: 'Before alias retarget',
+            });
+            const updated = { ...original, title: 'After alias retarget' };
+            const index = JSON.parse(fs.readFileSync(externalEngine.indexPath, 'utf-8'));
+            index.updated_at = new Date().toISOString();
+            const writes = [
+                ['ticket-001.json', JSON.stringify(updated, null, 2)],
+                ['_index.json', JSON.stringify(index, null, 2)],
+            ].map(([name, content]) => {
+                const bytes = Buffer.from(content);
+                return {
+                    name,
+                    content: bytes.toString('base64'),
+                    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                };
+            });
+            fs.writeFileSync(path.join(tmpDir, '.engine.transaction'), JSON.stringify({
+                schema_version: 1,
+                index_target: `external:${path.join(firstParent, '_index.json')}`,
+                writes,
+            }), { mode: 0o600 });
+
+            fs.unlinkSync(indexAlias);
+            fs.symlinkSync(secondParent, indexAlias, 'dir');
+            expect(() => createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            })).toThrow(/unsupported pending write transaction/);
+            expect(fs.existsSync(path.join(secondParent, '_index.json'))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(true);
+            expect(JSON.parse(fs.readFileSync(path.join(tmpDir, 'ticket-001.json'), 'utf-8')).title)
+                .toBe(original.title);
+        });
+
+        it('preserves a malformed recovery journal and store state without replaying it', () => {
+            const transactionPath = path.join(tmpDir, '.engine.transaction');
+            const indexBefore = fs.readFileSync(indexPath, 'utf-8');
+            const malformed = JSON.stringify({
+                schema_version: 1,
+                writes: [
+                    {
+                        name: 'ticket-001.json',
+                        content: Buffer.from('{}').toString('base64'),
+                        sha256: '0'.repeat(64),
+                    },
+                    {
+                        name: '_index.json',
+                        content: Buffer.from('{}').toString('base64'),
+                        sha256: '0'.repeat(64),
+                    },
+                ],
+            });
+            fs.writeFileSync(transactionPath, malformed, { mode: 0o600 });
+
+            expect(() => createTicketEngine({ ticketDir: tmpDir, indexPath }))
+                .toThrow(/corrupt pending write transaction; preserve it for recovery/);
+            expect(fs.readFileSync(transactionPath, 'utf-8')).toBe(malformed);
+            expect(fs.readFileSync(indexPath, 'utf-8')).toBe(indexBefore);
+            expect(fs.existsSync(path.join(tmpDir, '_audit.json'))).toBe(false);
+            expect(fs.readdirSync(tmpDir).filter(file => /^ticket-\d+\.json$/.test(file)))
+                .toHaveLength(0);
+        });
+
+        it('refuses an oversized transaction before publishing recovery state', () => {
+            const indexBefore = fs.readFileSync(indexPath, 'utf-8');
+            const byteLength = jest.spyOn(Buffer, 'byteLength')
+                .mockReturnValue(300 * 1024 * 1024);
+            try {
+                expect(() => engine.create({
+                    acceptance_criteria: ['Oversized writes must be refused before publication.'],
+                    area: 'auth',
+                    title: 'Oversized transaction',
+                })).toThrow(/exceeds the .*byte recovery limit/);
+            } finally {
+                byteLength.mockRestore();
+            }
+
+            expect(fs.readFileSync(indexPath, 'utf-8')).toBe(indexBefore);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(false);
+            expect(fs.readdirSync(tmpDir).filter(file => /^ticket-\d+\.json$/.test(file)))
+                .toHaveLength(0);
+            expect(fs.existsSync(path.join(tmpDir, '_audit.json'))).toBe(false);
+        });
+
         it('getEnforcement detects orphan files (on disk, not in audit)', () => {
             // Create one ticket via engine
             engine.create({ acceptance_criteria: ['Criterion met'], area: 'auth', title: 'EngineTicket' });
@@ -692,13 +1249,26 @@ describe('TicketEngine', () => {
             expect(fs.existsSync(path.join(tmpDir, 'ticket-001.json'))).toBe(false);
         });
 
-        it('clears a stale lock from a dead PID and proceeds', () => {
+        it('refuses to clear a stale lock because another writer may have replaced it', () => {
             writeLock(deadPid());
 
-            const ticket = engine.create({ acceptance_criteria: ['Criterion met'], area: 'auth', title: 'T1' });
+            expect(() => engine.create({
+                acceptance_criteria: ['Criterion met'], area: 'auth', title: 'T1',
+            })).toThrow(/stale lock.*verify all writers are stopped/i);
 
-            expect(ticket.number).toBe(1);
-            expect(fs.existsSync(lockPath())).toBe(false);
+            expect(fs.existsSync(lockPath())).toBe(true);
+            expect(fs.existsSync(path.join(tmpDir, 'ticket-001.json'))).toBe(false);
+        });
+
+        it('refuses an incomplete lock without removing a writer still initializing it', () => {
+            fs.writeFileSync(lockPath(), '{"pid":');
+
+            expect(() => engine.create({
+                acceptance_criteria: ['Criterion met'], area: 'auth', title: 'T1',
+            })).toThrow(/incomplete or corrupt lock.*verify all writers are stopped/i);
+
+            expect(fs.readFileSync(lockPath(), 'utf-8')).toBe('{"pid":');
+            expect(fs.existsSync(path.join(tmpDir, 'ticket-001.json'))).toBe(false);
         });
 
         it('getEnforcement reports a stale lock as a problem', () => {

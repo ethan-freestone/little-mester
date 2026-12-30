@@ -329,3 +329,131 @@ existing tickets: plans may span multiple tickets, and tickets may belong to
 multiple plans. This hierarchy is the default planning strategy, not the only
 strategy the future architecture must support. Markdown remains suitable for
 documentation today. **This is future intent, not an implemented feature.**
+
+### Programmable, provider-independent engineering framework
+
+This is a **confirmed product and architectural direction**, not a current
+implementation mandate. It is outside the native MCP prerequisite and must not
+renumber or expand the consolidation child PRs. Detailed design and
+implementation follow consolidation in appropriately scoped, independently
+reviewed work.
+
+#### Confirmed product requirements
+
+- Little Mester owns durable, portable, provider-independent project and
+  workflow state: context, instructions, tickets, evidence, decisions, findings,
+  handoffs, execution state, and the history needed to resume work. The
+  underlying AI client and model are replaceable execution mechanisms, not the
+  authority for this state. OpenCode, Claude Code, Codex, Antigravity, and other
+  clients are examples of possible integrations, not a promised support matrix.
+- Engineering processes are configurable and extensible workflow definitions,
+  not a fixed set of hardcoded operating modes. Definitions must be capable of
+  expressing human-led pair programming, bounded delegation, autonomous
+  multi-agent work with configurable human decision points, and longer-running
+  work driven by objectives and constraints. These are examples of expressible
+  arrangements, not predefined product modes. Human involvement can change
+  during a task without losing its authoritative state or handoff.
+- Logical agent roles and required capabilities are distinct from provider or
+  model selection. Provider-specific adapters may expose intended integration
+  mechanisms and explain capability differences without making project
+  workflows depend on one client.
+- Personal preferences and the current Little Mester development process are
+  not core product assumptions. Users must be able to adopt, modify, extend,
+  version, share, and reuse engineering configurations across projects and
+  repositories, including maintaining different configurations for different
+  work.
+- Configuration composition and inheritance must support appropriate global,
+  project, workspace, profile, and other scopes without assuming a
+  one-to-one relationship among repositories, workspaces, profiles, ticket
+  stores, or workflow definitions. Associations and resource assignments remain
+  explicit where ambiguity or security requires it.
+- Canonical project and workflow instructions are managed independently of
+  clients. Little Mester may generate client-specific files such as `AGENTS.md`,
+  `CLAUDE.md`, or equivalent supported instructions from those definitions.
+  Keep Little Mester-specific context outside third-party source repositories
+  wherever the client permits it; generated repository-local instructions must
+  remain attributable to their canonical source.
+- Delegated results must be collected into the parent workflow's durable
+  state. Workflow transitions, handoffs, decisions, evidence, and approval
+  gates must be inspectable and enforceable where required, rather than
+  depending on a provider's conversation history.
+- Users should be able to discover capabilities and supported operations,
+  inspect versioned schemas, receive useful validation diagnostics, and test or
+  simulate workflows where appropriate. Little Mester should help translate a
+  conversationally described process into proposed workflow definitions,
+  policies, instructions, or extensions, and explain when a capability is
+  unavailable or needs an extension.
+- Autonomy, delegation, workflow policy, permissions, and execution-provider
+  selection are conceptually distinguishable. Moving toward greater autonomy
+  must not grant additional permissions, bypass approval gates, or weaken
+  protected host/security policy. Agent-authored configuration changes remain
+  proposals subject to the appropriate owner-controlled authorization.
+
+#### Open architectural questions—not implementation decisions
+
+Investigate which capabilities belong in workflow definitions, execution
+coordination, or other mechanisms; do not preselect an engine decomposition,
+number of services or MCP servers, configuration language, storage layout,
+extension mechanism, or provider adapter architecture. Prefer composable,
+documented contracts, appropriate upstream integration points, durable state,
+and demonstrable requirements over speculative abstractions. Declarative
+configuration and programmatic extension interfaces are options to evaluate,
+not settled choices.
+
+#### Roadmap implications
+
+- Future project-management and ticket work (including Phase 1.5C) should
+  evaluate durable identities and explicit associations among plans, tickets,
+  repositories, contexts, evidence, and execution history without assuming
+  they share a single scope or store.
+- Phase 3 work should investigate reusable workflow/configuration composition,
+  canonical context and instruction management, provider adapters, capability
+  discovery, and extension contracts. The current ticket MCP remains a narrow
+  prerequisite and must not become the assumed workflow engine or sole state
+  model.
+- Phase 2/4 orchestration work should preserve independently configurable human
+  decision points and durable parent/delegate handoffs. Any autonomy
+  investigation must keep policy and permissions independently enforced.
+- Consolidation must preserve existing security boundaries and avoid
+  unnecessarily coupling project state or workflow semantics to OpenCode, one
+  workspace/profile/store mapping, or the current owner-development workflow.
+
+## Phase 1 consolidation delivery sequence
+
+Consolidation is delivered through sequential child PRs
+against refactor/vm-consolidation, based on feat/vm-approach-3.
+
+Before child PR 1, a separately reviewed workflow-enablement prerequisite PR
+must qualify the native named-profile MCP and development workflow. This is a
+prerequisite, not a renumbering of the child PR sequence below.
+
+1. Development workflow, performance and baseline
+2. Legacy implementation removal
+3. Shared architecture and code consolidation
+4. Lifecycle UX and upgrade orchestration
+5. Testing, CI and automated acceptance
+6. Ticket store and project planning reconciliation
+7. Documentation and developer experience
+8. Final Phase 1 qualification
+
+Each child follows Sol -> Luna -> Sol planning, implementation
+and independent review, with applicable local validation,
+hosted CI and owner acceptance.
+
+Preserve existing security boundaries and qualified functionality.
+Prefer supported upstream mechanisms, reduced complexity and
+measurable improvements over additional custom infrastructure.
+
+### Consolidation child 1: development and performance baseline
+
+Before restructuring the implementation, establish reproducible
+code-size, architecture, resource-use and performance measurements.
+
+Qualify the named-profile self-development workflow, including
+worktree-aware agent review, ticket tooling and CI evidence.
+
+Investigate and address evidenced performance bottlenecks without
+weakening existing qualification or security guarantees.
+
+Retain baseline measurements for comparison during final Phase 1
+qualification.

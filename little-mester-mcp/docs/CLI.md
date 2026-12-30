@@ -289,7 +289,7 @@ Example (needs attention):
 ```
 ❌ Index is OUT OF SYNC with ticket files on disk.
    Missing files: /workspace/docs/tickets/ticket-099.json
-❌ Lock: Stale lock from dead PID 12345 (acquired …) — safe to clear
+❌ Lock: Stale lock from dead PID 12345 (acquired …) — cleanup requires stopped writers
 ❌ Audit: Audit hash mismatch at entry #3 — entry was manually edited
 ❌ Orphans: 1 ticket file(s) on disk with no audit entry — human review required.
    ↳ ticket-099.json

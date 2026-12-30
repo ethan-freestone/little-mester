@@ -8,19 +8,19 @@ working integration and review efficiency, not weaker controls.
 
 ## Owner-mandated PR #20 and follow-on process
 
-- **Luna High is the orchestrator.** Luna coordinates, makes architectural decisions,
-  integrates and reports. Delegate mechanical implementation, investigation, evidence
-  gathering and test execution to appropriate subagents; preserve Sol's context and compute
-  for independent review and genuinely difficult reasoning. Do not have Luna perform every
-  task directly.
-- **Sol is the independent design and code reviewer, not an investigator or worker.** Do not
-  use Sol for repository searches, routine source inspection, CI/log/Git retrieval, test or
-  build execution, edits, or ticket administration. Delegate those evidence-gathering and
-  mechanical tasks to cheaper agents. Luna prepares concise, evidence-backed review packets
-  with paths/lines and relevant excerpts, problem facts, proposed approach and alternatives,
-  affected production behavior/security invariants, regression risks, and test strategy. Sol
-  may challenge assumptions and request additional evidence; delegate that evidence gathering
-  and return it to Sol rather than spending Sol's compute on retrieval.
+- **Luna High is the orchestrator.** Luna gathers and synthesizes evidence, proposes the
+  architecture and regression strategy, coordinates, integrates and reports. Delegate
+  bounded evidence collection and mechanical checks when useful; preserve Sol's context and
+  compute for independent review and genuinely difficult reasoning. Do not have Luna perform
+  every task directly.
+- **Sol is the independent design and code reviewer, not a routine investigator or worker.**
+  Do not use Sol for repository searches, routine source inspection, CI/log/Git retrieval,
+  test or build execution, edits, or ticket administration. Delegate those evidence-gathering
+  and mechanical tasks to cheaper agents. Luna prepares concise, evidence-backed review
+  packets with paths/lines and relevant excerpts, problem facts, proposed approach and
+  alternatives, affected production behavior/security invariants, regression risks, and test
+  strategy. Sol may challenge assumptions and request additional evidence; delegate that
+  evidence gathering and return it to Sol rather than spending Sol's compute on retrieval.
 - Track every sub-phase through the ticket engine, using an existing ticket or a suitable
   subticket/comment. Use MCP for all ticket fields, criteria, test-ledger changes and other
   mutations. While the known MCP comment-write gap remains, the ticket CLI may append comments
@@ -53,11 +53,11 @@ working integration and review efficiency, not weaker controls.
 
 ## Roles and execution loop
 
-- **Luna High** owns orchestration, implementation, integration, source commits, ticket
-  updates, and truthful reporting. It continues across approved tickets and implementation
-  slices instead of stopping after a successful test, commit, review, or routine ticket
-  update.
-- **Luna Low/Explore and other delegated agents** gather targeted source, test, CI and log
+- **Luna High** owns evidence synthesis, proposals, orchestration, implementation, integration,
+  source commits, ticket updates, and truthful reporting. It continues across approved tickets
+  and implementation slices instead of stopping after a successful test, commit, review, or
+  routine ticket update.
+- **Luna Low/Explore and other delegated agents** may gather targeted source, test, CI and log
   evidence and execute mechanical checks. They do not make implementation or security
   decisions.
 - **Sol** reviews the pre-implementation design and independently reviews every exact commit

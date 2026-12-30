@@ -29,6 +29,8 @@ HOST_INSTALLATION_DEPENDENCIES = (
     "lib/vm/parent-session-contract.py",
     "lib/vm/opencode-cli-config.py",
     "lib/vm/opencode-version.py",
+    "lib/vm/mcp-profile-settings.py",
+    "lib/vm/little-mester-mcp.cjs",
     "agent/opencode/plugins/little-mester-logo/package.json",
     "agent/opencode/plugins/little-mester-logo/tui.tsx",
     "lib/vm/parent-guest-probes.py",

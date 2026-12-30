@@ -65,7 +65,7 @@ agent/opencode/plugins/little-mester-logo/
   tui.tsx         Plugin.define({ id: "little-mester.logo", setup(context) { return context.ui.slot({...}) } })
 ```
 
-- `agent/opencode/tui.json` and the loose `.txt` copies under `plugins/` are obsolete and should be deleted.
+- The obsolete `agent/opencode/tui.json` and loose legacy logo `.txt`/`.tsx` assets are absent; the managed plugin directory is canonical.
 - Colors come from `context.theme` tokens (the docs use `context.theme.text.base`), not string names like `"primary"`.
 - `render` must return JSX, not a component reference.
 - `setup` returns the unregister function from `context.ui.slot(...)`.
