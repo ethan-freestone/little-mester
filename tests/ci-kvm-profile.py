@@ -1959,34 +1959,70 @@ def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
     return result
 
 
-def qualify_profile_first_boot_network_wait(instance) -> bytes:
-    """Prove the fresh seed's routable-only wait was loaded and completed."""
+def qualify_profile_subsequent_boot_network_wait(
+        instance, *, previous_boot_id: str) -> dict[str, str]:
+    """Bind the deferred wait policy and successful invocation to a later boot."""
+    require(re.fullmatch(
+        r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}",
+        previous_boot_id) is not None,
+        "previous profile guest boot identity is malformed")
     unit = "systemd-networkd-wait-online.service"
     command = (
         "set -eu; "
+        "boot_id_before=$(cat /proc/sys/kernel/random/boot_id); "
         f"unit={shlex.quote(unit)}; "
-        "printf 'exec='; systemctl show --property=ExecStart --value \"$unit\"; "
-        "printf 'started='; "
-        "systemctl show --property=ExecMainStartTimestampMonotonic --value \"$unit\"; "
-        "printf 'status='; systemctl show --property=ExecMainStatus --value \"$unit\"")
+        "systemctl show --no-pager "
+        "--property=ExecStart "
+        "--property=ExecMainStartTimestampMonotonic "
+        "--property=ExecMainExitTimestampMonotonic "
+        "--property=ExecMainStatus "
+        "--property=InvocationID "
+        "--property=NeedDaemonReload "
+        "--property=Result \"$unit\"; "
+        "boot_id_after=$(cat /proc/sys/kernel/random/boot_id); "
+        "test \"$boot_id_before\" = \"$boot_id_after\"; "
+        "printf 'boot_id_before=%s\\n' \"$boot_id_before\"; "
+        "printf 'boot_id_after=%s\\n' \"$boot_id_after\"")
     result = profile_guest_exec(
-        instance, command, phase="profile_first_boot_network_wait_qualification", timeout=30)
+        instance, command, phase="profile_subsequent_boot_network_wait_qualification", timeout=30)
     values = {}
     for line in result.decode("utf-8", errors="strict").splitlines():
         key, separator, value = line.partition("=")
         require(separator and key not in values,
-                "guest returned malformed network wait-online evidence")
+                "guest returned malformed subsequent-boot network wait evidence")
         values[key] = value
-    require(set(values) == {"exec", "started", "status"},
-            "guest omitted network wait-online execution evidence")
-    require("--any -o routable" in values["exec"] and "--dns" not in values["exec"],
-            "fresh guest did not load the routable-only network wait before first readiness")
-    require(values["started"].isdecimal() and int(values["started"]) > 0
-            and values["status"] == "0",
-            "fresh guest network wait-online did not complete successfully")
-    print("profile_first_boot_network_wait=PASS loaded_before_readiness=true "
-          "routable_only=true dns_wait=false", flush=True)
-    return result
+    required = {
+        "ExecStart", "ExecMainStartTimestampMonotonic",
+        "ExecMainExitTimestampMonotonic", "ExecMainStatus",
+        "InvocationID", "NeedDaemonReload", "Result",
+        "boot_id_before", "boot_id_after",
+    }
+    require(set(values) == required,
+            "guest omitted subsequent-boot network wait invocation evidence")
+    require("--any -o routable" in values["ExecStart"]
+            and "--dns" not in values["ExecStart"],
+            "subsequent boot did not load the deferred routable-only wait policy")
+    started = values["ExecMainStartTimestampMonotonic"]
+    finished = values["ExecMainExitTimestampMonotonic"]
+    require(started.isdecimal() and int(started) > 0
+            and finished.isdecimal() and int(finished) >= int(started)
+            and values["ExecMainStatus"] == "0" and values["Result"] == "success",
+            "subsequent-boot network wait did not complete successfully")
+    require(re.fullmatch(r"[a-f0-9]{32}", values["InvocationID"]) is not None
+            and values["InvocationID"] != "0" * 32
+            and values["NeedDaemonReload"] == "no",
+            "network wait configuration is stale or invocation identity is unavailable")
+    boot_pattern = (r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-"
+                    r"[a-f0-9]{4}-[a-f0-9]{12}")
+    require(re.fullmatch(boot_pattern, values["boot_id_before"]) is not None
+            and values["boot_id_before"] == values["boot_id_after"]
+            and values["boot_id_before"] != previous_boot_id,
+            "network wait evidence is not from a new guest boot")
+    elapsed_ms = (int(finished) - int(started)) // 1000
+    print("profile_subsequent_boot_network_wait=PASS "
+          "effective_policy=true successful_same_invocation=true "
+          f"elapsed_ms={elapsed_ms}", flush=True)
+    return values
 
 
 def _profile_guest_timeout_identity_output(instance) -> bytes:
@@ -4306,6 +4342,14 @@ def qualify_public_workspace_reassignment(
                 for active, pid, _result in initial_primary.values()),
             "public workspace reassignment requires an active primary profile")
     require_peer_unchanged(initial_peer, "initial profile state")
+    initial_boot_id = profile_guest_exec(
+        instance, "cat /proc/sys/kernel/random/boot_id",
+        phase="profile_workspace_reassignment_initial_boot_id").decode(
+            "ascii", errors="strict").strip()
+    require(re.fullmatch(
+        r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}",
+        initial_boot_id) is not None,
+        "initial profile guest boot identity is malformed")
 
     PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_active_reassignment_refusal"
     refused = run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
@@ -4358,6 +4402,8 @@ def qualify_public_workspace_reassignment(
         diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
     mapping, reassigned = load_qualification_instance(
         PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
+    qualify_profile_subsequent_boot_network_wait(
+        reassigned, previous_boot_id=initial_boot_id)
     require(mapping.get("workspace", {}).get("path") == str(workspace_b)
             and reassigned.workspace_path == workspace_b
             and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
@@ -8917,7 +8963,6 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                  stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
                  capture_diagnostics=True,
                  progress=_profile_startup_progress(instance))
-        qualify_profile_first_boot_network_wait(instance)
         public_verify_timer = STAGE_REPORTING.StageTimer()
         with profile_acceptance_stage("public_profile_verify"):
             run([str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"],

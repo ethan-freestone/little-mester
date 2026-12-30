@@ -93,17 +93,46 @@ No test is retired solely because its implementation is slated for removal.
 ## First-boot network readiness
 
 The v3 guest has an allowlisted QEMU proxy and intentionally has no guest DNS.
-The routable-only override for `systemd-networkd-wait-online.service` is now
-written during cloud-init's network stage (not deferred to cloud-final), before
-the network-online dependency is started. This applies to freshly seeded fixed
-and named guests. The hosted profile lane verifies that the first-start guest
-loaded `--any -o routable`, did not load `--dns`, and completed the wait.
+The attempted non-deferred NoCloud `write_files` override is **not** a
+deterministic first-boot fix: `cloud-init-network.service` and
+`systemd-networkd-wait-online.service` are both ordered before
+`network-online.target`, but neither is ordered before the other. Systemd can
+load/start the wait unit before cloud-init writes the drop-in, and writing a
+drop-in does not reload a unit already loaded by the manager. NoCloud
+`network-config` configures links and addresses; it does not replace that
+unit's `ExecStart`.
 
-Strict cloud-init and pinned-SSH readiness remain blocking. The host timeout,
-QEMU restricted networking, proxy allowlist and egress-negative probes are
-unchanged. Existing disks do not receive this seed change through a runtime
-repin; the next hosted exact-source run must provide the post-change
-first-boot and subsequent-boot timing evidence against ticket #73.
+Child 3 therefore restores `defer: true`. First boot retains the existing
+DNS-required wait; the drop-in is written at cloud-final and takes effect on a
+later guest boot. The hosted profile lane checks that later boot only, after a
+controlled stop/up: it requires a changed guest boot ID and reads the unit's
+effective `ExecStart`, invocation ID, reload state, start/exit timestamps, and
+result in one `systemctl show` response. It does not label this as first-boot
+qualification.
+
+Existing image preparation downloads and verifies the pinned cloud image,
+then converts it or creates a qcow2 overlay; it has no pre-boot filesystem
+customization stage. Python libguestfs already exists for explicit stopped
+profile updates, but only in the optional `profile-update` dependency mode,
+not ordinary profile/fixed provisioning. A pre-boot edit of a fresh disk is a
+possible avenue, not an implementation recommendation: the exact network-wait
+diagnostic measured 120.164 seconds for the DNS-required wait and 0.011
+seconds for the routable-only diagnostic (a 120.153-second service-level
+opportunity), but the host-side edit cost and net end-to-end gain have not
+been measured. This workspace has no guestfs module, `virt-customize`,
+`guestfish`, `qemu-img`, or QEMU, so that measurement was not available here.
+
+Such an edit would need to be limited to a newly created disk from the
+SHA-verified base, run offline, and revalidate disk identity/overlay geometry
+and the exact root-owned 0644 unit file before publication. Its maintenance
+cost includes making the guestfs appliance and cross-distro bindings a normal
+provisioning dependency, plus tests for failure cleanup and old profile pins;
+today they are optional update infrastructure. Child 5 (Testing, CI and
+automated acceptance) owns deterministic first-boot resolution as a
+pre-Phase-1-merge gate. It must measure net first-start benefit including
+customization time, bind the actual executed wait to its successful invocation,
+and preserve strict cloud-init, pinned-SSH, proxy and restricted-egress gates.
+Until then, no first-boot improvement is claimed.
 
 ## Retirement and migration boundary
 

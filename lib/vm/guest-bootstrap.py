@@ -726,13 +726,14 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
                    "shell": "/bin/bash", "lock_passwd": True, "ssh_authorized_keys": [ssh_key]}],
         "write_files": [
             # QEMU exposes the allowlisted proxy at a fixed guestfwd address;
-            # guest DNS is intentionally absent. Write this during
-            # cloud-init-network, before network-online starts its wait-online
-            # dependency, so the first boot waits for a routable link rather
-            # than waiting for DNS that this restricted guest cannot receive.
+            # guest DNS is intentionally absent. Cloud-init's network-stage
+            # write is not ordered before networkd-wait-online and cannot
+            # reload a unit that systemd already loaded. Defer this override
+            # until after the first network-online wait; subsequent boots load
+            # the routable-only policy before the wait service starts.
             # Strict cloud-init and pinned-SSH readiness remain host gates.
             {"path": NETWORKD_WAIT_ONLINE_DROPIN, "owner": "root:root",
-             "permissions": "0644",
+             "permissions": "0644", "defer": True,
              "content": NETWORKD_WAIT_ONLINE_DROPIN_CONTENT},
             {"path": "/etc/profile.d/mester-vm.sh", "owner": "root:root", "permissions": "0644", "content": profile},
             {"path": "/etc/apt/apt.conf.d/80mester-proxy", "owner": "root:root", "permissions": "0644",

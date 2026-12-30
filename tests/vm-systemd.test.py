@@ -3746,7 +3746,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         network_wait = files[bootstrap.NETWORKD_WAIT_ONLINE_DROPIN]
         self.assertEqual((network_wait["owner"], network_wait["permissions"]),
                          ("root:root", "0644"))
-        self.assertNotIn("defer", network_wait)
+        self.assertIs(network_wait.get("defer"), True)
         self.assertEqual(network_wait["content"],
                          "[Service]\nExecStart=\n"
                          "ExecStart=/lib/systemd/systemd-networkd-wait-online "

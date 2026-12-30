@@ -3544,6 +3544,25 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
             def public_guest_exec(current, command, *, phase, timeout=45):
                 self.assertLessEqual(timeout, 45)
                 public_guest_phases.append((current.workspace_path, phase, command))
+                if phase == "profile_workspace_reassignment_initial_boot_id":
+                    self.assertEqual(current.workspace_path, workspace_a)
+                    self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+                    return b"11111111-1111-4111-8111-111111111111\n"
+                if phase == "profile_subsequent_boot_network_wait_qualification":
+                    self.assertEqual(current.workspace_path, workspace_b)
+                    self.assertIn("--property=InvocationID", command)
+                    return (
+                        b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
+                        b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+                        b"code=exited ; status=0 }\n"
+                        b"ExecMainStartTimestampMonotonic=123456\n"
+                        b"ExecMainExitTimestampMonotonic=123467\n"
+                        b"ExecMainStatus=0\n"
+                        b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                        b"NeedDaemonReload=no\n"
+                        b"Result=success\n"
+                        b"boot_id_before=22222222-2222-4222-8222-222222222222\n"
+                        b"boot_id_after=22222222-2222-4222-8222-222222222222\n")
                 self.assertEqual(current.workspace_path, workspace_b)
                 if phase in (
                         "profile_guest_workspace_reassignment_export_absence",
@@ -3701,6 +3720,13 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
             self.assertEqual(
                 [phase for _workspace, phase, _command in public_guest_phases].count(
                     "profile_guest_workspace_reassignment_retained_export_absence"), 1)
+            self.assertIn(
+                (workspace_a, "profile_workspace_reassignment_initial_boot_id",
+                 "cat /proc/sys/kernel/random/boot_id"), public_guest_phases)
+            self.assertTrue(any(
+                phase == "profile_subsequent_boot_network_wait_qualification"
+                and workspace == workspace_b
+                for workspace, phase, _command in public_guest_phases))
             self.assertIn((workspace_b, "profile_guest_workspace_readback"), [
                 (workspace, phase) for workspace, _leaf, phase in guest_file_phases
                 if phase == "profile_guest_workspace_readback"])
@@ -7065,34 +7091,72 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             self.assertEqual(snapshot["phase"], "profile_guest_metrics_identity")
 
 
-class ProfileFirstBootNetworkWaitTests(unittest.TestCase):
-    def test_requires_effective_routable_only_wait_to_have_completed(self):
+class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
+    def test_requires_effective_policy_and_success_for_one_new_boot_invocation(self):
+        previous_boot_id = "11111111-1111-4111-8111-111111111111"
+        current_boot_id = "22222222-2222-4222-8222-222222222222"
         output = (
-            b"exec={ path=/lib/systemd/systemd-networkd-wait-online ; "
-            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable }\n"
-            b"started=123456\nstatus=0\n")
+            b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
+            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+            b"code=exited ; status=0 }\n"
+            b"ExecMainStartTimestampMonotonic=123456\n"
+            b"ExecMainExitTimestampMonotonic=123467\n"
+            b"ExecMainStatus=0\n"
+            b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+            b"NeedDaemonReload=no\n"
+            b"Result=success\n"
+            b"boot_id_before=" + current_boot_id.encode("ascii") + b"\n"
+            b"boot_id_after=" + current_boot_id.encode("ascii") + b"\n")
         with (mock.patch.object(PROFILE, "profile_guest_exec", return_value=output) as guest_exec,
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(
-                PROFILE.qualify_profile_first_boot_network_wait(SimpleNamespace(name="dev")),
-                output)
+            evidence = PROFILE.qualify_profile_subsequent_boot_network_wait(
+                SimpleNamespace(name="dev"), previous_boot_id=previous_boot_id)
+        self.assertEqual(evidence["boot_id_before"], current_boot_id)
+        self.assertEqual(evidence["boot_id_after"], current_boot_id)
+        self.assertEqual(evidence["InvocationID"], "a" * 32)
         command = guest_exec.call_args.args[1]
-        self.assertEqual(command.count("systemd-networkd-wait-online"), 1)
-        self.assertEqual(command.count("systemctl show"), 3)
+        self.assertEqual(command.count("systemctl show"), 1)
+        self.assertIn("--property=ExecMainExitTimestampMonotonic", command)
+        self.assertIn("--property=InvocationID", command)
+        self.assertIn("--property=NeedDaemonReload", command)
+        self.assertIn("boot_id_before=$(cat /proc/sys/kernel/random/boot_id)", command)
+        self.assertIn('test "$boot_id_before" = "$boot_id_after"', command)
         self.assertEqual(
             guest_exec.call_args.kwargs["phase"],
-            "profile_first_boot_network_wait_qualification")
+            "profile_subsequent_boot_network_wait_qualification")
 
-    def test_rejects_dns_wait_or_unsuccessful_first_boot_wait(self):
-        for output in (
-                b"exec=/lib/systemd/systemd-networkd-wait-online --dns\nstarted=123\nstatus=0\n",
-                b"exec=/lib/systemd/systemd-networkd-wait-online --any -o routable\n"
-                b"started=123\nstatus=1\n"):
+    def test_rejects_dns_failure_stale_reload_or_same_boot_evidence(self):
+        previous_boot_id = "11111111-1111-4111-8111-111111111111"
+        current_boot_id = "22222222-2222-4222-8222-222222222222"
+        good = (
+            b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
+            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+            b"code=exited ; status=0 }\n"
+            b"ExecMainStartTimestampMonotonic=123456\n"
+            b"ExecMainExitTimestampMonotonic=123467\n"
+            b"ExecMainStatus=0\n"
+            b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+            b"NeedDaemonReload=no\nResult=success\n"
+            b"boot_id_before=" + current_boot_id.encode("ascii") + b"\n"
+            b"boot_id_after=" + current_boot_id.encode("ascii") + b"\n")
+        cases = (
+            good.replace(b"--any -o routable", b"--any --dns -o routable"),
+            good.replace(b"ExecMainStatus=0", b"ExecMainStatus=1")
+                .replace(b"Result=success", b"Result=exit-code"),
+            good.replace(b"NeedDaemonReload=no", b"NeedDaemonReload=yes"),
+            good.replace(current_boot_id.encode("ascii"),
+                         previous_boot_id.encode("ascii")),
+            good.replace(
+                b"boot_id_after=" + current_boot_id.encode("ascii"),
+                b"boot_id_after=" + previous_boot_id.encode("ascii")),
+        )
+        for output in cases:
             with self.subTest(output=output), \
                     mock.patch.object(PROFILE, "profile_guest_exec", return_value=output), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     self.assertRaises(RuntimeError):
-                PROFILE.qualify_profile_first_boot_network_wait(SimpleNamespace(name="dev"))
+                PROFILE.qualify_profile_subsequent_boot_network_wait(
+                    SimpleNamespace(name="dev"), previous_boot_id=previous_boot_id)
 
 
 if __name__ == "__main__":

@@ -6,9 +6,9 @@
   "type": "improvement",
   "status": "active",
   "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
-  "objective": "Establish named profiles as the canonical persistent-VM lifecycle where behavior and security parity are demonstrated; consolidate real shared implementation paths, close the measured first-boot network-readiness delay, and preserve old state/routes until Child 4 owner migration and cutover.",
+  "objective": "Establish named profiles as the canonical persistent-VM lifecycle where behavior and security parity are demonstrated; retain the existing deferred first-boot network wait and assign deterministic first-boot resolution to Child 5 as a pre-Phase-1-merge gate; preserve old state/routes until Child 4 owner migration and cutover.",
   "created_at": "2026-12-30T20:30:11.130Z",
-  "updated_at": "2026-12-30T21:07:44.955Z",
+  "updated_at": "2026-12-30T21:50:39.442Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -26,19 +26,19 @@
       "id": "A3",
       "text": "Consolidate duplicated production implementation at reviewed trust boundaries and retire only obsolete paths whose supported behavior has an equivalent tested canonical path; keep parent and fixed routes safe until Child 4 cutover.",
       "status": "passing",
-      "evidence": "Consolidated duplicate identity-bound QMP framing, exact peer/PID checks, bounded shutdown and allowlisted status projection into the existing vm-instance.py policy. Fixed and named-profile service hooks delegate through their existing trust boundaries; parent journal/process-identity recovery remains separate. Focused QMP and shared-policy regressions pass; no parent/fixed lifecycle route was removed. Exact-base production source inventory is 54,646 to 54,492 lines (-154 net), including 373 route-specific QMP lines removed and 189 shared-policy lines added, plus the small network-seed edit."
+      "evidence": "Consolidated duplicate identity-bound QMP framing, exact peer/PID checks, bounded shutdown and allowlisted status projection into the existing vm-instance.py policy. Fixed and named-profile service hooks delegate through their existing trust boundaries; parent journal/process-identity recovery remains separate. Focused QMP and shared-policy regressions pass; no parent/fixed lifecycle route was removed. Exact-base product-source inventory is 54,646 to 54,493 (-153), with 373 route-specific QMP lines removed and 189 shared-policy lines added. The deferred cloud-init network behavior is restored; no first-boot seed improvement is included or claimed."
     },
     {
       "id": "A4",
       "text": "Address first-boot DNS readiness through supported provisioning/network configuration; prove effective guest wait-online behavior and preserve strict cloud-init, SSH, proxy, restricted-egress and readiness gates.",
       "status": "in-progress",
-      "evidence": "The routable-only drop-in is generated in ordinary cloud-init write_files (network stage), not deferred to cloud-final. Local seed assertion and hosted-check unit tests pass. The hosted profile lane now checks effective ExecStart contains --any -o routable and no --dns, with a nonzero first-boot start timestamp and successful exit. Disposable hosted execution and post-change fresh/warm timing remain pending owner-published exact-SHA qualification."
+      "evidence": "Child 3 does not claim a first-boot fix. cloud-init-network.service and systemd-networkd-wait-online.service are both before network-online.target but have no ordering relative to each other; a network-stage write_files drop-in can race a unit already loaded by systemd and does not reload it. defer:true is restored, so first boot retains the DNS-required wait and cloud-final writes the routable-only drop-in for later boots. Hosted qualification now checks only a controlled stop/up: it captures boot ID on both sides of one systemctl show response and requires both IDs to match each other and differ from the initial boot; that same response contains effective ExecStart, InvocationID, NeedDaemonReload, monotonic start/exit timestamps, ExecMainStatus and Result. Focused local seed, effective-policy, same-invocation, changed-boot and reassignment tests pass; hosted execution is pending. Existing libguestfs is optional profile-update infrastructure and ordinary image preparation has no pre-boot customization step. The 120.164s DNS wait versus 0.011s routable-only diagnostic is a 120.153s service-level opportunity, not measured net savings; host customization cost, security validation and maintenance cost are unproven. Child 5 owns deterministic first-boot resolution as a pre-Phase-1-merge gate, including net fresh-start measurement with customization overhead and preservation of strict readiness/egress gates."
     },
     {
       "id": "A5",
       "text": "Run meaningful local regressions and applicable exact-source hosted qualification, report measured fresh/warm timing and before/after production/test/docs/config deltas against ticket #73 and Run #482 without weakening gates.",
       "status": "in-progress",
-      "evidence": "At exact base 88afc00962920ebbaae17f958679e89d77a7ab6b, same-rule inventory is product source 54,646 to 54,492 (-154), tests 91,018 to 91,120 (+102), non-ticket human docs 11,387 to 11,513 (+126), workflows 574 to 574, other config 19,682 to 19,682; ticket/audit records are counted separately. Run #482 baseline was 17m23s overall, 17m17s profile, 7m31s fixed-VM job. No post-change hosted timing exists and the 5-10 minute routine-CI goal is not achieved or claimed. Focused QMP/network tests, warning-as-error compilation and diff checks pass. Broad local suites are not green: profile-control 351 tests had 1 failure/2 errors/6 skips from mount/runtime-root environment checks and a cascading collision expectation; systemd 189 had 4 failures/2 skips (missing OpenSSH/sudo and umask-sensitive mode assertion); profile diagnostics 172 had 3 failures/1 skip (journal/observer fixture assertions and unavailable local OpenSSH). No relevant changed QMP/network regression failed."
+      "evidence": "Same-rule exact-base inventory is now product source 54,646 to 54,493 (-153), tests 91,018 to 91,229 (+211), non-ticket human docs 11,387 to 11,542 (+155), workflows 574 unchanged, other config 19,682 unchanged; ticket/audit records are separate. Run #482 baseline remains 17m23s overall, 17m17s profile and 7m31s fixed-VM job; no post-change hosted timing exists and the 5-10 minute goal is not met or claimed. Follow-up focused checks pass: shared vm-instance 6/6, fixed QMP 4 pass/1 skip, profile QMP 3/3, deferred seed 1/1, subsequent-boot policy and rejection diagnostics 2/2, public reassignment integration 1/1, warning-as-error compilation and diff checks. Latest full ci-kvm-profile-diagnostics run: 172 tests, 4 failures and 1 skip (host journal/observer fixture assumptions, race-sensitive proc-fd observation and unavailable local OpenSSH); full vm-systemd: 189 tests, 4 failures and 2 skips (unavailable OpenSSH/sudo and environment-sensitive mode expectation). Prior vm-profile-control broad attempt: 351 tests, 1 failure, 2 errors and 6 skips from mount/runtime-root environment checks and a cascading collision expectation; relevant QMP tests pass. Exact-candidate hosted qualification, owner-published fresh/warm timing and exact-SHA Sol follow-up remain pending."
     },
     {
       "id": "A6",
@@ -52,7 +52,8 @@
       "Complete exact source-to-consumer and qualified-behavior-to-regression map for parent, fixed singleton and named profiles.",
       "Add parity tests before replacing lifecycle implementations; include no-op/idempotent paths, expected disk identity, start/stop and restart persistence, ambiguity/refusal, workspace identity, runtime pinning and cross-profile/system isolation.",
       "Test exact generated network config and effective first-boot wait-online ordering on a disposable guest; keep direct-egress negative probes and strict readiness.",
-      "Run all applicable local suites and owner-published exact-SHA hosted KVM qualification; do not skip or weaken existing gates."
+      "Run all applicable local suites and owner-published exact-SHA hosted KVM qualification; do not skip or weaken existing gates.",
+      "Child 5: implement and qualify deterministic first-boot wait-online policy before Phase 1 merge only if a supported mechanism demonstrates net fresh-start benefit including customization overhead, binds the actual successful invocation to the effective policy, and preserves strict cloud-init, pinned-SSH, proxy and restricted-egress gates."
     ],
     "created": [
       "Sol exact-base design review at 88afc00962920ebbaae17f958679e89d77a7ab6b — PASS WITH CONCERNS; named profiles recommended as canonical, but no unsafe dispatch flip before Child 4 cutover.",
@@ -60,12 +61,15 @@
       "Ticket #73 records the 120.164s DNS-required wait, 0.011s routable-only diagnostic, and pre-correction fresh/repeated profile-start timings. Existing defer:true is late and does not address first boot.",
       "Exact-base behavior/caller/test map and explicit Child 4 route/state gates: docs/vm-lifecycle-consolidation.md.",
       "Focused current-source regressions: vm-instance 6/6; fixed QMP 4 pass/1 skip; profile QMP 3/3; first-boot seed 1/1; effective-wait diagnostics 2/2; warning-as-error py_compile and git diff --check pass.",
-      "Complete changed-suite attempts recorded without suppressing failures: vm-profile-control 351 tests (1 failure, 2 errors, 6 skips); vm-systemd 189 tests (4 failures, 2 skips); ci-kvm-profile-diagnostics 172 tests (3 failures, 1 skip)."
+      "Complete changed-suite attempts recorded without suppressing failures: vm-profile-control 351 tests (1 failure, 2 errors, 6 skips); vm-systemd 189 tests (4 failures, 2 skips); ci-kvm-profile-diagnostics 172 tests (3 failures, 1 skip).",
+      "tests/vm-systemd.test.py: generated NoCloud seed asserts the wait-online drop-in remains defer:true; first boot is not claimed as qualified.",
+      "tests/ci-kvm-profile-diagnostics.test.py: ProfileSubsequentBootNetworkWaitTests checks effective routable-only ExecStart and successful same-invocation evidence on a changed boot ID; public reassignment fixture exercises the probe after down/up."
     ],
     "cases": [
       "No persistent VM, owner workspace, or credential store was inspected or operated; no migration or cutover is authorized.",
       "Preserve exact-SHA runtime inventories and historical pinned runtime verification; new-runtime pruning must not invalidate supported old profiles.",
-      "Source/test/docs/config delta measured against exact base and ticket #74 Run #482 figures; no new hosted timing or owner-state operation."
+      "Source/test/docs/config delta measured against exact base and ticket #74 Run #482 figures; no new hosted timing or owner-state operation.",
+      "First-boot DNS-readiness improvement remains deferred; later-boot policy evidence is bound to one successful invocation after a changed boot ID."
     ]
   },
   "models_used": [],
@@ -74,6 +78,21 @@
       "timestamp": "2026-12-30T21:07:44.953Z",
       "author": "cli",
       "body": "Child 3 local implementation and evidence update; hosted exact-candidate qualification/timing and final independent review remain open. No push, merge, migration, or cutover."
+    },
+    {
+      "timestamp": "2026-12-30T21:46:24.447Z",
+      "author": "cli",
+      "body": "Corrected the unsupported first-boot claim after ordering review. No libguestfs customization or hosted/owner state was operated; Child 5 is the explicit pre-Phase-1-merge owner for A4. Follow-up local tests pass; exact-SHA Sol review and owner-published hosted qualification/timing remain open."
+    },
+    {
+      "timestamp": "2026-12-30T21:49:43.687Z",
+      "author": "cli",
+      "body": "The subsequent-boot probe also rejects evidence spanning a guest reboot by comparing boot IDs before and after the single systemctl show response. No hosted execution or owner-state operation occurred."
+    },
+    {
+      "timestamp": "2026-12-30T21:50:39.439Z",
+      "author": "cli",
+      "body": "Latest complete local profile-diagnostics attempt is 172 tests with 4 failures and 1 skip; the additional failure was an environment-sensitive proc-fd observation mismatch. The new subsequent-boot checks still pass independently."
     }
   ]
 }
