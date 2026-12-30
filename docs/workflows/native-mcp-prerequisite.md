@@ -120,6 +120,22 @@ runtime paths, and the MCP child environment is allowlisted.
    without adding development-only packages to production, hosted CI, or
    owner-acceptance scopes.
 
+The existing `vm-profile-integration` lane carries two additional narrow
+qualifications. Its development smoke runs a dependency-free `npm test` from a
+disposable assigned workspace using the guest's already-provisioned Node/npm;
+it does not install packages in the guest. Host-side fixture setup and the
+stopped runtime-update command are reported separately from guest-side Node/npm
+testing and MCP ticket create/read/validate calls. Its populated-store update
+check verifies the stopped-profile update preserves ticket bytes, protected
+store assignment, profile disk, and assigned-workspace identity. That update
+uses a distinct runtime SHA only when the protected MCP server, settings helper,
+OpenCode MCP config, and launcher source are identical at both SHAs. It is
+persistence evidence for an unchanged MCP bundle, not compatibility evidence
+across materially different bundles. The host's `development` dependency scope
+remains host-global; this guest smoke does not change that scope or add
+development-only packages to production profiles. These checks do not repeat or
+re-attribute the owner's full native-MCP acceptance.
+
 ## End-to-end acceptance
 
 Qualification must use an installed native OpenCode v2.6.7 runtime and

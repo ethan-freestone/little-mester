@@ -32,6 +32,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import zlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -5175,6 +5176,89 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
                      "LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY",
                      "LM_VM_PROFILE_CI_TRUST_FINGERPRINT"):
             self.assertNotIn(name, workflow)
+
+    def test_hosted_native_mcp_qualification_is_distinct_sha_same_bundle_persistence_only(self):
+        target = CI_PROFILE.PROFILE_MCP_UPDATE_REFERENCE_SHA
+        self.assertEqual(target, "8545f47272b5970951b438f9db3a0e51f64d3f41")
+        candidate = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True).stdout.strip()
+        self.assertNotEqual(candidate, target)
+        self.assertEqual(
+            CI_PROFILE.profile_mcp_bundle_fingerprint(candidate),
+            CI_PROFILE.profile_mcp_bundle_fingerprint(target))
+
+        source = inspect.getsource(CI_PROFILE.qualify_populated_mcp_store_update)
+        self.assertIn('"--sha", target_sha, "update"', source)
+        self.assertIn("profile_mcp_ticket_probe_command", source)
+        self.assertIn("disk_before_update == disk_after_update", source)
+        self.assertIn("different_mcp_bundle_compatibility=NOT_TESTED", source)
+        self.assertIn("same_mcp_bundle=true", source)
+        self.assertIn("populated_mcp_update", CI_PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
+        self.assertIn("populated_mcp_update",
+                      CI_PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+
+    def test_guest_development_smoke_uses_assigned_workspace_without_installing_packages(self):
+        guest_root = "/workspace/.lm-profile-dev-" + "a" * 32
+        files = CI_PROFILE.profile_development_fixture_files(guest_root)
+        package = json.loads(files["package.json"])
+        self.assertEqual(package["scripts"]["test"], "node --test test/*.test.mjs")
+        self.assertNotIn("dependencies", package)
+        self.assertNotIn("devDependencies", package)
+        self.assertIn(guest_root, files["test/assigned-workspace.test.mjs"].decode())
+        self.assertIn("assigned-workspace", files["src/assigned-workspace.mjs"].decode())
+
+        source = inspect.getsource(CI_PROFILE.qualify_named_profile_development)
+        self.assertIn("npm --offline --package-lock=false test", source)
+        self.assertIn("guest_dependency_install=false", source)
+        self.assertIn("host_role=fixture_setup", source)
+        self.assertNotIn("npm install", source)
+
+    def test_development_fixture_cleanup_preserves_changed_files_and_removes_exact_inodes(self):
+        with tempfile.TemporaryDirectory(prefix="profile-development-fixture-") as raw:
+            workspace = pathlib.Path(raw)
+            workspace.chmod(0o700)
+            fixture, files, identities = CI_PROFILE.create_profile_development_fixture(
+                workspace, os.getuid())
+            self.assertEqual(
+                (os.lstat(fixture).st_dev, os.lstat(fixture).st_ino), identities["dir:."])
+            changed = fixture / "src/assigned-workspace.mjs"
+            expected = files["src/assigned-workspace.mjs"]
+            changed.write_bytes(expected + b"unexpected guest edit\n")
+            with self.assertRaisesRegex(RuntimeError, "preserving changed profile development"):
+                CI_PROFILE.cleanup_profile_development_fixture(
+                    workspace, fixture, os.getuid(), files, identities)
+            self.assertTrue(changed.exists())
+            self.assertTrue((fixture / "package.json").exists(),
+                            "cleanup must validate every file before removing any fixture")
+            changed.write_bytes(expected)
+            CI_PROFILE.cleanup_profile_development_fixture(
+                workspace, fixture, os.getuid(), files, identities)
+            self.assertFalse(fixture.exists())
+
+    def test_native_mcp_guest_probe_uses_protected_launcher_and_checks_store_integrity(self):
+        store = CI_PROFILE.PROFILE_MCP_STORE_PREFIX + "b" * 32
+        command = CI_PROFILE.profile_mcp_ticket_probe_command("create", store, "c" * 32)
+        argv = shlex.split(command)
+        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+        self.assertLessEqual(len(command.encode("utf-8")),
+                             CI_PROFILE.PROFILE_GUEST_EXEC_COMMAND_LIMIT)
+        match = re.fullmatch(
+            r"import base64,zlib;exec\(zlib\.decompress\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\)\)",
+            argv[3])
+        self.assertIsNotNone(match)
+        script = zlib.decompress(base64.b64decode(match.group(1))).decode("utf-8")
+        compile(script, "<profile-mcp-ticket-probe>", "exec")
+        self.assertIn("/usr/local/libexec/lm-mcp-server", script)
+        self.assertIn(
+            '["/usr/bin/python3","-I","/usr/local/libexec/mcp-profile-settings.py",'
+            '"--ticket-store"]',
+            script)
+        self.assertIn("mester_tickets_validate", script)
+        self.assertIn("store_sha256", script)
+        self.assertIn("os.umask(0o077)", script)
+        self.assertNotIn("sudo", script)
 
     def test_enrolled_hosted_lane_verifies_production_control_and_teardown(self):
         source = inspect.getsource(CI_PROFILE.qualification_enrolled)

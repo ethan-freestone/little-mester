@@ -5076,6 +5076,12 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                 PROFILE.record_profile_stage(
                     "interactive_ssh", "PASS",
                     reason="guest shell readiness and sentinel passed", duration_ms=1)
+                PROFILE.record_profile_stage(
+                    "named_profile_development", "PASS",
+                    reason="assigned workspace smoke passed", duration_ms=1)
+                PROFILE.record_profile_stage(
+                    "populated_mcp_update", "PASS",
+                    reason="same-bundle persistence passed", duration_ms=1)
                 PROFILE.finish_profile_functional_acceptance(time.monotonic() - 1)
 
             patchers = (
@@ -6405,6 +6411,16 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             "public_profile_verify"], ("profile_vm_start",))
         self.assertIn("public_profile_verify",
                       PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
+            "named_profile_development"], ("profile_vm_start",))
+        self.assertIn("named_profile_development",
+                      PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertIn("populated_mcp_update",
+                      PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        with mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "workspace-services-only"):
+            not_applicable = PROFILE._profile_summary_not_applicable()
+        self.assertIn("named_profile_development", not_applicable)
+        self.assertIn("populated_mcp_update", not_applicable)
 
         with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
             PROFILE.record_profile_stage(

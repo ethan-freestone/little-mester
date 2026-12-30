@@ -33,12 +33,21 @@ import tempfile
 import termios
 import time
 import uuid
+import zlib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
 PROFILE_PEER_NAME = "ci-profile-peer"
 PROFILE_QUALIFICATION_NAMES = (PROFILE_NAME, PROFILE_PEER_NAME)
 PROFILE_CONTROL_RECOVERY_BASE_SHA = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
+PROFILE_MCP_UPDATE_REFERENCE_SHA = "8545f47272b5970951b438f9db3a0e51f64d3f41"
+PROFILE_MCP_UPDATE_BUNDLE_PATHS = (
+    "lib/vm/little-mester-mcp.cjs",
+    "lib/vm/mcp-profile-settings.py",
+    "lib/vm/opencode-cli-config.py",
+    "lib/vm/parent-session-contract.py",
+)
+PROFILE_MCP_STORE_PREFIX = "/home/mester/.lm-profile-native-ci-"
 TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -293,6 +302,8 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                                    Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "guest_timeout": ("Guest GNU timeout qualification", "functional",
                       Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+    "named_profile_development": ("Assigned-workspace Node/npm development smoke",
+                                  "functional", Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "interactive_ssh": ("Interactive SSH session", "functional",
                         Stage.PROFILE_INTERACTIVE_SSH),
     "interactive_tui": ("Interactive TUI route", "functional", Stage.PROFILE_TUI),
@@ -303,8 +314,10 @@ PROFILE_SUMMARY_STAGE_SPECS = {
     "peer_profile_install": ("Peer profile install", "functional", Stage.PROFILE_INSTALL),
     "peer_resource_check": ("Initial peer-resource denial check", "functional",
                             Stage.PROFILE_WORKSPACE_SERVICES),
+    "populated_mcp_update": ("Populated MCP store update persistence",
+                             "functional", Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "profile_functional": ("Named-profile functional acceptance", "functional",
-                             Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+                           Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "workspace_services": ("Workspace-services functional acceptance", "functional",
                             Stage.PROFILE_WORKSPACE_SERVICES),
     "proc_security": ("Workspace proc observer security acceptance", "security",
@@ -323,6 +336,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "public_profile_verify": ("profile_vm_start",),
     "noninteractive_guest_exec": ("profile_vm_start",),
     "guest_timeout": ("profile_vm_start", "noninteractive_guest_exec"),
+    "named_profile_development": ("profile_vm_start",),
     "interactive_ssh": ("profile_vm_start",),
     "interactive_tui": ("profile_vm_start",),
     "workspace_coherence": ("profile_vm_start",),
@@ -333,9 +347,9 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "proc_security": ("workspace_unit",),
     "profile_functional": (
         "profile_vm_start", "public_profile_verify", "noninteractive_guest_exec",
-        "guest_timeout", "interactive_ssh",
+        "guest_timeout", "named_profile_development", "interactive_ssh",
         "interactive_tui", "workspace_coherence", "workspace_persistence",
-        "peer_resource_check",
+        "peer_resource_check", "populated_mcp_update",
     ),
 }
 PROFILE_SUMMARY_REPORT_LIMIT = 16 * 1024
@@ -549,7 +563,8 @@ def _profile_summary_not_applicable() -> dict[str, str]:
     if PROFILE_JOB_MODE == "workspace-services-only":
         for key in ("profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
                     "guest_timeout", "interactive_tui", "workspace_coherence", "workspace_persistence",
-                    "peer_profile_install", "peer_resource_check", "profile_functional"):
+                    "named_profile_development", "peer_profile_install",
+                    "peer_resource_check", "populated_mcp_update", "profile_functional"):
             not_applicable[key] = "workspace-services-only lane"
     else:
         not_applicable["workspace_services"] = "named-profile integration lane"
@@ -592,9 +607,9 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
                ("preflight", "profile_signature", "candidate_install", "host_enrollment",
                 "profile_control_install", "profile_install", "workspace_unit",
                 "profile_vm_start", "noninteractive_guest_exec",
-                "guest_timeout", "interactive_ssh", "interactive_tui",
+                "guest_timeout", "named_profile_development", "interactive_ssh", "interactive_tui",
                 "workspace_coherence", "workspace_persistence", "peer_profile_install",
-                "peer_resource_check",
+                "peer_resource_check", "populated_mcp_update",
                 "profile_functional"))
     for key in reached:
         record = PROFILE_SUMMARY_STAGES.get(key)
@@ -2415,6 +2430,330 @@ def profile_guest_exec(instance, command: str, *, phase: str,
         raise RuntimeError("profile guest exec phase label is invalid")
     PROFILE_QUALIFICATION_PHASE = phase
     return _public_profile_guest_exec(instance, command, timeout=timeout)
+
+
+def profile_mcp_bundle_fingerprint(sha: str) -> str:
+    """Fingerprint only the protected native MCP/config inputs at one exact commit."""
+    if SHA_RE.fullmatch(sha) is None:
+        raise RuntimeError("MCP bundle fingerprint requires a full commit SHA")
+    digest = hashlib.sha256()
+    for relative in PROFILE_MCP_UPDATE_BUNDLE_PATHS:
+        try:
+            result = subprocess.run(
+                ["/usr/bin/git", "-C", str(REPO), "rev-parse", "--verify",
+                 f"{sha}:{relative}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, timeout=10, check=False,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent",
+                     "LANG": "C", "LC_ALL": "C",
+                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                     "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"})
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError("fixed MCP update source could not be inspected") from error
+        blob = result.stdout.strip()
+        if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{40}", blob) is None:
+            raise RuntimeError("fixed MCP update source is missing a protected MCP input")
+        digest.update(relative.encode("ascii") + b"\0" + blob.encode("ascii") + b"\0")
+    return digest.hexdigest()
+
+
+def profile_development_fixture_files(guest_root: str) -> dict[str, bytes]:
+    """Return a tiny dependency-free npm project rooted in the assigned guest workspace."""
+    if (not isinstance(guest_root, str)
+            or re.fullmatch(r"/workspace/\.lm-profile-dev-[a-f0-9]{32}", guest_root) is None):
+        raise RuntimeError("profile development fixture path is outside its fixed workspace form")
+    package = {
+        "name": "little-mester-profile-development-smoke",
+        "private": True,
+        "type": "module",
+        "scripts": {"test": "node --test test/*.test.mjs"},
+    }
+    test_source = (
+        "import assert from 'node:assert/strict';\n"
+        "import test from 'node:test';\n"
+        "import { assignment } from '../src/assigned-workspace.mjs';\n"
+        "test('runs Node tests from the assigned named-profile workspace', () => {\n"
+        f"  assert.equal(process.cwd(), {json.dumps(guest_root)});\n"
+        "  assert.equal(assignment, 'assigned-workspace');\n"
+        "});\n"
+    )
+    return {
+        "package.json": (json.dumps(package, sort_keys=True, separators=(",", ":"))
+                         + "\n").encode("utf-8"),
+        "src/assigned-workspace.mjs": b"export const assignment = 'assigned-workspace';\n",
+        "test/assigned-workspace.test.mjs": test_source.encode("utf-8"),
+    }
+
+
+def create_profile_development_fixture(
+        workspace: pathlib.Path, owner_uid: int
+        ) -> tuple[pathlib.Path, dict[str, bytes], dict[str, tuple[int, int]]]:
+    """Create only the exact temporary npm project under this lane's private workspace."""
+    filename = ".lm-profile-dev-" + uuid.uuid4().hex
+    root = workspace / filename
+    files = profile_development_fixture_files("/workspace/" + filename)
+    os.mkdir(root, 0o700)
+    os.chmod(root, 0o700, follow_symlinks=False)
+    owner_gid = pwd.getpwuid(owner_uid).pw_gid
+    root_info = os.lstat(root)
+    created_directories: dict[str, tuple[int, int]] = {
+        ".": (root_info.st_dev, root_info.st_ino)}
+    created_files: dict[str, tuple[int, int]] = {}
+    written_lengths: dict[str, int] = {}
+    try:
+        for relative, payload in files.items():
+            path = root / relative
+            if path.parent != root:
+                directory_key = path.parent.name
+                if directory_key not in created_directories:
+                    os.mkdir(path.parent, 0o700)
+                    os.chmod(path.parent, 0o700, follow_symlinks=False)
+                    info = os.lstat(path.parent)
+                    created_directories[directory_key] = (info.st_dev, info.st_ino)
+            fd = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600)
+            created_info = os.fstat(fd)
+            created_files[relative] = (created_info.st_dev, created_info.st_ino)
+            written_lengths[relative] = 0
+            try:
+                os.fchmod(fd, 0o600)
+                os.fchown(fd, owner_uid, owner_gid)
+                written = 0
+                while written < len(payload):
+                    count = os.write(fd, payload[written:])
+                    if count <= 0:
+                        raise OSError("profile development fixture write made no progress")
+                    written += count
+                    written_lengths[relative] = written
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        identities = {
+            **{f"dir:{key}": identity for key, identity in created_directories.items()},
+            **{f"file:{key}": identity for key, identity in created_files.items()},
+        }
+        return root, files, identities
+    except BaseException:
+        for relative, identity in created_files.items():
+            path = root / relative
+            try:
+                info = os.lstat(path)
+                if (stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                        and (info.st_dev, info.st_ino) == identity
+                        and info.st_uid == owner_uid and info.st_gid == owner_gid
+                        and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                        and info.st_size == written_lengths[relative]
+                        and path.read_bytes() == files[relative][:written_lengths[relative]]):
+                    path.unlink()
+            except OSError:
+                pass
+        for key, identity in reversed(tuple(created_directories.items())):
+            directory = root if key == "." else root / key
+            try:
+                info = os.lstat(directory)
+                if (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                        and (info.st_dev, info.st_ino) == identity
+                        and info.st_uid == owner_uid and info.st_gid == owner_gid
+                        and stat.S_IMODE(info.st_mode) == 0o700):
+                    directory.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def cleanup_profile_development_fixture(
+        workspace: pathlib.Path, fixture: pathlib.Path, owner_uid: int,
+        files: dict[str, bytes], identities: dict[str, tuple[int, int]]) -> None:
+    """Remove only exact fixture inodes while their owner, mode, and bytes still match."""
+    if fixture.parent != workspace or re.fullmatch(r"\.lm-profile-dev-[a-f0-9]{32}",
+                                                   fixture.name) is None:
+        raise RuntimeError("preserving development fixture outside its exact workspace path")
+    owner_gid = pwd.getpwuid(owner_uid).pw_gid
+    expected_keys = {"dir:."}
+    expected_keys.update(f"dir:{pathlib.PurePosixPath(relative).parent.name}"
+                         for relative in files
+                         if pathlib.PurePosixPath(relative).parent != pathlib.PurePosixPath("."))
+    expected_keys.update(f"file:{relative}" for relative in files)
+    if set(identities) != expected_keys:
+        raise RuntimeError("preserving profile development fixture with an invalid identity manifest")
+
+    for key in sorted(expected_keys):
+        if not key.startswith("dir:"):
+            continue
+        relative = key.removeprefix("dir:")
+        directory = fixture if relative == "." else fixture / relative
+        info = os.lstat(directory)
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or (info.st_dev, info.st_ino) != identities[key]
+                or info.st_uid != owner_uid or info.st_gid != owner_gid
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise RuntimeError("preserving changed profile development fixture directory")
+
+    for relative, expected in files.items():
+        path = fixture / relative
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or (info.st_dev, info.st_ino) != identities[f"file:{relative}"]
+                or info.st_uid != owner_uid or info.st_gid != owner_gid
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1 or info.st_size != len(expected)):
+            raise RuntimeError("preserving changed profile development fixture file")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            opened = os.fstat(fd)
+            observed = bytearray()
+            while len(observed) <= len(expected):
+                block = os.read(fd, len(expected) + 1 - len(observed))
+                if not block:
+                    break
+                observed.extend(block)
+            after = os.fstat(fd)
+            current = os.lstat(path)
+            if (observed != expected
+                    or (opened.st_dev, opened.st_ino) != identities[f"file:{relative}"]
+                    or (after.st_dev, after.st_ino) != identities[f"file:{relative}"]
+                    or (current.st_dev, current.st_ino) != identities[f"file:{relative}"]
+                    or after.st_size != len(expected) or current.st_size != len(expected)):
+                raise RuntimeError("preserving changed profile development fixture file")
+        finally:
+            os.close(fd)
+
+    for relative in files:
+        (fixture / relative).unlink()
+    for directory in sorted(
+            (path for path in (fixture / "test", fixture / "src") if path.exists()),
+            key=lambda path: len(path.parts), reverse=True):
+        info = os.lstat(directory)
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or (info.st_dev, info.st_ino) != identities[f"dir:{directory.name}"]
+                or info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700):
+            raise RuntimeError("preserving changed profile development fixture directory")
+        directory.rmdir()
+    root_info = os.lstat(fixture)
+    if ((root_info.st_dev, root_info.st_ino) != identities["dir:."]
+            or root_info.st_uid != owner_uid or root_info.st_gid != owner_gid
+            or stat.S_IMODE(root_info.st_mode) != 0o700):
+        raise RuntimeError("preserving changed profile development fixture directory")
+    fixture.rmdir()
+
+
+def profile_mcp_store_prepare_command(ticket_store: str) -> str:
+    """Build the one bounded guest command that creates a private store directory."""
+    if re.fullmatch(re.escape(PROFILE_MCP_STORE_PREFIX) + r"[a-f0-9]{32}",
+                    ticket_store) is None:
+        raise RuntimeError("native MCP fixture store is outside its fixed guest path")
+    script = (
+        "import os,stat,sys\n"
+        "p=sys.argv[1]\n"
+        "os.mkdir(p,0o700)\n"
+        "i=os.lstat(p)\n"
+        "assert stat.S_ISDIR(i.st_mode) and not stat.S_ISLNK(i.st_mode)\n"
+        "assert i.st_uid==os.getuid() and stat.S_IMODE(i.st_mode)==0o700\n"
+    )
+    return "python3 -I -c " + shlex.quote(script) + " " + shlex.quote(ticket_store)
+
+
+def profile_mcp_ticket_probe_command(
+        action: str, ticket_store: str, marker: str, *, ticket_number: int | None = None) -> str:
+    """Use the protected MCP launcher to create/read/validate one disposable ticket."""
+    if (action not in ("create", "verify")
+            or re.fullmatch(re.escape(PROFILE_MCP_STORE_PREFIX) + r"[a-f0-9]{32}",
+                            ticket_store) is None
+            or re.fullmatch(r"[a-f0-9]{32}", marker) is None
+            or (action == "verify" and (type(ticket_number) is not int or ticket_number < 1))):
+        raise RuntimeError("native MCP ticket probe request is outside its fixed form")
+    script = r'''import hashlib,json,os,stat,subprocess,sys
+request=json.loads(sys.argv[1])
+store=request["ticket_store"]
+os.umask(0o077)
+selected=subprocess.run(["/usr/bin/python3","-I","/usr/local/libexec/mcp-profile-settings.py","--ticket-store"],env={"PATH":"/usr/bin:/bin"},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5,check=True).stdout.strip()
+if selected!=store: raise SystemExit("protected ticket-store assignment changed")
+server=subprocess.Popen(["/usr/local/libexec/lm-mcp-server"],cwd="/tmp",env={"PATH":"/usr/bin:/bin"},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+def send(value):
+ server.stdin.write(json.dumps(value,separators=(",",":"))+"\n"); server.stdin.flush()
+def receive(identifier):
+ line=server.stdout.readline()
+ if not line: raise RuntimeError("protected MCP server closed before its response")
+ value=json.loads(line)
+ if value.get("id")!=identifier or "error" in value: raise RuntimeError("protected MCP response was invalid")
+ return value.get("result",{})
+def call(identifier,name,args):
+ send({"jsonrpc":"2.0","id":identifier,"method":"tools/call","params":{"name":name,"arguments":args}})
+ result=receive(identifier)
+ if result.get("isError") or not isinstance(result.get("structuredContent"),dict):
+  raise RuntimeError("protected MCP tool failed")
+ return result["structuredContent"]
+try:
+ send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"profile-update-qualification","version":"1"}}})
+ receive(1)
+ send({"jsonrpc":"2.0","method":"notifications/initialized"})
+ marker=request["marker"]
+ if request["action"]=="create":
+  created=call(2,"mester_tickets_create",{"area":"ci","type":"feature","title":"Disposable profile update qualification","objective":marker,"acceptance_criteria":["The assigned-store ticket survives a stopped-profile runtime update."],"tests":{"needed":[],"created":["assigned-workspace smoke"],"cases":["MCP ticket readback after runtime update"]}})
+  number=created.get("number")
+  if type(number) is not int or number<1: raise RuntimeError("protected MCP create returned no ticket number")
+  read=call(3,"mester_tickets_get",{"number":number})
+ else:
+  number=request["ticket_number"]
+  read=call(2,"mester_tickets_get",{"number":number})
+ if read.get("number")!=number or read.get("title")!="Disposable profile update qualification" or read.get("objective")!=marker:
+  raise RuntimeError("assigned-store ticket content did not match its fixture")
+ validation=call(4 if request["action"]=="create" else 3,"mester_tickets_validate",{})
+ if validation.get("ok") is not True: raise RuntimeError("assigned ticket store validation failed")
+finally:
+ if server.poll() is None:
+  server.terminate()
+  try: server.wait(timeout=3)
+  except subprocess.TimeoutExpired:
+   server.kill(); server.wait(timeout=3)
+info=os.lstat(store)
+if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+ raise RuntimeError("assigned ticket store identity changed")
+digest=hashlib.sha256()
+names=sorted(os.listdir(store))
+if not names: raise RuntimeError("assigned ticket store is empty")
+for name in names:
+ path=os.path.join(store,name)
+ before=os.lstat(path)
+ if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+     or before.st_uid!=os.getuid() or before.st_nlink!=1
+     or before.st_mode&0o077 or before.st_size>16777216):
+  raise RuntimeError("assigned ticket store contains an unsafe entry")
+ fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+ try:
+  opened=os.fstat(fd)
+  if (before.st_dev,before.st_ino)!=(opened.st_dev,opened.st_ino):
+   raise RuntimeError("assigned ticket store entry changed before reading")
+  data=b""
+  while len(data)<=16777216:
+   block=os.read(fd,min(65536,16777217-len(data)))
+   if not block: break
+   data+=block
+  after=os.fstat(fd)
+ finally: os.close(fd)
+ current=os.lstat(path)
+ if ((opened.st_dev,opened.st_ino)!=(after.st_dev,after.st_ino)
+     or (after.st_dev,after.st_ino)!=(current.st_dev,current.st_ino)
+     or after.st_size!=current.st_size or after.st_nlink!=1
+     or len(data)!=before.st_size or len(data)>16777216):
+  raise RuntimeError("assigned ticket store entry changed while reading")
+ digest.update(name.encode("utf-8")+b"\0"+data+b"\0")
+print("PROFILE_MCP_RESULT="+json.dumps({"action":request["action"],"ticket_number":number,"store_sha256":digest.hexdigest(),"validated":True},sort_keys=True,separators=(",",":")))
+'''
+    payload = {
+        "action": action, "ticket_store": ticket_store, "marker": marker,
+    }
+    if ticket_number is not None:
+        payload["ticket_number"] = ticket_number
+    compressed = base64.b64encode(
+        zlib.compress(script.encode("utf-8"), level=9)).decode("ascii")
+    bootstrap = (
+        "import base64,zlib;exec(zlib.decompress(base64.b64decode("
+        + repr(compressed) + ")))")
+    return ("python3 -I -c " + shlex.quote(bootstrap) + " "
+            + shlex.quote(json.dumps(payload, sort_keys=True, separators=(",", ":"))))
 
 
 def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
@@ -7708,9 +8047,224 @@ def qualify_profile_control_recovery(
                   file=sys.stderr, flush=True)
 
 
+def qualify_named_profile_development(instance, workspace: pathlib.Path) -> None:
+    """Run the guest-provisioned Node/npm toolchain against its assigned workspace."""
+    workspace_identity = profile_workspace_directory_identity(workspace, instance.owner_uid)
+    require(workspace_identity[2] == instance.owner_uid
+            and workspace_identity[4] == 0o700,
+            "named-profile development workspace has unsafe host identity")
+    fixture, files, identities = create_profile_development_fixture(
+        workspace, instance.owner_uid)
+    guest_root = "/workspace/" + fixture.name
+    try:
+        command = (
+            f"cd {shlex.quote(guest_root)} && node --version && npm --version && "
+            "npm --offline --package-lock=false test")
+        output = profile_guest_exec(
+            instance, command, phase="profile_assigned_workspace_development", timeout=90)
+        text = output.decode("utf-8", "replace")
+        node_versions = re.findall(r"(?m)^v([0-9]+)\.[0-9]+\.[0-9]+$", text)
+        npm_versions = re.findall(r"(?m)^([0-9]+)\.[0-9]+\.[0-9]+$", text)
+        require(any(int(version.split(".", 1)[0]) >= 20 for version in node_versions)
+                and bool(npm_versions),
+                "assigned-profile guest did not expose the supported Node/npm toolchain")
+        require(re.search(r"(?m)^# tests 1$", text) is not None
+                and re.search(r"(?m)^# pass 1$", text) is not None
+                and re.search(r"(?m)^# fail 0$", text) is not None,
+                "guest npm test did not pass the assigned-workspace source check")
+        print("profile_named_workspace_development=PASS guest_tools=node,npm "
+              "guest_test=npm_test assigned_workspace=true host_role=fixture_setup "
+              "guest_dependency_install=false host_development_scope=unchanged "
+              "npm_network=offline", flush=True)
+    finally:
+        cleanup_profile_development_fixture(
+            workspace, fixture, instance.owner_uid, files, identities)
+
+
+def profile_mcp_result(output: bytes, *, action: str) -> dict:
+    """Decode only the fixed bounded result line emitted by the MCP qualification probe."""
+    try:
+        lines = output.decode("utf-8", "strict").splitlines()
+        records = [line.removeprefix("PROFILE_MCP_RESULT=")
+                   for line in lines if line.startswith("PROFILE_MCP_RESULT=")]
+        require(len(records) == 1, "guest MCP qualification omitted its result record")
+        result = json.loads(records[0])
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("guest MCP qualification result was malformed") from error
+    require(isinstance(result, dict) and result.get("action") == action
+            and type(result.get("ticket_number")) is int
+            and result["ticket_number"] >= 1
+            and result.get("validated") is True
+            and isinstance(result.get("store_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", result["store_sha256"]) is not None,
+            "guest MCP qualification result did not pass ticket-store integrity checks")
+    return result
+
+
+def profile_units_stopped(instance, reason: str) -> None:
+    states = [SINGLETON_CI.service_state(unit) for unit in (
+        instance.vm_unit, instance.proxy_unit,
+        instance.workspace_unit, instance.metrics_unit)]
+    require(all(state.get("ActiveState") in ("inactive", "failed")
+                and state.get("MainPID") == "0" for state in states), reason)
+
+
+def qualify_populated_mcp_store_update(
+        instance, workspace: pathlib.Path, source_sha: str, ticket_store: str,
+        env: dict[str, str]):
+    """Verify protected settings, assigned ticket bytes, and workspace across a stopped update."""
+    global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
+    target_sha = PROFILE_MCP_UPDATE_REFERENCE_SHA
+    require(SHA_RE.fullmatch(source_sha) is not None and source_sha != target_sha,
+            "populated-store update requires two distinct full runtime SHAs")
+    source_bundle = profile_mcp_bundle_fingerprint(source_sha)
+    target_bundle = profile_mcp_bundle_fingerprint(target_sha)
+    require(source_bundle == target_bundle,
+            "fixed MCP persistence update reference no longer has identical MCP runtime inputs")
+    profile_units_stopped(instance, "MCP update qualification must begin with a stopped profile")
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+    mapping_bytes_before_settings = SINGLETON_CI.protected_file_bytes(
+        mapping_path, limit=1024 * 1024)
+    mapping_before_settings = json.loads(mapping_bytes_before_settings)
+    require(mapping_before_settings.get("runtime", {}).get("sha") == source_sha
+            and mapping_before_settings.get("state") == "ready"
+            and mapping_before_settings.get("transaction") is None
+            and mapping_before_settings.get("workspace", {}).get("path") == str(workspace),
+            "MCP update fixture is not pinned to the candidate with the assigned workspace")
+
+    marker = secrets.token_hex(16)
+    workspace_marker = create_workspace_marker(
+        workspace, name=instance.name, owner_uid=instance.owner_uid)
+    store_digest_before = None
+    ticket_number = None
+    target_instance = CONTROL._instance(instance.name, instance.owner_uid, target_sha)
+    try:
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_settings_enable"
+        run([str(REPO / "lab"), "vm", "profile", "mcp", "enable", instance.name,
+             "--ticket-store", ticket_store],
+            timeout=180, env=env, capture_diagnostics=True)
+        require(SINGLETON_CI.protected_file_bytes(
+            mapping_path, limit=1024 * 1024) == mapping_bytes_before_settings,
+            "MCP enablement changed profile identity or workspace metadata")
+
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_ticket_create"
+        PROFILE_STARTED = True
+        run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
+            timeout=1050, env=env, progress=_profile_startup_progress(instance))
+        create_output = profile_guest_exec(
+            instance,
+            profile_mcp_ticket_probe_command("create", ticket_store, marker),
+            phase="profile_populated_mcp_ticket_create", timeout=60)
+        created = profile_mcp_result(create_output, action="create")
+        ticket_number = created["ticket_number"]
+        store_digest_before = created["store_sha256"]
+        run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
+            timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+        profile_units_stopped(instance, "populated MCP fixture did not stop before runtime update")
+        PROFILE_STARTED = False
+
+        mapping_before_update = json.loads(
+            SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+        disk_before_update = profile_vm_disk_identity(instance)
+        require(mapping_before_update == mapping_before_settings,
+                "MCP setting or ticket creation unexpectedly changed protected profile metadata")
+        workspace_identity_before = profile_workspace_directory_identity(
+            workspace, instance.owner_uid)
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_runtime_update"
+        timed_run(
+            Stage.PROFILE_FUNCTIONAL_ACCEPTANCE,
+            [str(REPO / "lab"), "vm", "--profile", instance.name,
+             "--sha", target_sha, "update"],
+            timeout=1800, env=env, capture_diagnostics=True)
+
+        mapping_after_update = json.loads(
+            SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+        disk_after_update = profile_vm_disk_identity(instance)
+        workspace_identity_after = profile_workspace_directory_identity(
+            workspace, instance.owner_uid)
+        before_without_runtime = {
+            key: value for key, value in mapping_before_update.items() if key != "runtime"}
+        after_without_runtime = {
+            key: value for key, value in mapping_after_update.items() if key != "runtime"}
+        require(mapping_after_update.get("state") == "ready"
+                and mapping_after_update.get("transaction") is None
+                and mapping_after_update.get("runtime", {}).get("sha") == target_sha
+                and before_without_runtime == after_without_runtime
+                and disk_before_update == disk_after_update
+                and workspace_identity_before == workspace_identity_after,
+                "stopped runtime update changed protected workspace/profile identity or disk")
+
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_runtime_update_readback"
+        PROFILE_STARTED = True
+        run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
+            timeout=1050, env=env, progress=_profile_startup_progress(target_instance))
+        verify_output = profile_guest_exec(
+            target_instance,
+            profile_mcp_ticket_probe_command(
+                "verify", ticket_store, marker, ticket_number=ticket_number),
+            phase="profile_populated_mcp_runtime_update_readback", timeout=60)
+        verified = profile_mcp_result(verify_output, action="verify")
+        require(verified["ticket_number"] == ticket_number
+                and verified["store_sha256"] == store_digest_before,
+                "MCP ticket bytes or ticket-engine integrity changed across runtime update")
+
+        workspace_name, workspace_value = workspace_marker
+        workspace_script = (
+            "from pathlib import Path\n"
+            f"p=Path('/workspace/{workspace_name}')\n"
+            f"assert p.read_text(encoding='ascii') == {workspace_value!r}\n"
+            "print('assigned-workspace-identity=verified')\n"
+        )
+        workspace_output = profile_guest_exec(
+            target_instance, "python3 -I -c " + shlex.quote(workspace_script),
+            phase="profile_populated_mcp_workspace_identity", timeout=30)
+        require(workspace_output.strip() == b"assigned-workspace-identity=verified",
+                "guest workspace identity did not survive the stopped-profile update")
+        run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
+            timeout=90, env=env, progress=_profile_shutdown_progress(target_instance))
+        profile_units_stopped(
+            target_instance, "updated MCP profile did not stop cleanly after readback")
+        PROFILE_STARTED = False
+        print("profile_populated_mcp_update=PASS distinct_runtime_sha=true "
+              "same_mcp_bundle=true ticket_store_validated=true ticket_bytes_preserved=true "
+              "protected_settings_preserved=true workspace_identity_preserved=true "
+              "update_executor=host_public_profile_cli "
+              "ticket_probe=guest_protected_launcher store_validation=guest_mcp_validate "
+              "different_mcp_bundle_compatibility=NOT_TESTED "
+              f"source_sha={source_sha} target_sha={target_sha} "
+              f"mcp_bundle_fingerprint={source_bundle}", flush=True)
+        return target_instance
+    finally:
+        if PROFILE_STARTED:
+            PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_update_cleanup"
+            try:
+                run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
+                    timeout=90, check=False, env=env,
+                    progress=_profile_shutdown_progress(instance))
+                profile_units_stopped(
+                    instance, "MCP update cleanup could not stop the disposable profile")
+            except BaseException as error:  # noqa: BLE001 - preserve started-state for outer cleanup
+                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:300]
+                print("profile_populated_mcp_cleanup=FAIL "
+                      f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
+            else:
+                PROFILE_STARTED = False
+        remove_workspace_marker(workspace, workspace_marker, instance.owner_uid)
+
+
 def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
     """Report functional completion after shutdown; retain earlier stage failures."""
     failure = _mandatory_functional_failure()
+    if failure is None:
+        for gate in ("named_profile_development", "populated_mcp_update"):
+            record = PROFILE_SUMMARY_STAGES.get(gate)
+            if record is None or record.get("status") != "PASS":
+                status = "NOT RUN" if record is None else str(record.get("status", "invalid"))
+                failure = (
+                    "FAIL", f"mandatory named-profile prerequisite {gate} was {status}",
+                    record.get("duration_ms") if record is not None
+                    and type(record.get("duration_ms")) is int else None)
+                break
     if failure is not None:
         record_profile_stage(
             "profile_functional", "FAIL", reason=failure[1],
@@ -7720,7 +8274,7 @@ def finish_profile_functional_acceptance(profile_functional_started: float) -> N
                            + failure[1])
     record_profile_stage(
         "profile_functional", "PASS",
-        reason="install, production readiness, guest, persistence, isolation, and shutdown passed",
+        reason="install, guest development, native MCP update, persistence, isolation, and shutdown passed",
         duration_ms=max(0, round((time.monotonic() - profile_functional_started) * 1000)))
     finalize_proc_security("named-profile")
     print("named_profile_functional_acceptance=PASS security_observer="
@@ -7731,7 +8285,7 @@ def finish_profile_functional_acceptance(profile_functional_started: float) -> N
               file=sys.stderr, flush=True)
         raise RuntimeError("required workspace proc security observer did not pass")
     print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
-          "ssh/tui/forced-stop-restart/down kvm=real")
+          "ssh/tui/native-mcp-update/development/forced-stop-restart/down kvm=real")
 
 
 def qualification_enrolled(*, service_only: bool = False) -> None:
@@ -7914,6 +8468,10 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         require(mapping.get("workspace", {}).get("path") == str(workspace),
                 "profile did not commit its exact requested workspace assignment")
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+        mcp_ticket_store = PROFILE_MCP_STORE_PREFIX + uuid.uuid4().hex
+        profile_guest_exec(
+            instance, profile_mcp_store_prepare_command(mcp_ticket_store),
+            phase="profile_native_mcp_store_prepare", timeout=30)
         timed_run(Stage.PROFILE_STATUS,
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
@@ -7939,6 +8497,12 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
     except Exception as error:  # noqa: BLE001 - keep timeout qualification distinct
         print(f"profile_guest_timeout=FAIL error={type(error).__name__}",
               file=sys.stderr, flush=True)
+
+    with profile_acceptance_stage(
+            "named_profile_development",
+            reason="guest Node/npm ran a dependency-free test from the assigned workspace",
+            report_timing=False):
+        qualify_named_profile_development(instance, workspace)
 
     interactive_started = time.monotonic()
     PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
@@ -8266,6 +8830,13 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         and workspace_persistence_post_failure is None else None,
         workspace_token if workspace_coherence_failure is None
         and workspace_persistence_post_failure is None else None)
+
+    with profile_acceptance_stage(
+            "populated_mcp_update",
+            reason="protected settings, ticket bytes, and workspace survived a distinct-SHA stopped update",
+            report_timing=False):
+        instance = qualify_populated_mcp_store_update(
+            instance, workspace, sha, mcp_ticket_store, env)
 
     finish_profile_functional_acceptance(profile_functional_started)
     qualify_public_profile_control_teardown(
