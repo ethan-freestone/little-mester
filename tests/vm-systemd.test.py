@@ -3743,6 +3743,15 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertEqual(data["hostname"], "little-mester-system-vm")
         self.assertTrue(data["ssh_keys"]["ed25519_private"].startswith("private-key"))
         files = {item["path"]: item for item in data["write_files"]}
+        network_wait = files[bootstrap.NETWORKD_WAIT_ONLINE_DROPIN]
+        self.assertEqual((network_wait["owner"], network_wait["permissions"]),
+                         ("root:root", "0644"))
+        self.assertIs(network_wait.get("defer"), True)
+        self.assertEqual(network_wait["content"],
+                         "[Service]\nExecStart=\n"
+                         "ExecStart=/lib/systemd/systemd-networkd-wait-online "
+                         "--any -o routable\n")
+        self.assertNotIn("--dns", network_wait["content"])
         self.assertIn("/usr/local/bin/lm-opencode", files)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", files)
         self.assertIn("/usr/local/libexec/lm-guest-user-dirs.py", files)

@@ -5179,12 +5179,20 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
 
     def test_hosted_native_mcp_qualification_is_distinct_sha_same_bundle_persistence_only(self):
         target = CI_PROFILE.PROFILE_MCP_UPDATE_REFERENCE_SHA
-        self.assertEqual(target, "8545f47272b5970951b438f9db3a0e51f64d3f41")
+        self.assertEqual(target, "02506acc74152336e723f3261a684649e95bdce7")
         candidate = subprocess.run(
             ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True).stdout.strip()
         self.assertNotEqual(candidate, target)
+        reference_reachable = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "merge-base", "--is-ancestor",
+             target, candidate],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=False)
+        self.assertEqual(
+            reference_reachable.returncode, 0,
+            "same-bundle update reference must be reachable from the candidate SHA")
         self.assertEqual(
             CI_PROFILE.profile_mcp_bundle_fingerprint(candidate),
             CI_PROFILE.profile_mcp_bundle_fingerprint(target))

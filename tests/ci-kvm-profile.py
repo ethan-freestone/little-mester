@@ -42,7 +42,10 @@ PROFILE_NAME = "ci-profile"
 PROFILE_PEER_NAME = "ci-profile-peer"
 PROFILE_QUALIFICATION_NAMES = (PROFILE_NAME, PROFILE_PEER_NAME)
 PROFILE_CONTROL_RECOVERY_BASE_SHA = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
-PROFILE_MCP_UPDATE_REFERENCE_SHA = "8545f47272b5970951b438f9db3a0e51f64d3f41"
+# Pin the native-MCP prerequisite squash merge at the consolidation branch base.
+# An intermediate commit from the deleted prerequisite branch is not guaranteed
+# to exist in a fresh checkout after that branch is removed.
+PROFILE_MCP_UPDATE_REFERENCE_SHA = "02506acc74152336e723f3261a684649e95bdce7"
 PROFILE_MCP_UPDATE_BUNDLE_PATHS = (
     "lib/vm/little-mester-mcp.cjs",
     "lib/vm/mcp-profile-settings.py",
