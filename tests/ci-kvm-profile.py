@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import errno
 import grp
 import hashlib
@@ -298,6 +299,8 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                          Stage.PROFILE_VM_START_READINESS),
     "public_profile_verify": ("Public read-only profile verification", "functional",
                                Stage.PROFILE_VM_START_READINESS),
+    "native_mcp_store_prepare": ("Native MCP ticket-store preparation", "functional",
+                                 Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "noninteractive_guest_exec": ("Noninteractive guest execution", "functional",
                                    Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "guest_timeout": ("Guest GNU timeout qualification", "functional",
@@ -334,6 +337,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_unit": ("profile_install",),
     "profile_vm_start": ("workspace_unit",),
     "public_profile_verify": ("profile_vm_start",),
+    "native_mcp_store_prepare": ("profile_vm_start",),
     "noninteractive_guest_exec": ("profile_vm_start",),
     "guest_timeout": ("profile_vm_start", "noninteractive_guest_exec"),
     "named_profile_development": ("profile_vm_start",),
@@ -343,10 +347,12 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_persistence": ("profile_vm_start",),
     "peer_profile_install": ("profile_vm_start",),
     "peer_resource_check": ("peer_profile_install",),
+    "populated_mcp_update": ("profile_vm_start", "native_mcp_store_prepare"),
     "workspace_services": ("workspace_unit",),
     "proc_security": ("workspace_unit",),
     "profile_functional": (
-        "profile_vm_start", "public_profile_verify", "noninteractive_guest_exec",
+        "profile_vm_start", "public_profile_verify", "native_mcp_store_prepare",
+        "noninteractive_guest_exec",
         "guest_timeout", "named_profile_development", "interactive_ssh",
         "interactive_tui", "workspace_coherence", "workspace_persistence",
         "peer_resource_check", "populated_mcp_update",
@@ -562,7 +568,8 @@ def _profile_summary_not_applicable() -> dict[str, str]:
     not_applicable = {}
     if PROFILE_JOB_MODE == "workspace-services-only":
         for key in ("profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
-                    "guest_timeout", "interactive_tui", "workspace_coherence", "workspace_persistence",
+                    "guest_timeout", "interactive_tui", "workspace_coherence",
+                    "workspace_persistence", "native_mcp_store_prepare",
                     "named_profile_development", "peer_profile_install",
                     "peer_resource_check", "populated_mcp_update", "profile_functional"):
             not_applicable[key] = "workspace-services-only lane"
@@ -606,8 +613,9 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
                if PROFILE_JOB_MODE == "workspace-services-only" else
                ("preflight", "profile_signature", "candidate_install", "host_enrollment",
                 "profile_control_install", "profile_install", "workspace_unit",
-                "profile_vm_start", "noninteractive_guest_exec",
-                "guest_timeout", "named_profile_development", "interactive_ssh", "interactive_tui",
+                "profile_vm_start", "native_mcp_store_prepare",
+                "noninteractive_guest_exec", "guest_timeout", "named_profile_development",
+                "interactive_ssh", "interactive_tui",
                 "workspace_coherence", "workspace_persistence", "peer_profile_install",
                 "peer_resource_check", "populated_mcp_update",
                 "profile_functional"))
@@ -2566,10 +2574,95 @@ def create_profile_development_fixture(
 def cleanup_profile_development_fixture(
         workspace: pathlib.Path, fixture: pathlib.Path, owner_uid: int,
         files: dict[str, bytes], identities: dict[str, tuple[int, int]]) -> None:
-    """Remove only exact fixture inodes while their owner, mode, and bytes still match."""
+    """Move the fixture out of the guest-visible tree before exact-inode cleanup."""
     if fixture.parent != workspace or re.fullmatch(r"\.lm-profile-dev-[a-f0-9]{32}",
                                                    fixture.name) is None:
         raise RuntimeError("preserving development fixture outside its exact workspace path")
+    root_info = os.lstat(fixture)
+    if ((root_info.st_dev, root_info.st_ino) != identities.get("dir:.")
+            or not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)):
+        raise RuntimeError("preserving changed profile development fixture directory")
+
+    staging_parent = None
+    staging_info = None
+    for parent in dict.fromkeys((pathlib.Path(tempfile.gettempdir()), workspace.parent)):
+        try:
+            candidate = pathlib.Path(tempfile.mkdtemp(
+                prefix=".lm-profile-dev-cleanup-", dir=parent))
+        except OSError:
+            continue
+        os.chmod(candidate, 0o700, follow_symlinks=False)
+        candidate_info = os.lstat(candidate)
+        if candidate_info.st_dev == root_info.st_dev:
+            staging_parent = candidate
+            staging_info = candidate_info
+            break
+        candidate.rmdir()
+    if staging_parent is None or staging_info is None:
+        raise RuntimeError("preserving development fixture without a same-filesystem private staging path")
+    staging_identity = (staging_info.st_dev, staging_info.st_ino)
+    staged_fixture = staging_parent / fixture.name
+    moved = False
+    try:
+        _rename_profile_fixture_noreplace(fixture, staged_fixture)
+        moved = True
+        staged_info = os.lstat(staged_fixture)
+        if (staged_info.st_dev, staged_info.st_ino) != identities["dir:."]:
+            if not os.path.lexists(fixture):
+                _rename_profile_fixture_noreplace(staged_fixture, fixture)
+                moved = False
+            raise RuntimeError("preserving changed profile development fixture directory")
+        _remove_staged_profile_development_fixture(
+            staged_fixture, owner_uid, files, identities)
+        moved = False
+        os.rmdir(staging_parent)
+    except BaseException:
+        if moved and os.path.lexists(staged_fixture) and not os.path.lexists(fixture):
+            try:
+                _rename_profile_fixture_noreplace(staged_fixture, fixture)
+                moved = False
+            except OSError:
+                pass
+        try:
+            current_staging = os.lstat(staging_parent)
+            if ((current_staging.st_dev, current_staging.st_ino) == staging_identity
+                    and stat.S_ISDIR(current_staging.st_mode)
+                    and current_staging.st_uid == owner_uid
+                    and stat.S_IMODE(current_staging.st_mode) == 0o700):
+                staging_parent.rmdir()
+        except OSError:
+            pass
+        raise
+
+
+def _rename_profile_fixture_noreplace(source: pathlib.Path, target: pathlib.Path) -> None:
+    """Atomically rename a fixture path without replacing a guest-created target."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise RuntimeError("safe no-replace fixture rename is unavailable") from error
+    renameat2.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        target_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            result = renameat2(
+                source_fd, os.fsencode(source.name), target_fd, os.fsencode(target.name), 1)
+            if result != 0:
+                error_number = ctypes.get_errno()
+                raise OSError(error_number, os.strerror(error_number), str(target))
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(source_fd)
+
+
+def _remove_staged_profile_development_fixture(
+        fixture: pathlib.Path, owner_uid: int, files: dict[str, bytes],
+        identities: dict[str, tuple[int, int]]) -> None:
+    """Remove validated fixture entries after the root is no longer guest-visible."""
     owner_gid = pwd.getpwuid(owner_uid).pw_gid
     expected_keys = {"dir:."}
     expected_keys.update(f"dir:{pathlib.PurePosixPath(relative).parent.name}"
@@ -2674,8 +2767,10 @@ server=subprocess.Popen(["/usr/local/libexec/lm-mcp-server"],cwd="/tmp",env={"PA
 def send(value):
  server.stdin.write(json.dumps(value,separators=(",",":"))+"\n"); server.stdin.flush()
 def receive(identifier):
- line=server.stdout.readline()
+ line=server.stdout.readline(65537)
  if not line: raise RuntimeError("protected MCP server closed before its response")
+ if len(line)>65536 or not line.endswith("\n"):
+  raise RuntimeError("protected MCP response exceeded its fixed bound")
  value=json.loads(line)
  if value.get("id")!=identifier or "error" in value: raise RuntimeError("protected MCP response was invalid")
  return value.get("result",{})
@@ -2712,34 +2807,53 @@ info=os.lstat(store)
 if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
  raise RuntimeError("assigned ticket store identity changed")
 digest=hashlib.sha256()
-names=sorted(os.listdir(store))
-if not names: raise RuntimeError("assigned ticket store is empty")
-for name in names:
- path=os.path.join(store,name)
- before=os.lstat(path)
- if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
-     or before.st_uid!=os.getuid() or before.st_nlink!=1
-     or before.st_mode&0o077 or before.st_size>16777216):
-  raise RuntimeError("assigned ticket store contains an unsafe entry")
- fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
- try:
-  opened=os.fstat(fd)
-  if (before.st_dev,before.st_ino)!=(opened.st_dev,opened.st_ino):
-   raise RuntimeError("assigned ticket store entry changed before reading")
-  data=b""
-  while len(data)<=16777216:
-   block=os.read(fd,min(65536,16777217-len(data)))
-   if not block: break
-   data+=block
-  after=os.fstat(fd)
- finally: os.close(fd)
- current=os.lstat(path)
- if ((opened.st_dev,opened.st_ino)!=(after.st_dev,after.st_ino)
-     or (after.st_dev,after.st_ino)!=(current.st_dev,current.st_ino)
-     or after.st_size!=current.st_size or after.st_nlink!=1
-     or len(data)!=before.st_size or len(data)>16777216):
-  raise RuntimeError("assigned ticket store entry changed while reading")
- digest.update(name.encode("utf-8")+b"\0"+data+b"\0")
+store_fd=os.open(store,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+try:
+ store_opened=os.fstat(store_fd)
+ if (store_opened.st_dev,store_opened.st_ino)!=(info.st_dev,info.st_ino):
+  raise RuntimeError("assigned ticket store changed before inventory")
+ names=[]
+ with os.scandir(store_fd) as entries:
+  for entry in entries:
+   if len(names)>=256: raise RuntimeError("assigned ticket store has too many entries")
+   names.append(entry.name)
+ names.sort()
+ if not names: raise RuntimeError("assigned ticket store is empty")
+ total_size=0
+ for name in names:
+  if len(os.fsencode(name))>255: raise RuntimeError("assigned ticket-store name exceeded its fixed bound")
+  before=os.stat(name,dir_fd=store_fd,follow_symlinks=False)
+  total_size+=before.st_size
+  if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid()
+      or before.st_nlink!=1 or before.st_mode&0o077 or before.st_size>16777216
+      or total_size>67108864):
+   raise RuntimeError("assigned ticket store contains an unsafe or oversized entry")
+  fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=store_fd)
+  try:
+   opened=os.fstat(fd)
+   if (before.st_dev,before.st_ino)!=(opened.st_dev,opened.st_ino):
+    raise RuntimeError("assigned ticket store entry changed before reading")
+   data=bytearray()
+   while len(data)<=16777216:
+    block=os.read(fd,min(65536,16777217-len(data)))
+    if not block: break
+    data.extend(block)
+   after=os.fstat(fd)
+  finally: os.close(fd)
+  current=os.stat(name,dir_fd=store_fd,follow_symlinks=False)
+  if ((opened.st_dev,opened.st_ino)!=(after.st_dev,after.st_ino)
+      or (after.st_dev,after.st_ino)!=(current.st_dev,current.st_ino)
+      or after.st_size!=current.st_size or after.st_nlink!=1
+      or after.st_size!=before.st_size or len(data)!=before.st_size
+      or after.st_mtime_ns!=before.st_mtime_ns or after.st_ctime_ns!=before.st_ctime_ns
+      or len(data)>16777216):
+   raise RuntimeError("assigned ticket store entry changed while reading")
+  digest.update(os.fsencode(name)+b"\0"+data+b"\0")
+ final_store=os.lstat(store)
+ if ((store_opened.st_dev,store_opened.st_ino)!=(final_store.st_dev,final_store.st_ino)
+     or final_store.st_uid!=os.getuid() or stat.S_IMODE(final_store.st_mode)!=0o700):
+  raise RuntimeError("assigned ticket store identity changed during inventory")
+finally: os.close(store_fd)
 print("PROFILE_MCP_RESULT="+json.dumps({"action":request["action"],"ticket_number":number,"store_sha256":digest.hexdigest(),"validated":True},sort_keys=True,separators=(",",":")))
 '''
     payload = {
@@ -7709,7 +7823,7 @@ def qualification(*, service_only: bool = False) -> None:
             result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
                           f"--preserve-env={preserve_environment}",
                           "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-                          *enrolled_mode], timeout=1800, check=False,
+                          *enrolled_mode], timeout=4200, check=False,
                          capture_diagnostics=True)
         try:
             _merge_stage_report(stage_report_path)
@@ -8468,13 +8582,16 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         require(mapping.get("workspace", {}).get("path") == str(workspace),
                 "profile did not commit its exact requested workspace assignment")
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
-        mcp_ticket_store = PROFILE_MCP_STORE_PREFIX + uuid.uuid4().hex
-        profile_guest_exec(
-            instance, profile_mcp_store_prepare_command(mcp_ticket_store),
-            phase="profile_native_mcp_store_prepare", timeout=30)
         timed_run(Stage.PROFILE_STATUS,
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
+    mcp_ticket_store = PROFILE_MCP_STORE_PREFIX + uuid.uuid4().hex
+    with profile_acceptance_stage(
+            "native_mcp_store_prepare",
+            reason="private assigned-store directory prepared for native MCP persistence probe"):
+        profile_guest_exec(
+            instance, profile_mcp_store_prepare_command(mcp_ticket_store),
+            phase="profile_native_mcp_store_prepare", timeout=30)
 
     # Keep interactive SSH mandatory but independent from production VM
     # readiness timing and from the later safe lifecycle/concurrency checks.
@@ -8833,7 +8950,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
     with profile_acceptance_stage(
             "populated_mcp_update",
-            reason="protected settings, ticket bytes, and workspace survived a distinct-SHA stopped update",
+            reason=("protected settings, ticket bytes, disk, and workspace persisted across "
+                    "distinct runtime SHAs with the same MCP bundle; different-bundle "
+                    "compatibility NOT TESTED"),
             report_timing=False):
         instance = qualify_populated_mcp_store_update(
             instance, workspace, sha, mcp_ticket_store, env)

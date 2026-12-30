@@ -6415,11 +6415,18 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             "named_profile_development"], ("profile_vm_start",))
         self.assertIn("named_profile_development",
                       PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        self.assertEqual(
+            PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["native_mcp_store_prepare"],
+            ("profile_vm_start",))
+        self.assertIn(
+            "native_mcp_store_prepare",
+            PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
         self.assertIn("populated_mcp_update",
                       PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
         with mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "workspace-services-only"):
             not_applicable = PROFILE._profile_summary_not_applicable()
         self.assertIn("named_profile_development", not_applicable)
+        self.assertIn("native_mcp_store_prepare", not_applicable)
         self.assertIn("populated_mcp_update", not_applicable)
 
         with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
@@ -6428,9 +6435,20 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             PROFILE.record_profile_stage(
                 "public_profile_verify", "PASS",
                 reason="public read-only verification passed", duration_ms=5)
+            PROFILE.record_profile_stage(
+                "native_mcp_store_prepare", "PASS",
+                reason="private assigned-store directory prepared", duration_ms=3)
+            PROFILE.record_profile_stage(
+                "populated_mcp_update", "PASS",
+                reason=("same MCP bundle persistence; different-bundle compatibility "
+                        "NOT TESTED"),
+                duration_ms=7)
             rendered = PROFILE.render_profile_step_summary()
         self.assertIn("| Public read-only profile verification | functional | PASS | 0.005s |",
                       rendered)
+        self.assertIn(
+            "same MCP bundle persistence; different-bundle compatibility NOT TESTED",
+            rendered)
 
     def test_profile_run_capture_diagnostics_returns_text(self):
         completed = subprocess.CompletedProcess(

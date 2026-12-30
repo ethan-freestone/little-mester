@@ -5198,6 +5198,47 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
         self.assertIn("populated_mcp_update", CI_PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
         self.assertIn("populated_mcp_update",
                       CI_PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+        enrolled_source = inspect.getsource(CI_PROFILE.qualification_enrolled)
+        self.assertIn("different-bundle ", enrolled_source)
+        self.assertIn("compatibility NOT TESTED", enrolled_source)
+
+    def test_native_mcp_store_setup_has_its_own_failure_stage_and_parent_deadline(self):
+        enrolled_source = inspect.getsource(CI_PROFILE.qualification_enrolled)
+        parent_source = inspect.getsource(CI_PROFILE.qualification)
+        self.assertIn('"native_mcp_store_prepare"', enrolled_source)
+        self.assertIn("*enrolled_mode], timeout=4200, check=False", parent_source)
+        tree = ast.parse(enrolled_source)
+        stages = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.With)
+            and any(isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Name)
+                    and item.context_expr.func.id == "profile_acceptance_stage"
+                    and item.context_expr.args
+                    and isinstance(item.context_expr.args[0], ast.Constant)
+                    and item.context_expr.args[0].value == "profile_vm_start"
+                    for item in node.items)
+        ]
+        native_setup = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.With)
+            and any(isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Name)
+                    and item.context_expr.func.id == "profile_acceptance_stage"
+                    and item.context_expr.args
+                    and isinstance(item.context_expr.args[0], ast.Constant)
+                    and item.context_expr.args[0].value == "native_mcp_store_prepare"
+                    for item in node.items)
+        ]
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(len(native_setup), 1)
+        self.assertNotIn(native_setup[0], ast.walk(stages[0]))
+        self.assertEqual(
+            CI_PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["native_mcp_store_prepare"],
+            ("profile_vm_start",))
+        self.assertIn(
+            "native_mcp_store_prepare",
+            CI_PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
 
     def test_guest_development_smoke_uses_assigned_workspace_without_installing_packages(self):
         guest_root = "/workspace/.lm-profile-dev-" + "a" * 32
@@ -5233,8 +5274,22 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
             self.assertTrue((fixture / "package.json").exists(),
                             "cleanup must validate every file before removing any fixture")
             changed.write_bytes(expected)
-            CI_PROFILE.cleanup_profile_development_fixture(
-                workspace, fixture, os.getuid(), files, identities)
+            remove_staged = CI_PROFILE._remove_staged_profile_development_fixture
+            observed_staging_paths = []
+
+            def verify_staging(path, owner_uid, expected_files, expected_identities):
+                self.assertNotEqual(path.parent, workspace)
+                self.assertFalse(fixture.exists(),
+                                 "fixture must leave the guest-visible tree before validation")
+                observed_staging_paths.append(path)
+                remove_staged(path, owner_uid, expected_files, expected_identities)
+
+            with mock.patch.object(
+                    CI_PROFILE, "_remove_staged_profile_development_fixture",
+                    side_effect=verify_staging):
+                CI_PROFILE.cleanup_profile_development_fixture(
+                    workspace, fixture, os.getuid(), files, identities)
+            self.assertEqual(len(observed_staging_paths), 1)
             self.assertFalse(fixture.exists())
 
     def test_native_mcp_guest_probe_uses_protected_launcher_and_checks_store_integrity(self):
@@ -5258,6 +5313,11 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
         self.assertIn("mester_tickets_validate", script)
         self.assertIn("store_sha256", script)
         self.assertIn("os.umask(0o077)", script)
+        self.assertIn("readline(65537)", script)
+        self.assertIn("os.scandir(store_fd)", script)
+        self.assertIn("len(names)>=256", script)
+        self.assertIn("total_size>67108864", script)
+        self.assertIn("os.O_NONBLOCK", script)
         self.assertNotIn("sudo", script)
 
     def test_enrolled_hosted_lane_verifies_production_control_and_teardown(self):
