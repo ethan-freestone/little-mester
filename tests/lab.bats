@@ -132,3 +132,36 @@ teardown() {
   run check_egress_permission
   [ $status -eq 0 ]
 }
+
+@test "lab uses generic Git identity defaults without local configuration" {
+  local fixture="$WORKSPACE_TMPDIR/lab-without-local-config"
+  local fake_bin="$WORKSPACE_TMPDIR/fake-bin"
+  mkdir -p "$fixture" "$fake_bin"
+  cp "$LAB_DIR/lab" "$fixture/lab"
+  cat >"$fake_bin/docker" <<'SH'
+#!/usr/bin/env bash
+printf 'author=%s\n' "${GIT_AUTHOR_NAME-}"
+printf 'author_email=%s\n' "${GIT_AUTHOR_EMAIL-}"
+printf 'committer=%s\n' "${GIT_COMMITTER_NAME-}"
+printf 'committer_email=%s\n' "${GIT_COMMITTER_EMAIL-}"
+SH
+  chmod 0755 "$fake_bin/docker"
+
+  run env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL \
+    -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL \
+    PATH="$fake_bin:/usr/bin:/bin" \
+    bash --noprofile --norc -c 'source "$1"; dc ps' _ "$fixture/lab"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"author=little-mester-agent"* ]]
+  [[ "$output" == *"author_email=agent@localhost"* ]]
+  [[ "$output" == *"committer=little-mester-agent"* ]]
+  [[ "$output" == *"committer_email=agent@localhost"* ]]
+}
+
+@test ".little-mester.conf is ignored local configuration, not tracked application state" {
+  if git -C "$LAB_DIR" ls-files --error-unmatch -- .little-mester.conf >/dev/null 2>&1; then
+    fail ".little-mester.conf is still tracked"
+  fi
+  git -C "$LAB_DIR" check-ignore -q -- .little-mester.conf
+}

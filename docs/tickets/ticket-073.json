@@ -1,0 +1,75 @@
+{
+  "id": 73,
+  "file_path": "/workspace/docs/tickets/ticket-073.json",
+  "number": 73,
+  "area": "vm-consolidation",
+  "type": "improvement",
+  "status": "active",
+  "title": "Consolidation child 1 — development and performance baseline",
+  "objective": "Establish reproducible architecture, code-size, resource-use, and lifecycle/CI performance baselines; investigate the measured startup critical path; implement narrowly scoped evidence-backed improvements without reducing qualification coverage; and make local Git identity configuration portable without disturbing the owner’s local settings.",
+  "created_at": "2026-12-30T15:35:55.402Z",
+  "updated_at": "2026-12-30T15:58:16.645Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Record a reproducible baseline at the merged native-MCP prerequisite SHA for source/test/documentation/workflow size, architecture boundaries, hosted CI job and stage timings, and VM lifecycle/provisioning work. Distinguish measured values from configured limits and unavailable evidence.",
+      "status": "in-progress",
+      "evidence": "At 02506acc74152336e723f3261a684649e95bdce7, run #479 / Actions 52769865675 passed 10/10 in ~31m34s; profile job ~31m26s, qualification 1,785s, default-VM job 825s. Tracked UTF-8 text totals: product 54,636 lines; tests 90,965; docs 27,295; workflow 574; other config/tooling 19,687. The active guest reports 2 vCPU, MemTotal 4,004,496 kB, MemAvailable 2,933,424 kB at one point-in-time sample; host cgroup/QEMU peak use still needs owner evidence."
+    },
+    {
+      "id": "A2",
+      "text": "Attribute initial and warm VM start/readiness time to guest boot, first-time or repeated provisioning, service activation, SSH readiness polling, and acceptance validation using existing logs/metrics/diagnostics. Identify repeated work and distinguish measured bottlenecks from hypotheses; add no speculative monitoring infrastructure.",
+      "status": "in-progress",
+      "evidence": "Existing Run #479 timers show default host fresh provisioning 28.869s, initial systemd start/readiness 262.994s, same-disk restart 155.617s, and combined forced-stop recovery 331.429s. Profile start/readiness was 274.001s within 278.064s; normal restart/recovery starts were 147.383–160.718s. At default-start samples, VM stayed activating/start-post, SSH transport failed through ~135s, cloud-init was RUNNING at ~165s and ~255s, and readiness passed at ~263s. The current exported stage combines guest boot, cloud-init, strict SSH and compatibility/session validation; profile logs do not split those phases. Host workspace service start is ~1.0s. No high-assurance gate was skipped."
+    },
+    {
+      "id": "A3",
+      "text": "Deliver the overall consolidation target of routine full hosted qualification within 5–10 minutes without removing, skipping, weakening, or converting existing qualification gates to non-blocking checks. Child 1 changes must be narrowly scoped and backed by before/after evidence; larger structural work belongs in the existing subsequent children.",
+      "status": "in-progress",
+      "evidence": "No performance change is proposed yet. The 1,714s profile-functional stage contains eight required full startup/readiness paths totaling ~1,474.8s: first profile, forced-stop recovery, independent peer, explicit reassignment, retained-assignment restart, both sides of signed control update, and runtime-update readback. Default acceptance separately proves clean first start, same-disk persistence restart, SIGSTOP fallback, and SIGKILL recovery. Removing these transitions would lose distinct lifecycle/security/persistence coverage; structural acceleration needs a reviewed later-child design."
+    },
+    {
+      "id": "A4",
+      "text": "Remove the personal Git author/committer configuration from tracked application state while preserving the owner’s actual local .little-mester.conf bytes and using the existing gitignored local-configuration mechanism and generic lab defaults. Add or retain regression coverage proving the local file remains ignored/untracked and defaults work when it is absent.",
+      "status": "in-progress",
+      "evidence": "Removed only .little-mester.conf from the index with git rm --cached; the local file remains present and its SHA-256 matched before and after. Existing .gitignore rule now applies. Added tests/lab.bats regression cases for absent-file generic defaults and ignored/untracked state; the mock command reproduced all four generic values. Bats is not installed here, so that Bats case still needs hosted validation."
+    },
+    {
+      "id": "A5",
+      "text": "Qualify the named-profile development path from the actual lm-dev guest: demonstrate native MCP operation and establish its authoritative ticket-store assignment through the supported guest-visible settings path; record worktree-aware independent Sol design/exact-SHA review routing and supported sanitized CI evidence access.",
+      "status": "in-progress",
+      "evidence": "Verified in the actual guest (hostname little-mester-profile-lm-dev-vm; kvm): native MCP ticket search/list/validation succeeded, and the supported protected guest settings helper returned the assigned store path /workspace/docs/tickets. Current guest snapshot: 2 vCPU; MemTotal 4,004,496 kB; MemAvailable 2,933,424 kB; top process samples were collected without exposing private config. Sol review routing and sanitized Actions evidence access are documented; independent exact-candidate Sol review remains pending."
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Record an exact-source baseline script/procedure for tracked text line counts and architecture/module inventory; compare against final Phase 1 using the same categories.",
+      "Capture an exact-SHA run #479/parent-run timing baseline and repeat a representative hosted qualification run to bound variance.",
+      "Use the existing profile/host metrics and diagnostic surfaces to collect VM cgroup CPU/memory, QEMU RSS, startup phase and disk/provisioning costs; do not create a monitoring subsystem.",
+      "Add startup-stage timing evidence that separately identifies base-image provisioning, cloud-init, required service readiness, strict SSH readiness and guest acceptance probes.",
+      "For every performance change, run unchanged functional/security gates and compare before/after timing on the same hosted runner class.",
+      "Regression-test removal of the tracked .little-mester.conf while preserving a pre-existing local copy byte-for-byte; verify generic author/committer defaults when absent and gitignore behavior.",
+      "Read the actual lm-dev native MCP profile settings using the supported read-only profile exec path and exercise a harmless native MCP ticket read from the guest; record the exact assigned store without exposing private ticket contents.",
+      "Exact-SHA independent Sol design and candidate reviews, relevant local validation, ticket-store validation, and hosted CI."
+    ],
+    "created": [
+      "Hosted run #479 / Actions 52769865675, exact SHA 02506acc74152336e723f3261a684649e95bdce7: 10/10 jobs PASS.",
+      "Sanitized private logs collected for run #479 profile, default-VM, VM-unit/contract, and workspace-services jobs with scripts/gh-actions-evidence.py.",
+      "Read-only native MCP ticket list/search/validation succeeded; validation reports 71 valid ticket ledgers, 1031 intact audit entries, no lock or orphans.",
+      "tests/lab.bats: added generic Git identity fallback test with no local config plus tracked/ignored configuration regression; equivalent temporary-fixture shell check passed. Bats unavailable in this environment.",
+      "Run #479 sanitized profile/default-VM logs: default fresh host provisioning 28.869s; startup 262.994s; warm same-disk 155.617s; forced-stop recovery 331.429s; profile startup 274.001s and multiple 147.383–160.718s repeats.",
+      "Actual lm-dev guest native MCP path: harmless ticket read/list/validation succeeded; protected read-only settings helper reported /workspace/docs/tickets.",
+      "Tracked UTF-8 text inventory at baseline SHA 02506acc74152336e723f3261a684649e95bdce7 and current-guest point-in-time CPU/memory snapshot."
+    ],
+    "cases": [
+      "Profile startup/readiness: 279.529s; workspace persistence/restart stage: 168.308s; populated MCP/control/runtime-update stage: 544.169s; profile-functional stage: 1714.025s.",
+      "Default VM integration: initial start 262.994s, same-disk restart 155.617s, forced-stop recovery 331.429s; full job 825s.",
+      "Configured guest allocation is 2 vCPU/4096 MiB; run logs do not provide peak host CPU/RSS or cgroup memory consumption.",
+      "Default VM service remains activating/start-post while QEMU MainPID and workspace/proxy/metrics units are active; cloud-init readiness samples remain RUNNING through ~255s before strict start passes at ~263s.",
+      "Profile 1,714s functional stage includes eight distinct strict up/readiness paths totaling about 1,474.8s; acceptance paths have separate persistence, isolation, recovery and update assertions.",
+      "Local .little-mester.conf bytes preserved byte-for-byte while removed from Git index; ignore rule and generic absent-file behavior checked without printing identity values.",
+      "Full local Python validation was attempted; unrelated host prerequisites are missing (QEMU, OpenSSH/sudo), and existing environment-sensitive tests failed. No full local pass is claimed."
+    ]
+  },
+  "models_used": []
+}

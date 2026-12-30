@@ -426,7 +426,13 @@
       "file_path": "ticket-072.json",
       "status": "active",
       "area": "infra"
+    },
+    {
+      "number": 73,
+      "file_path": "ticket-073.json",
+      "status": "active",
+      "area": "vm-consolidation"
     }
   ],
-  "updated_at": "2026-12-23T02:34:19.577Z"
+  "updated_at": "2026-12-30T15:58:16.653Z"
 }
