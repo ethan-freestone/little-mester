@@ -252,10 +252,16 @@ class EvidenceCliTests(unittest.TestCase):
         self.assertFalse((self.evidence_root / "selected").exists())
 
     def test_evidence_outputs_are_retained_across_separate_invocations(self):
-        historical = self.evidence_root / "run-previous" / "logs" / "snapshot.log"
-        historical.parent.mkdir(parents=True, mode=0o700)
+        run_root = self.evidence_root / "run-previous"
+        run_root.mkdir(mode=0o700)
+        run_root.chmod(0o700)
+        logs_root = run_root / "logs"
+        logs_root.mkdir(mode=0o700)
+        logs_root.chmod(0o700)
+        historical = logs_root / "snapshot.log"
         original = "retained evidence from a prior run\n"
         historical.write_text(original, encoding="utf-8")
+        historical.chmod(0o600)
         environment = os.environ.copy()
 
         for _ in range(2):
