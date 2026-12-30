@@ -1999,9 +1999,8 @@ def qualify_profile_subsequent_boot_network_wait(
     }
     require(set(values) == required,
             "guest omitted subsequent-boot network wait invocation evidence")
-    require("--any -o routable" in values["ExecStart"]
-            and "--dns" not in values["ExecStart"],
-            "subsequent boot did not load the deferred routable-only wait policy")
+    require(_profile_network_wait_exec_start_completed(values["ExecStart"]),
+            "subsequent boot did not execute the exact routable-only wait command successfully")
     started = values["ExecMainStartTimestampMonotonic"]
     finished = values["ExecMainExitTimestampMonotonic"]
     require(started.isdecimal() and int(started) > 0
@@ -2023,6 +2022,18 @@ def qualify_profile_subsequent_boot_network_wait(
           "effective_policy=true successful_same_invocation=true "
           f"elapsed_ms={elapsed_ms}", flush=True)
     return values
+
+
+def _profile_network_wait_exec_start_completed(value: str) -> bool:
+    """Require the exact configured wait command and success in its ExecStart record."""
+    pattern = (
+        r"\{\s*path=/lib/systemd/systemd-networkd-wait-online\s*;\s*"
+        r"argv\[\]=/lib/systemd/systemd-networkd-wait-online --any -o routable\s*;\s*"
+        r"ignore_errors=no\s*;\s*"
+        r"start_time=\[[^\]\r\n]*\]\s*;\s*"
+        r"stop_time=\[[^\]\r\n]*\]\s*;\s*"
+        r"pid=[0-9]+\s*;\s*code=exited\s*;\s*status=0\s*\}")
+    return re.fullmatch(pattern, value) is not None
 
 
 def _profile_guest_timeout_identity_output(instance) -> bytes:

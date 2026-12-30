@@ -3554,6 +3554,8 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                     return (
                         b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
                         b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+                        b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
+                        b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
                         b"code=exited ; status=0 }\n"
                         b"ExecMainStartTimestampMonotonic=123456\n"
                         b"ExecMainExitTimestampMonotonic=123467\n"
@@ -7098,6 +7100,8 @@ class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
         output = (
             b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
             b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+            b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
+            b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
             b"code=exited ; status=0 }\n"
             b"ExecMainStartTimestampMonotonic=123456\n"
             b"ExecMainExitTimestampMonotonic=123467\n"
@@ -7125,12 +7129,14 @@ class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
             guest_exec.call_args.kwargs["phase"],
             "profile_subsequent_boot_network_wait_qualification")
 
-    def test_rejects_dns_failure_stale_reload_or_same_boot_evidence(self):
+    def test_rejects_wrong_exec_or_unsuccessful_or_stale_evidence(self):
         previous_boot_id = "11111111-1111-4111-8111-111111111111"
         current_boot_id = "22222222-2222-4222-8222-222222222222"
         good = (
             b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
             b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
+            b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
+            b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
             b"code=exited ; status=0 }\n"
             b"ExecMainStartTimestampMonotonic=123456\n"
             b"ExecMainExitTimestampMonotonic=123467\n"
@@ -7141,6 +7147,12 @@ class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
             b"boot_id_after=" + current_boot_id.encode("ascii") + b"\n")
         cases = (
             good.replace(b"--any -o routable", b"--any --dns -o routable"),
+            good.replace(
+                b"path=/lib/systemd/systemd-networkd-wait-online ; "
+                b"argv[]=/lib/systemd/systemd-networkd-wait-online",
+                b"path=/bin/true ; argv[]=/bin/true"),
+            good.replace(b"code=exited ; status=0 }",
+                         b"code=exited ; status=1 }"),
             good.replace(b"ExecMainStatus=0", b"ExecMainStatus=1")
                 .replace(b"Result=success", b"Result=exit-code"),
             good.replace(b"NeedDaemonReload=no", b"NeedDaemonReload=yes"),
