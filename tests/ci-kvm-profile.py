@@ -8090,7 +8090,7 @@ def qualification(*, service_only: bool = False) -> None:
                 result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
                               f"--preserve-env={preserve_environment}",
                               "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-                              *enrolled_mode], timeout=12600, check=False,
+                              *enrolled_mode], timeout=1800, check=False,
                              capture_diagnostics=True, kill_after=5)
             except (OSError, subprocess.SubprocessError) as error:
                 enrolled_error = error
@@ -8288,8 +8288,9 @@ def qualify_public_historical_control_installation() -> None:
 
 def qualify_profile_control_recovery(
         instance, env: dict[str, str], workspace_marker: pathlib.Path | None,
-        workspace_token: str | None) -> None:
-    """Verify signed-update recovery and same-disk persistence without profile drift."""
+        workspace_token: str | None, *, mcp_ticket_store: str,
+        mcp_marker: str) -> tuple[int, str]:
+    """Reuse control-recovery boots to seed and validate the populated MCP store."""
     global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
     current_helper = (REPO / "lib/vm/profile-control.py").read_bytes()
     unit_names = CONTROL._profile_unit_names(instance)
@@ -8298,6 +8299,8 @@ def qualify_profile_control_recovery(
         SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
     disk_before = SINGLETON_CI.protected_path_lstat(instance.disk)
     recovery_disk_marker: tuple[str, str] | None = None
+    ticket_number: int | None = None
+    store_digest_before: str | None = None
     require(disk_before is not None and stat.S_ISREG(disk_before["mode"]),
             "recovery fixture has no protected profile disk")
 
@@ -8343,6 +8346,14 @@ def qualify_profile_control_recovery(
         create_profile_disk_persistence_marker(
             instance, *recovery_disk_marker,
             phase="profile_control_recovery_disk_persistence_create")
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_ticket_create"
+        create_output = profile_guest_exec(
+            instance,
+            profile_mcp_ticket_probe_command("create", mcp_ticket_store, mcp_marker),
+            phase=PROFILE_QUALIFICATION_PHASE, timeout=60)
+        created = profile_mcp_result(create_output, action="create")
+        ticket_number = created["ticket_number"]
+        store_digest_before = created["store_sha256"]
 
         reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
         require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
@@ -8387,6 +8398,19 @@ def qualify_profile_control_recovery(
             instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
                 "verify", recovery_marker, recovery_value),
             phase="profile_control_recovery_disk_persistence")
+        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_control_recovery_readback"
+        require(ticket_number is not None and store_digest_before is not None,
+                "MCP source-runtime ticket was not recorded before control recovery")
+        control_readback = profile_mcp_result(
+            profile_guest_exec(
+                instance,
+                profile_mcp_ticket_probe_command(
+                    "verify", mcp_ticket_store, mcp_marker, ticket_number=ticket_number),
+                phase=PROFILE_QUALIFICATION_PHASE, timeout=60),
+            action="verify")
+        require(control_readback["ticket_number"] == ticket_number
+                and control_readback["store_sha256"] == store_digest_before,
+                "ticket bytes or ticket-engine integrity changed across control recovery")
         profile_guest_exec(
             instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
                 "remove", recovery_marker, recovery_value),
@@ -8412,7 +8436,8 @@ def qualify_profile_control_recovery(
               "optional_reporter_down=true signed_update=true "
               "runtime_workspace_disk_preserved=true "
               "disk_marker_verified=true "
-              f"workspace_marker_verified={str(workspace_marker is not None).lower()}",
+              f"workspace_marker_verified={str(workspace_marker is not None).lower()} "
+              "mcp_ticket_preserved=true",
               flush=True)
     finally:
         if recovery_disk_marker is not None:
@@ -8441,6 +8466,9 @@ def qualify_profile_control_recovery(
             detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
             print(f"profile_control_recovery_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
+    require(ticket_number is not None and store_digest_before is not None,
+            "control recovery did not return its populated MCP ticket evidence")
+    return ticket_number, store_digest_before
 
 
 def qualify_named_profile_development(instance, workspace: pathlib.Path) -> None:
@@ -8507,8 +8535,10 @@ def profile_units_stopped(instance, reason: str) -> None:
 
 def qualify_populated_mcp_store_update(
         instance, workspace: pathlib.Path, source_sha: str, ticket_store: str,
-        env: dict[str, str]):
-    """Verify protected settings, assigned ticket bytes, and workspace across a stopped update."""
+        env: dict[str, str], *,
+        recovery_workspace_marker: pathlib.Path | None,
+        recovery_workspace_token: str | None):
+    """Verify populated MCP state across control recovery and a stopped runtime update."""
     global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE
     global PROFILE_LAST_COMMAND_RESULT, PROFILE_LAST_COMMAND_SEQUENCE
@@ -8533,8 +8563,6 @@ def qualify_populated_mcp_store_update(
     marker = secrets.token_hex(16)
     workspace_marker = create_workspace_marker(
         workspace, name=instance.name, owner_uid=instance.owner_uid)
-    store_digest_before = None
-    ticket_number = None
     target_instance = CONTROL._instance(instance.name, instance.owner_uid, target_sha)
     try:
         PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_settings_enable"
@@ -8545,21 +8573,10 @@ def qualify_populated_mcp_store_update(
             mapping_path, limit=1024 * 1024) == mapping_bytes_before_settings,
             "MCP enablement changed profile identity or workspace metadata")
 
-        PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_ticket_create"
-        PROFILE_STARTED = True
-        run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
-            timeout=1050, env=env, progress=_profile_startup_progress(instance))
-        create_output = profile_guest_exec(
-            instance,
-            profile_mcp_ticket_probe_command("create", ticket_store, marker),
-            phase="profile_populated_mcp_ticket_create", timeout=60)
-        created = profile_mcp_result(create_output, action="create")
-        ticket_number = created["ticket_number"]
-        store_digest_before = created["store_sha256"]
-        run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-            timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+        ticket_number, store_digest_before = qualify_profile_control_recovery(
+            instance, env, recovery_workspace_marker, recovery_workspace_token,
+            mcp_ticket_store=ticket_store, mcp_marker=marker)
         profile_units_stopped(instance, "populated MCP fixture did not stop before runtime update")
-        PROFILE_STARTED = False
 
         mapping_before_update = json.loads(
             SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
@@ -9237,21 +9254,20 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
     shutdown_profile_qualification(
         instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
-    qualify_profile_control_recovery(
-        instance, env,
-        workspace_marker if workspace_coherence_failure is None
-        and workspace_persistence_post_failure is None else None,
-        workspace_token if workspace_coherence_failure is None
-        and workspace_persistence_post_failure is None else None)
-
     with profile_acceptance_stage(
             "populated_mcp_update",
             reason=("protected settings, ticket bytes, disk, and workspace persisted across "
-                    "distinct runtime SHAs with the same MCP bundle; different-bundle "
-                    "compatibility NOT TESTED"),
+                    "existing control-recovery transitions and a distinct-SHA runtime update "
+                    "with the same MCP bundle; different-bundle compatibility NOT TESTED"),
             report_timing=False):
         instance = qualify_populated_mcp_store_update(
-            instance, workspace, sha, mcp_ticket_store, env)
+            instance, workspace, sha, mcp_ticket_store, env,
+            recovery_workspace_marker=(
+                workspace_marker if workspace_coherence_failure is None
+                and workspace_persistence_post_failure is None else None),
+            recovery_workspace_token=(
+                workspace_token if workspace_coherence_failure is None
+                and workspace_persistence_post_failure is None else None))
 
     finish_profile_functional_acceptance(profile_functional_started)
     qualify_public_profile_control_teardown(

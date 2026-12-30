@@ -322,7 +322,7 @@ jobs:
   vm-profile-integration:
     name: VM profile integration tests
     runs-on: ubuntu-26.04
-    timeout-minutes: 330
+    timeout-minutes: 90
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LM_CI_GHA_GROUPS: "1"
@@ -470,7 +470,7 @@ jobs:
           fi
       - name: Run named-profile qualification with disposable host-local development trust
         if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
-        timeout-minutes: 280
+        timeout-minutes: 40
         run: python3 tests/ci-kvm-profile.py
       - name: Require named profile stopped
         if: always()
