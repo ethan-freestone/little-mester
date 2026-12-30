@@ -1,0 +1,70 @@
+{
+  "id": 74,
+  "file_path": "/workspace/docs/tickets/ticket-074.json",
+  "number": 74,
+  "area": "vm-consolidation",
+  "type": "improvement",
+  "status": "active",
+  "title": "Consolidation child 2 — legacy implementation removal",
+  "objective": "Audit legacy and overlapping VM paths against real consumers, public interfaces, state ownership and migration requirements; remove only proven obsolete code/assets without affecting qualified VM workflows or persistent data, and record any material-retirement decision that requires owner input.",
+  "created_at": "2026-12-30T19:13:05.319Z",
+  "updated_at": "2026-12-30T19:31:34.737Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Audit remaining legacy and overlapping VM implementations, callers, tests, installed inventories, docs, durable data and migration requirements; obtain independent Sol design review and classify retained versus removable paths.",
+      "status": "passing",
+      "evidence": "Sol design review of base b7a963f57a5f28e288987e7f24c1a756471245a: no production VM implementation is safe to retire; retain the public durable-parent workflow and shared QEMU/provision/session/metrics contracts. Audit also confirms a dangling legacy logo symlink and one unreferenced private installer helper."
+    },
+    {
+      "id": "A2",
+      "text": "Remove only proven-unreferenced implementation or obsolete tracked assets, update meaningful regressions and stale docs/tickets, and preserve every supported workflow and data path.",
+      "status": "in-progress",
+      "evidence": "Removed the dangling symlink agent/opencode/plugins/little-mester-logo.txt, added a regression that checks both path absence and non-symlink state, removed the unreferenced three-line _control_candidate_record helper, and corrected docs/opencode.md. Parent lifecycle and shared runtime modules remain unchanged."
+    },
+    {
+      "id": "A3",
+      "text": "Validate the changed behavior and adjacent VM/profile installer contracts locally, validate the authoritative ticket store, and receive a no-blocker exact-candidate-SHA Sol review before handoff.",
+      "status": "in-progress",
+      "evidence": "Focused local results pass: branding 4/4; profile-install smoke 8/8; ProfileGuestExecCliTests 89/89 with 2 skips; SystemdPolicyTests 61/61; compile and diff checks pass. scripts/validate --serial stops at unavailable bats. Full Python validation is not green: an unmasked run had 6 failing suites; rerun under umask 022 had 5. Remaining failures include missing QEMU/OpenSSH/sudo, diagnostic/system-unit fixture mismatches and profile-control host mount/runtime-path failures. No gates were weakened; exact-candidate Sol review is pending."
+    },
+    {
+      "id": "A4",
+      "text": "Report source, test, documentation, configuration and CI-timing deltas against the ticket #73 / Run #482 baseline, and state whether a material implementation reduction and the 5–10 minute routine-CI goal were achieved.",
+      "status": "in-progress",
+      "evidence": "At the child-1 merge baseline, source/test/docs/workflow/other lines are 54,651 / 91,016 / 27,489 / 574 / 19,683. The current worktree count is provisional pending final ticket/review records; no workflow or runtime timing change is claimed."
+    },
+    {
+      "id": "A5",
+      "text": "If material retirement of a live durable VM remains desirable, identify the precise owner decision and data-preserving migration requirements; do not treat new-VM qualification or existing destructive retirement/reset commands as migration approval.",
+      "status": "passing",
+      "evidence": "Sol identified the exact decision needed only if pursuing retirement: whether to retire lab-vm parent and its private persistent state, with a separately reviewed destination and data-preserving cutover for workspace/home, OpenCode history, credentials and SSH identity, plus a tested return to the compatible runtime. No additional acceptance request is made; the path is retained."
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Run focused logo asset and installer regression suites after implementation.",
+      "Run applicable full local validation without weakening gates or changing timeouts.",
+      "Owner-published exact-SHA hosted qualification remains required; no push is performed by Luna."
+    ],
+    "created": [
+      "Read-only Sol design review at base b7a963f57a5f28e288987e7f24c1a756471245a9: no safe material VM implementation deletion; parent-owned durable data and supported workflow remain.",
+      "python3 -I tests/vm-branding.test.py — PASS, 4 tests.",
+      "python3 -I tests/vm-profile-install-smoke.test.py — PASS, 8 tests.",
+      "umask 022; python3 -I tests/vm-systemd.test.py ProfileGuestExecCliTests — PASS, 89 tests, 2 skipped.",
+      "umask 022; python3 -I tests/vm-systemd.test.py SystemdPolicyTests — PASS, 61 tests.",
+      "python3 -W error -m py_compile tests/vm-branding.test.py tools/vm-system-install and git diff --check — PASS.",
+      "./scripts/validate --serial — BLOCKED at the first Bats group because bats is not installed.",
+      "./scripts/validate python-tests — not green: 6 suites failed; missing /usr/bin/qemu-system-x86_64, missing OpenSSH/sudo, local fixture/output mismatches, and pre-existing host mount/runtime-path failures. No test or gate was weakened.",
+      "Rerun `umask 022; ./scripts/validate python-tests`: 5 suites still fail (host-dependencies, profile-diagnostics, system-unit, profile-control, systemd); vm-guest-user-dirs passes under the documented umask. Missing host tools and independent fixture/path failures remain; this is not a full local pass."
+    ],
+    "cases": [
+      "Caller/consumer audit includes lab-vm parent/system dispatch, system-vm/profile/smoke/CI imports, protected installer/runtime inventories, owner acceptance procedures and parent persistent-data path.",
+      "Ticket #73 supplies the child-1 baseline; Run #482 is 17m23s overall, 17m17s profile, 7m31s default VM, with production source 54,651 and tests 91,016 lines.",
+      "Ticket #20 explicitly calls out the legacy logo symlink; repo source contains only a dangling tracked symlink at agent/opencode/plugins/little-mester-logo.txt and the canonical plugin is agent/opencode/plugins/little-mester-logo/.",
+      "The deleted tracked symlink pointed to ../little-mester-logo.txt, whose target was absent; Dockerfile, installer allowlists and profile inventories consume only the canonical little-mester-logo/ directory.",
+      "SystemdPolicyTests and ProfileGuestExecCliTests pass in isolation; the full vm-systemd suite retains 3 missing-OpenSSH/sudo failures and one local directory-mode assertion, so no full-suite pass is claimed."
+    ]
+  },
+  "models_used": []
+}

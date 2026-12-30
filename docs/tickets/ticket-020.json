@@ -3,11 +3,11 @@
   "number": 20,
   "area": "infra",
   "type": "infra",
-  "status": "draft",
+  "status": "active",
   "title": "Clean up obsolete little-mester logo assets (v1→v2 migration)",
-  "objective": "Remove the legacy ASCII logo file and v1 config artifacts that are superseded by the v2 plugin system. After merging main into feat/ticket-context, verify whether agent/opencode/little-mester-logo.txt is still used or has been fully replaced by the tui.tsx plugin in agent/opencode/plugins/little-mester-logo/. If confirmed obsolete (no remaining references in Dockerfile, README, DECISIONS.md, or any other tracked file), delete it along with agent/opencode/tui.json and confirm all opencode config now uses OPENCODE_CLI_CONFIG_CONTENT (inlined JSON) rather than external tui.json files.",
+  "objective": "Remove the remaining tracked dangling legacy logo symlink after confirming that the old ASCII logo and v1 TUI config are absent and the managed plugin is the canonical runtime implementation.",
   "created_at": "2026-10-21T00:00:00Z",
-  "updated_at": "2026-10-26T18:01:24.145Z",
+  "updated_at": "2026-12-30T19:27:06.455Z",
   "links": [
     {
       "type": "depends_on",
@@ -41,23 +41,27 @@
   "acceptance_criteria": [
     {
       "id": "A1",
-      "text": "Remaining references to the legacy ASCII logo and tui.json are confirmed (or found absent) in tracked files.",
-      "status": "pending"
+      "text": "Confirm the remaining legacy logo and v1 CLI/TUI configuration references in the tracked tree, distinguishing historical ticket text from runtime consumers.",
+      "status": "passing",
+      "evidence": "Exact tracked-tree audit found only a dangling agent/opencode/plugins/little-mester-logo.txt symlink; its target agent/opencode/little-mester-logo.txt and agent/opencode/tui.json are absent. Runtime inventories consume only the managed plugin directory. Historical ticket text is distinguished from live consumers."
     },
     {
       "id": "A2",
-      "text": "Obsolete logo assets and tui.json are deleted.",
-      "status": "pending"
+      "text": "Delete the dangling legacy logo symlink while retaining the managed plugin and all supported OpenCode configuration.",
+      "status": "passing",
+      "evidence": "Removed the dangling symlink; tests/vm-branding.test.py now checks both path absence and non-symlink state. The canonical managed plugin and its protected install/runtime payloads remain."
     },
     {
       "id": "A3",
-      "text": "All opencode config uses inlined OPENCODE_CLI_CONFIG_CONTENT.",
-      "status": "pending"
+      "text": "The v2 CLI/TUI plugin configuration is inline in OPENCODE_CLI_CONFIG_CONTENT; no obsolete external tui.json is tracked or consumed.",
+      "status": "passing",
+      "evidence": "agent/Dockerfile uses OPENCODE_CLI_CONFIG_CONTENT for the plugin/keybind configuration; the separate OPENCODE_CONFIG is the server config. tests/exit-confirm.bats retains an absent-tui.json assertion; Bats could not run locally because bats is unavailable."
     },
     {
       "id": "A4",
-      "text": "Docs/config references are updated after removal.",
-      "status": "pending"
+      "text": "Reconcile current human-readable documentation with the managed-plugin-only source layout.",
+      "status": "passing",
+      "evidence": "docs/opencode.md now states the old v1 config and loose legacy logo assets are absent and identifies the managed plugin as canonical; the tracked dangling link was removed."
     }
   ],
   "tests": {
@@ -66,7 +70,13 @@
       "agent image build/config render check",
       "docs link check"
     ],
-    "created": [],
-    "cases": []
+    "created": [
+      "python3 -I tests/vm-branding.test.py — PASS, 4 tests; the managed plugin remains and the dangling legacy logo symlink is rejected.",
+      "Exact tracked-tree search confirms no agent/opencode/tui.json or old agent/opencode/little-mester-logo.txt target; agent/Dockerfile has the v2 inline CLI/TUI plugin configuration."
+    ],
+    "cases": [
+      "agent/opencode/plugins/little-mester-logo.txt was a tracked dangling symlink to ../little-mester-logo.txt, was not in any installer/runtime allowlist, and had no production consumer.",
+      "The canonical plugin package.json/tui.tsx remains installed by the Dockerfile and protected singleton/profile asset inventories."
+    ]
   }
 }

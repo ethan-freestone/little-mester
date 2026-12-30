@@ -112,7 +112,7 @@
     {
       "number": 20,
       "file_path": "ticket-020.json",
-      "status": "draft",
+      "status": "active",
       "area": "infra"
     },
     {
@@ -432,7 +432,13 @@
       "file_path": "ticket-073.json",
       "status": "active",
       "area": "vm-consolidation"
+    },
+    {
+      "number": 74,
+      "file_path": "ticket-074.json",
+      "status": "active",
+      "area": "vm-consolidation"
     }
   ],
-  "updated_at": "2026-12-30T18:26:48.766Z"
+  "updated_at": "2026-12-30T19:31:34.747Z"
 }
