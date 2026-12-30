@@ -153,15 +153,12 @@ SH
     bash --noprofile --norc -c 'source "$1"; dc ps' _ "$fixture/lab"
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"author=little-mester-agent"* ]]
-  [[ "$output" == *"author_email=agent@localhost"* ]]
-  [[ "$output" == *"committer=little-mester-agent"* ]]
-  [[ "$output" == *"committer_email=agent@localhost"* ]]
+  local expected
+  expected=$(printf 'author=little-mester-agent\nauthor_email=agent@localhost\ncommitter=little-mester-agent\ncommitter_email=agent@localhost')
+  [ "$output" = "$expected" ]
 }
 
 @test ".little-mester.conf is ignored local configuration, not tracked application state" {
-  if git -C "$LAB_DIR" ls-files --error-unmatch -- .little-mester.conf >/dev/null 2>&1; then
-    fail ".little-mester.conf is still tracked"
-  fi
+  ! git -C "$LAB_DIR" ls-files --error-unmatch -- .little-mester.conf >/dev/null 2>&1
   git -C "$LAB_DIR" check-ignore -q -- .little-mester.conf
 }
