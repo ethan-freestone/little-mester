@@ -3550,19 +3550,21 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                     return b"11111111-1111-4111-8111-111111111111\n"
                 if phase == "profile_subsequent_boot_network_wait_qualification":
                     self.assertEqual(current.workspace_path, workspace_b)
-                    self.assertIn("--property=InvocationID", command)
+                    self.assertIn("--json=short get-property", command)
+                    self.assertIn("org.freedesktop.systemd1.Service ExecStart", command)
                     return (
-                        b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
-                        b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
-                        b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
-                        b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
-                        b"code=exited ; status=0 }\n"
+                        b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                        b"NeedDaemonReload=no\n"
                         b"ExecMainStartTimestampMonotonic=123456\n"
                         b"ExecMainExitTimestampMonotonic=123467\n"
                         b"ExecMainStatus=0\n"
-                        b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-                        b"NeedDaemonReload=no\n"
                         b"Result=success\n"
+                        b"invocation_before=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                        b"ExecStartJson={\"type\":\"a(sasbttttuii)\","
+                        b"\"data\":[[\"/lib/systemd/systemd-networkd-wait-online\","
+                        b"[\"/lib/systemd/systemd-networkd-wait-online\","
+                        b"\"--any\",\"-o\",\"routable\"],false,1,123456,2,123467,"
+                        b"123,1,0]]}\n"
                         b"boot_id_before=22222222-2222-4222-8222-222222222222\n"
                         b"boot_id_after=22222222-2222-4222-8222-222222222222\n")
                 self.assertEqual(current.workspace_path, workspace_b)
@@ -7094,73 +7096,108 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
 
 
 class ProfileSubsequentBootNetworkWaitTests(unittest.TestCase):
+    @staticmethod
+    def _render_output(
+            records, *, signature="a(sasbttttuii)", exec_start_json=None,
+            invocation_before="a" * 32, invocation="a" * 32,
+            boot_before="22222222-2222-4222-8222-222222222222",
+            boot_after="22222222-2222-4222-8222-222222222222",
+            need_reload="no", main_status="0", result="success",
+            main_started="123456", main_finished="123467"):
+        if exec_start_json is None:
+            exec_start_json = json.dumps(
+                {"type": signature, "data": records},
+                separators=(",", ":")).encode("ascii")
+        elif isinstance(exec_start_json, str):
+            exec_start_json = exec_start_json.encode("ascii")
+        return (
+            b"InvocationID=" + invocation.encode("ascii") + b"\n"
+            + b"NeedDaemonReload=" + need_reload.encode("ascii") + b"\n"
+            + b"ExecMainStartTimestampMonotonic=" + main_started.encode("ascii") + b"\n"
+            + b"ExecMainExitTimestampMonotonic=" + main_finished.encode("ascii") + b"\n"
+            + b"ExecMainStatus=" + main_status.encode("ascii") + b"\n"
+            + b"Result=" + result.encode("ascii") + b"\n"
+            + b"invocation_before=" + invocation_before.encode("ascii") + b"\n"
+            + b"ExecStartJson=" + exec_start_json + b"\n"
+            + b"boot_id_before=" + boot_before.encode("ascii") + b"\n"
+            + b"boot_id_after=" + boot_after.encode("ascii") + b"\n")
+
     def test_requires_effective_policy_and_success_for_one_new_boot_invocation(self):
         previous_boot_id = "11111111-1111-4111-8111-111111111111"
         current_boot_id = "22222222-2222-4222-8222-222222222222"
-        output = (
-            b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
-            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
-            b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
-            b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
-            b"code=exited ; status=0 }\n"
-            b"ExecMainStartTimestampMonotonic=123456\n"
-            b"ExecMainExitTimestampMonotonic=123467\n"
-            b"ExecMainStatus=0\n"
-            b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-            b"NeedDaemonReload=no\n"
-            b"Result=success\n"
-            b"boot_id_before=" + current_boot_id.encode("ascii") + b"\n"
-            b"boot_id_after=" + current_boot_id.encode("ascii") + b"\n")
+        path = "/lib/systemd/systemd-networkd-wait-online"
+        record = [path, [path, "--any", "-o", "routable"], False,
+                  1798667921000000, 123456, 1798667921000011, 123467,
+                  123, 1, 0]
+        invocation_id = "a" * 32
+        output = self._render_output([record])
         with (mock.patch.object(PROFILE, "profile_guest_exec", return_value=output) as guest_exec,
               contextlib.redirect_stdout(io.StringIO())):
             evidence = PROFILE.qualify_profile_subsequent_boot_network_wait(
                 SimpleNamespace(name="dev"), previous_boot_id=previous_boot_id)
         self.assertEqual(evidence["boot_id_before"], current_boot_id)
         self.assertEqual(evidence["boot_id_after"], current_boot_id)
-        self.assertEqual(evidence["InvocationID"], "a" * 32)
+        self.assertEqual(evidence["InvocationID"], invocation_id)
         command = guest_exec.call_args.args[1]
-        self.assertEqual(command.count("systemctl show"), 1)
-        self.assertIn("--property=ExecMainExitTimestampMonotonic", command)
-        self.assertIn("--property=InvocationID", command)
+        self.assertEqual(command.count("systemctl show"), 2)
+        self.assertIn("--json=short get-property", command)
+        self.assertIn("org.freedesktop.systemd1.Service ExecStart", command)
+        self.assertIn(
+            PROFILE.SYSTEM_ACCEPTANCE._expected_systemd_unit_object_path(
+                "systemd-networkd-wait-online.service"), command)
+        self.assertIn("invocation_before=$(systemctl show --property=InvocationID --value",
+                      command)
         self.assertIn("--property=NeedDaemonReload", command)
+        self.assertNotIn("--property=ExecStart ", command)
         self.assertIn("boot_id_before=$(cat /proc/sys/kernel/random/boot_id)", command)
         self.assertIn('test "$boot_id_before" = "$boot_id_after"', command)
         self.assertEqual(
             guest_exec.call_args.kwargs["phase"],
             "profile_subsequent_boot_network_wait_qualification")
 
-    def test_rejects_wrong_exec_or_unsuccessful_or_stale_evidence(self):
+    def test_rejects_argv_ambiguity_wrong_exec_multiple_records_or_stale_evidence(self):
         previous_boot_id = "11111111-1111-4111-8111-111111111111"
         current_boot_id = "22222222-2222-4222-8222-222222222222"
-        good = (
-            b"ExecStart={ path=/lib/systemd/systemd-networkd-wait-online ; "
-            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable ; "
-            b"ignore_errors=no ; start_time=[Wed 2026-12-30 21:00:00 UTC] ; "
-            b"stop_time=[Wed 2026-12-30 21:00:00 UTC] ; pid=123 ; "
-            b"code=exited ; status=0 }\n"
-            b"ExecMainStartTimestampMonotonic=123456\n"
-            b"ExecMainExitTimestampMonotonic=123467\n"
-            b"ExecMainStatus=0\n"
-            b"InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-            b"NeedDaemonReload=no\nResult=success\n"
-            b"boot_id_before=" + current_boot_id.encode("ascii") + b"\n"
-            b"boot_id_after=" + current_boot_id.encode("ascii") + b"\n")
+        path = "/lib/systemd/systemd-networkd-wait-online"
+        record = [path, [path, "--any", "-o", "routable"], False,
+                  1798667921000000, 123456, 1798667921000011, 123467,
+                  123, 1, 0]
+        wrong_executable = [
+            "/bin/true", ["/bin/true", "--any", "-o", "routable"], False,
+            *record[3:],
+        ]
+        ambiguous_argv = [
+            path, [path + " --any", "-o", "routable"], False,
+            *record[3:],
+        ]
+        dns_argv = [
+            path, [path, "--any", "--dns", "-o", "routable"], False,
+            *record[3:],
+        ]
+        failed_status = [*record[:-1], 1]
+        failed_code = [*record[:-2], 2, 0]
         cases = (
-            good.replace(b"--any -o routable", b"--any --dns -o routable"),
-            good.replace(
-                b"path=/lib/systemd/systemd-networkd-wait-online ; "
-                b"argv[]=/lib/systemd/systemd-networkd-wait-online",
-                b"path=/bin/true ; argv[]=/bin/true"),
-            good.replace(b"code=exited ; status=0 }",
-                         b"code=exited ; status=1 }"),
-            good.replace(b"ExecMainStatus=0", b"ExecMainStatus=1")
-                .replace(b"Result=success", b"Result=exit-code"),
-            good.replace(b"NeedDaemonReload=no", b"NeedDaemonReload=yes"),
-            good.replace(current_boot_id.encode("ascii"),
-                         previous_boot_id.encode("ascii")),
-            good.replace(
-                b"boot_id_after=" + current_boot_id.encode("ascii"),
-                b"boot_id_after=" + previous_boot_id.encode("ascii")),
+            self._render_output([wrong_executable]),
+            self._render_output([ambiguous_argv]),
+            self._render_output([dns_argv]),
+            self._render_output([failed_status]),
+            self._render_output([failed_code]),
+            self._render_output([record, record]),
+            self._render_output([record], signature="a(sasbttuii)"),
+            self._render_output([record[:-1]]),
+            self._render_output(
+                [record], exec_start_json=b'{"type":"a(sasbttttuii)","data":['
+                b'["/lib/systemd/systemd-networkd-wait-online"]]}'),
+            self._render_output(
+                [record], exec_start_json=b'{"type":"a(sasbttttuii)",'
+                b'"type":"a(sasbttttuii)","data":[]}'),
+            self._render_output([record], need_reload="yes"),
+            self._render_output([record], main_status="1", result="exit-code"),
+            self._render_output([record], invocation_before="b" * 32),
+            self._render_output(
+                [record], boot_before=previous_boot_id, boot_after=previous_boot_id),
+            self._render_output([record], boot_after=previous_boot_id),
+            self._render_output([record], main_started="123455"),
         )
         for output in cases:
             with self.subTest(output=output), \

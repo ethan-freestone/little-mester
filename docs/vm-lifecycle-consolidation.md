@@ -105,10 +105,14 @@ unit's `ExecStart`.
 Child 3 therefore restores `defer: true`. First boot retains the existing
 DNS-required wait; the drop-in is written at cloud-final and takes effect on a
 later guest boot. The hosted profile lane checks that later boot only, after a
-controlled stop/up: it requires a changed guest boot ID and reads the unit's
-effective `ExecStart`, invocation ID, reload state, start/exit timestamps, and
-result in one `systemctl show` response. It does not label this as first-boot
-qualification.
+controlled stop/up. It brackets the probe with the guest boot ID and requires
+one stable ID different from the initial boot. It reads the typed D-Bus
+`ExecStart` property (`a(sasbttttuii)`) and requires exactly one record with
+the exact wait-online executable and argv elements, `CLD_EXITED`/status zero,
+and positive ordered monotonic timestamps. The record's timestamps must match
+the unit's main-process timestamps; `InvocationID` must remain stable around
+the property read, and `systemctl show` must report no pending reload and a
+successful result. It does not label this as first-boot qualification.
 
 Existing image preparation downloads and verifies the pinned cloud image,
 then converts it or creates a qcow2 overlay; it has no pre-boot filesystem

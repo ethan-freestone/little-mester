@@ -1967,12 +1967,17 @@ def qualify_profile_subsequent_boot_network_wait(
         previous_boot_id) is not None,
         "previous profile guest boot identity is malformed")
     unit = "systemd-networkd-wait-online.service"
+    unit_path = SYSTEM_ACCEPTANCE._expected_systemd_unit_object_path(unit)
     command = (
         "set -eu; "
         "boot_id_before=$(cat /proc/sys/kernel/random/boot_id); "
         f"unit={shlex.quote(unit)}; "
+        "invocation_before=$(systemctl show --property=InvocationID --value \"$unit\"); "
+        "exec_start_json=$(/usr/bin/busctl --system --json=short get-property "
+        "org.freedesktop.systemd1 "
+        f"{shlex.quote(unit_path)} "
+        "org.freedesktop.systemd1.Service ExecStart); "
         "systemctl show --no-pager "
-        "--property=ExecStart "
         "--property=ExecMainStartTimestampMonotonic "
         "--property=ExecMainExitTimestampMonotonic "
         "--property=ExecMainStatus "
@@ -1981,6 +1986,8 @@ def qualify_profile_subsequent_boot_network_wait(
         "--property=Result \"$unit\"; "
         "boot_id_after=$(cat /proc/sys/kernel/random/boot_id); "
         "test \"$boot_id_before\" = \"$boot_id_after\"; "
+        "printf 'invocation_before=%s\\n' \"$invocation_before\"; "
+        "printf 'ExecStartJson=%s\\n' \"$exec_start_json\"; "
         "printf 'boot_id_before=%s\\n' \"$boot_id_before\"; "
         "printf 'boot_id_after=%s\\n' \"$boot_id_after\"")
     result = profile_guest_exec(
@@ -1992,25 +1999,28 @@ def qualify_profile_subsequent_boot_network_wait(
                 "guest returned malformed subsequent-boot network wait evidence")
         values[key] = value
     required = {
-        "ExecStart", "ExecMainStartTimestampMonotonic",
+        "ExecStartJson", "ExecMainStartTimestampMonotonic",
         "ExecMainExitTimestampMonotonic", "ExecMainStatus",
-        "InvocationID", "NeedDaemonReload", "Result",
+        "InvocationID", "NeedDaemonReload", "Result", "invocation_before",
         "boot_id_before", "boot_id_after",
     }
     require(set(values) == required,
             "guest omitted subsequent-boot network wait invocation evidence")
-    require(_profile_network_wait_exec_start_completed(values["ExecStart"]),
-            "subsequent boot did not execute the exact routable-only wait command successfully")
+    invocation_times = _parse_profile_network_wait_exec_start_json(values["ExecStartJson"])
+    require(invocation_times is not None,
+            "subsequent boot did not execute exactly one successful routable-only wait command")
+    start_monotonic, exit_monotonic = invocation_times
     started = values["ExecMainStartTimestampMonotonic"]
     finished = values["ExecMainExitTimestampMonotonic"]
-    require(started.isdecimal() and int(started) > 0
-            and finished.isdecimal() and int(finished) >= int(started)
+    require(started.isdecimal() and int(started) == start_monotonic
+            and finished.isdecimal() and int(finished) == exit_monotonic
             and values["ExecMainStatus"] == "0" and values["Result"] == "success",
-            "subsequent-boot network wait did not complete successfully")
+            "subsequent-boot wait invocation timestamps or main-process status disagree")
     require(re.fullmatch(r"[a-f0-9]{32}", values["InvocationID"]) is not None
             and values["InvocationID"] != "0" * 32
+            and values["InvocationID"] == values["invocation_before"]
             and values["NeedDaemonReload"] == "no",
-            "network wait configuration is stale or invocation identity is unavailable")
+            "network wait configuration is stale or invocation changed during the probe")
     boot_pattern = (r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-"
                     r"[a-f0-9]{4}-[a-f0-9]{12}")
     require(re.fullmatch(boot_pattern, values["boot_id_before"]) is not None
@@ -2024,16 +2034,53 @@ def qualify_profile_subsequent_boot_network_wait(
     return values
 
 
-def _profile_network_wait_exec_start_completed(value: str) -> bool:
-    """Require the exact configured wait command and success in its ExecStart record."""
-    pattern = (
-        r"\{\s*path=/lib/systemd/systemd-networkd-wait-online\s*;\s*"
-        r"argv\[\]=/lib/systemd/systemd-networkd-wait-online --any -o routable\s*;\s*"
-        r"ignore_errors=no\s*;\s*"
-        r"start_time=\[[^\]\r\n]*\]\s*;\s*"
-        r"stop_time=\[[^\]\r\n]*\]\s*;\s*"
-        r"pid=[0-9]+\s*;\s*code=exited\s*;\s*status=0\s*\}")
-    return re.fullmatch(pattern, value) is not None
+def _parse_profile_network_wait_exec_start_json(value: str) -> tuple[int, int] | None:
+    """Parse one typed systemd ExecStart record and preserve argv boundaries."""
+    try:
+        if not isinstance(value, str) or len(value) > 8192:
+            raise ValueError
+        if len(value.encode("utf-8", "strict")) > 8192:
+            raise ValueError
+
+        def unique_object(pairs):
+            result = {}
+            for key, item in pairs:
+                if key in result:
+                    raise ValueError
+                result[key] = item
+            return result
+
+        def reject_constant(_value):
+            raise ValueError
+
+        document = json.loads(value, object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+        if (not isinstance(document, dict) or set(document) != {"type", "data"}
+                or document["type"] != "a(sasbttttuii)"
+                or not isinstance(document["data"], list)
+                or len(document["data"]) != 1):
+            raise ValueError
+        record = document["data"][0]
+        if not isinstance(record, list) or len(record) != 10:
+            raise ValueError
+        (path, argv, ignore_errors, _start_realtime, start_monotonic,
+         _exit_realtime, exit_monotonic, pid, code, status) = record
+        if (path != "/lib/systemd/systemd-networkd-wait-online"
+                or argv != [path, "--any", "-o", "routable"]
+                or type(ignore_errors) is not bool or ignore_errors
+                or any(type(item) is not int for item in (
+                    _start_realtime, start_monotonic, _exit_realtime,
+                    exit_monotonic, pid, code, status))
+                or any(not 0 <= item < 2**64 for item in (
+                    _start_realtime, start_monotonic, _exit_realtime, exit_monotonic))
+                or not 0 < pid < 2**32
+                or not -(2**31) <= code < 2**31 or not -(2**31) <= status < 2**31
+                or code != 1 or status != 0
+                or start_monotonic <= 0 or exit_monotonic < start_monotonic):
+            raise ValueError
+        return start_monotonic, exit_monotonic
+    except (ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+        return None
 
 
 def _profile_guest_timeout_identity_output(instance) -> bytes:
