@@ -3746,7 +3746,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         network_wait = files[bootstrap.NETWORKD_WAIT_ONLINE_DROPIN]
         self.assertEqual((network_wait["owner"], network_wait["permissions"]),
                          ("root:root", "0644"))
-        self.assertIs(network_wait.get("defer"), True)
+        self.assertNotIn("defer", network_wait)
         self.assertEqual(network_wait["content"],
                          "[Service]\nExecStart=\n"
                          "ExecStart=/lib/systemd/systemd-networkd-wait-online "
@@ -4295,8 +4295,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 time.sleep(0.01)
             try:
                 with mock.patch.object(vm, "QMP_SOCKET_PATH", path), \
-                     mock.patch.object(vm, "QMP_RUNTIME", path.parent), \
-                     mock.patch.object(vm, "_validate_runtime_directory"):
+                     mock.patch.object(vm, "QMP_RUNTIME", path.parent):
                     vm.qmp_powerdown_and_wait(process.pid, timeout_seconds=3)
                 self.assertEqual(process.wait(timeout=2), 0)
                 self.assertEqual(transcript.read_text().splitlines(), [
@@ -4306,9 +4305,45 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                     process.kill()
                     process.wait()
 
+    def test_qmp_rejects_a_live_socket_from_the_wrong_process(self):
+        with tempfile.TemporaryDirectory(prefix="lm-qmp-peer-") as directory:
+            path = pathlib.Path(directory) / "qmp.sock"
+            server = textwrap.dedent("""
+                import os, socket, sys
+                path = sys.argv[1]
+                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                server.bind(path); os.chmod(path, 0o600); server.listen(1)
+                connection, _ = server.accept()
+                try:
+                    connection.sendall(b'{"QMP":{"version":{},"capabilities":[]}}\\r\\n')
+                    connection.recv(1)
+                except OSError:
+                    pass
+                connection.close(); server.close()
+            """)
+            process = subprocess.Popen(
+                ["/usr/bin/python3", "-c", server, str(path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not path.exists():
+                time.sleep(0.01)
+            try:
+                with self.assertRaisesRegex(
+                        vm.Refused, "QMP peer differs from the exact QEMU PID"):
+                    vm.qmp_query_status(
+                        os.getpid(), qmp_runtime=path.parent, qmp_socket_path=path,
+                        service_uid=os.getuid())
+                self.assertEqual(process.wait(timeout=2), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+
     def test_qmp_timeout_is_reported_for_systemd_cgroup_fallback(self):
-        source = (ROOT / "lib/vm/system-vm.py").read_text()
-        self.assertIn("QEMU did not exit after bounded QMP system_powerdown; systemd KILL fallback required", source)
+        policy_source = (ROOT / "lib/vm/vm-instance.py").read_text()
+        self.assertIn("systemd KILL fallback required", policy_source)
+        self.assertIn("INSTANCE_POLICY.qmp_powerdown_and_wait",
+                      (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn("TimeoutStopSec=25s", (ROOT / "systemd/little-mester-vm.service").read_text())
 
     def test_qmp_powerdown_timeout_returns_failure_for_systemd_fallback(self):
@@ -4333,8 +4368,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 time.sleep(0.01)
             try:
                 with mock.patch.object(vm, "QMP_SOCKET_PATH", path), \
-                     mock.patch.object(vm, "QMP_RUNTIME", path.parent), \
-                     mock.patch.object(vm, "_validate_runtime_directory"):
+                     mock.patch.object(vm, "QMP_RUNTIME", path.parent):
                     with self.assertRaisesRegex(vm.Refused, "systemd KILL fallback required"):
                         vm.qmp_powerdown_and_wait(process.pid, timeout_seconds=0.2)
             finally:

@@ -986,6 +986,10 @@ from this singleton gate; it must remain usable concurrently with profiles. The
 guard does not alter that VM's code, unit, runtime or state and does not add a
 resource cap to it.
 
+The Phase 1 canonical-lifecycle decision, shared module boundaries, regression
+gates and Child 4 state/cutover boundary are recorded in
+[`vm-lifecycle-consolidation.md`](vm-lifecycle-consolidation.md).
+
 The signed common control artifact installs the same minimal, manifest-owned guard in
 drop-in directories for the fixed singleton's VM, proxy, workspace and metrics
 units. Guarding each is necessary because systemd starts the main unit's required

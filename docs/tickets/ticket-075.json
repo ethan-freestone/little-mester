@@ -1,0 +1,79 @@
+{
+  "id": 75,
+  "file_path": "/workspace/docs/tickets/ticket-075.json",
+  "number": 75,
+  "area": "vm-consolidation",
+  "type": "improvement",
+  "status": "active",
+  "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
+  "objective": "Establish named profiles as the canonical persistent-VM lifecycle where behavior and security parity are demonstrated; consolidate real shared implementation paths, close the measured first-boot network-readiness delay, and preserve old state/routes until Child 4 owner migration and cutover.",
+  "created_at": "2026-12-30T20:30:11.130Z",
+  "updated_at": "2026-12-30T21:07:44.955Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Obtain exact-base independent Sol design review for parent, fixed singleton and named-profile lifecycles; record canonical ownership, retained shared primitives, retirement candidates and Child 4 state/cutover boundary.",
+      "status": "passing",
+      "evidence": "Sol reviewed exact base 88afc00962920ebbaae17f958679e89d77a7ab6b: PASS WITH CONCERNS. Recommendation is named profiles as canonical; no dispatch flip is safe before Child 4 because disks, identities and workspace contracts differ. Parent M2 parity and installed-runtime provenance need explicit handling. No owner state was inspected or operated."
+    },
+    {
+      "id": "A2",
+      "text": "Map qualified behaviors and existing tests for all three lifecycle paths, identify uncovered parity requirements, and preserve meaningful security, persistence, isolation, recovery and lifecycle assertions before replacing or removing code.",
+      "status": "passing",
+      "evidence": "Exact-source caller/owner and behavior-to-test mapping is recorded in docs/vm-lifecycle-consolidation.md for parent, fixed singleton and named profiles across startup/readiness, stop/recovery, SSH/auth/TUI/acceptance, workspace/metrics/isolation, and runtime pins/transactions. Existing coverage is distinguished from public-route and state-persistence parity still required before any Child 4 reroute. No lifecycle route or test family was retired."
+    },
+    {
+      "id": "A3",
+      "text": "Consolidate duplicated production implementation at reviewed trust boundaries and retire only obsolete paths whose supported behavior has an equivalent tested canonical path; keep parent and fixed routes safe until Child 4 cutover.",
+      "status": "passing",
+      "evidence": "Consolidated duplicate identity-bound QMP framing, exact peer/PID checks, bounded shutdown and allowlisted status projection into the existing vm-instance.py policy. Fixed and named-profile service hooks delegate through their existing trust boundaries; parent journal/process-identity recovery remains separate. Focused QMP and shared-policy regressions pass; no parent/fixed lifecycle route was removed. Exact-base production source inventory is 54,646 to 54,492 lines (-154 net), including 373 route-specific QMP lines removed and 189 shared-policy lines added, plus the small network-seed edit."
+    },
+    {
+      "id": "A4",
+      "text": "Address first-boot DNS readiness through supported provisioning/network configuration; prove effective guest wait-online behavior and preserve strict cloud-init, SSH, proxy, restricted-egress and readiness gates.",
+      "status": "in-progress",
+      "evidence": "The routable-only drop-in is generated in ordinary cloud-init write_files (network stage), not deferred to cloud-final. Local seed assertion and hosted-check unit tests pass. The hosted profile lane now checks effective ExecStart contains --any -o routable and no --dns, with a nonzero first-boot start timestamp and successful exit. Disposable hosted execution and post-change fresh/warm timing remain pending owner-published exact-SHA qualification."
+    },
+    {
+      "id": "A5",
+      "text": "Run meaningful local regressions and applicable exact-source hosted qualification, report measured fresh/warm timing and before/after production/test/docs/config deltas against ticket #73 and Run #482 without weakening gates.",
+      "status": "in-progress",
+      "evidence": "At exact base 88afc00962920ebbaae17f958679e89d77a7ab6b, same-rule inventory is product source 54,646 to 54,492 (-154), tests 91,018 to 91,120 (+102), non-ticket human docs 11,387 to 11,513 (+126), workflows 574 to 574, other config 19,682 to 19,682; ticket/audit records are counted separately. Run #482 baseline was 17m23s overall, 17m17s profile, 7m31s fixed-VM job. No post-change hosted timing exists and the 5-10 minute routine-CI goal is not achieved or claimed. Focused QMP/network tests, warning-as-error compilation and diff checks pass. Broad local suites are not green: profile-control 351 tests had 1 failure/2 errors/6 skips from mount/runtime-root environment checks and a cascading collision expectation; systemd 189 had 4 failures/2 skips (missing OpenSSH/sudo and umask-sensitive mode assertion); profile diagnostics 172 had 3 failures/1 skip (journal/observer fixture assertions and unavailable local OpenSSH). No relevant changed QMP/network regression failed."
+    },
+    {
+      "id": "A6",
+      "text": "Keep owner-state migration/cutover in Child 4; do not inspect, migrate, reset, reprovision, retire or switch any existing owner VM or workspace during Child 3.",
+      "status": "passing",
+      "evidence": "Sol assigned parent/fixed-state disposition and any data transfer to Child 4. No owner VM/state or credential stores were inspected or operated during design review."
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Complete exact source-to-consumer and qualified-behavior-to-regression map for parent, fixed singleton and named profiles.",
+      "Add parity tests before replacing lifecycle implementations; include no-op/idempotent paths, expected disk identity, start/stop and restart persistence, ambiguity/refusal, workspace identity, runtime pinning and cross-profile/system isolation.",
+      "Test exact generated network config and effective first-boot wait-online ordering on a disposable guest; keep direct-egress negative probes and strict readiness.",
+      "Run all applicable local suites and owner-published exact-SHA hosted KVM qualification; do not skip or weaken existing gates."
+    ],
+    "created": [
+      "Sol exact-base design review at 88afc00962920ebbaae17f958679e89d77a7ab6b — PASS WITH CONCERNS; named profiles recommended as canonical, but no unsafe dispatch flip before Child 4 cutover.",
+      "Read-only baseline inventory: 4,754 lines in parent-launcher.py, parent-state.py, parent-supervisor.py and parent-gate.py; these are a gross investigation surface, not a deletion target.",
+      "Ticket #73 records the 120.164s DNS-required wait, 0.011s routable-only diagnostic, and pre-correction fresh/repeated profile-start timings. Existing defer:true is late and does not address first boot.",
+      "Exact-base behavior/caller/test map and explicit Child 4 route/state gates: docs/vm-lifecycle-consolidation.md.",
+      "Focused current-source regressions: vm-instance 6/6; fixed QMP 4 pass/1 skip; profile QMP 3/3; first-boot seed 1/1; effective-wait diagnostics 2/2; warning-as-error py_compile and git diff --check pass.",
+      "Complete changed-suite attempts recorded without suppressing failures: vm-profile-control 351 tests (1 failure, 2 errors, 6 skips); vm-systemd 189 tests (4 failures, 2 skips); ci-kvm-profile-diagnostics 172 tests (3 failures, 1 skip)."
+    ],
+    "cases": [
+      "No persistent VM, owner workspace, or credential store was inspected or operated; no migration or cutover is authorized.",
+      "Preserve exact-SHA runtime inventories and historical pinned runtime verification; new-runtime pruning must not invalidate supported old profiles.",
+      "Source/test/docs/config delta measured against exact base and ticket #74 Run #482 figures; no new hosted timing or owner-state operation."
+    ]
+  },
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-30T21:07:44.953Z",
+      "author": "cli",
+      "body": "Child 3 local implementation and evidence update; hosted exact-candidate qualification/timing and final independent review remain open. No push, merge, migration, or cutover."
+    }
+  ]
+}

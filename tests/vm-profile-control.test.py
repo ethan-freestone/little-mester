@@ -2810,43 +2810,49 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             qmp_socket=pathlib.Path("/run/profile/vm/qmp.sock"))
         mapping = {"accounts": {"vm": {"uid": service_uid, "gid": 411}}}
         user = SimpleNamespace(pw_uid=service_uid, pw_gid=411)
+        policy = SimpleNamespace(
+            InvalidInstance=ValueError,
+            qmp_powerdown_and_wait=mock.Mock(),
+            qmp_query_status=mock.Mock())
+        core = SimpleNamespace(_instance_policy=mock.Mock(return_value=policy))
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
               mock.patch.object(CONTROL, "_load_profile",
-                                return_value=(None, mapping, instance)) as load_profile,
+                                return_value=(core, mapping, instance)) as load_profile,
               mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
               mock.patch.object(CONTROL, "_verify_unit_bytes"),
               mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
               mock.patch.object(CONTROL, "_drop_privileges") as drop,
               mock.patch.object(CONTROL, "_system_vm",
-                                side_effect=AssertionError("QMP imported candidate system-vm")),
-              mock.patch.object(CONTROL, "_fixed_profile_qmp_powerdown_and_wait") as stop):
+                                side_effect=AssertionError("QMP imported candidate system-vm"))):
             CONTROL._service_qmp_stop("dev", "123")
         load_profile.assert_called_once_with("dev", verify_runtime=False)
         drop.assert_called_once_with(user, [])
-        stop.assert_called_once_with(
+        core._instance_policy.assert_called_once_with()
+        policy.qmp_powerdown_and_wait.assert_called_once_with(
             123, timeout_seconds=CONTROL.QMP_STOP_SECONDS,
             qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
             service_uid=service_uid, service_gid=411)
 
+        core._instance_policy.reset_mock()
         output = io.StringIO()
         observation = {"status": "running", "running": True, "singlestep": False}
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
               mock.patch.object(CONTROL, "_load_profile",
-                                return_value=(None, mapping, instance)),
+                                return_value=(core, mapping, instance)),
               mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
               mock.patch.object(CONTROL, "_verify_unit_bytes"),
               mock.patch.object(CONTROL, "_system_vm",
                                 side_effect=AssertionError("QMP status imported runtime")),
-              mock.patch.object(CONTROL, "_fixed_profile_qmp_query_status",
-                                return_value=observation) as query,
               contextlib.redirect_stdout(output)):
+            policy.qmp_query_status.return_value = observation
             CONTROL._service_qmp_status("dev", "123")
-        query.assert_called_once_with(
+        core._instance_policy.assert_called_once_with()
+        policy.qmp_query_status.assert_called_once_with(
             123, qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
             service_uid=service_uid, service_gid=411, timeout_seconds=2.0)
         self.assertEqual(json.loads(output.getvalue().split("=", 1)[1]), observation)
 
-    def test_fixed_qmp_protocol_binds_to_peer_pid_and_returns_only_status_fields(self):
+    def test_shared_qmp_protocol_binds_to_peer_pid_and_returns_only_status_fields(self):
         server_source = r"""
 import os, socket, sys
 path, operation, transcript = sys.argv[1:]
@@ -2865,7 +2871,8 @@ with open(transcript, 'w') as output:
         if b'qmp_capabilities' in line:
             response = b'{"return":{}}\r\n'
         elif operation == 'query':
-            response = b'{"return":{"status":"running","running":true,"singlestep":false}}\r\n'
+            response = (b'{"return":{"status":"running","running":true,'
+                        b'"singlestep":false,"unexpected":"must-not-expose"}}\r\n')
         else:
             response = b'{"return":{}}\r\n'
         connection.sendall(response)
@@ -2889,12 +2896,12 @@ server.close()
                 try:
                     self.assertTrue(socket_path.exists(), "fixed QMP fixture did not listen")
                     if operation == "query":
-                        self.assertEqual(CONTROL._fixed_profile_qmp_query_status(
+                        self.assertEqual(SYSTEM_VM.qmp_query_status(
                             process.pid, qmp_runtime=root, qmp_socket_path=socket_path,
                             service_uid=os.getuid()),
                             {"status": "running", "running": True, "singlestep": False})
                     else:
-                        CONTROL._fixed_profile_qmp_powerdown_and_wait(
+                        SYSTEM_VM.qmp_powerdown_and_wait(
                             process.pid, timeout_seconds=3, qmp_runtime=root,
                             qmp_socket_path=socket_path, service_uid=os.getuid())
                     self.assertEqual(process.wait(timeout=2), 0)

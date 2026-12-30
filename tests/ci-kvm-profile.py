@@ -1959,6 +1959,36 @@ def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
     return result
 
 
+def qualify_profile_first_boot_network_wait(instance) -> bytes:
+    """Prove the fresh seed's routable-only wait was loaded and completed."""
+    unit = "systemd-networkd-wait-online.service"
+    command = (
+        "set -eu; "
+        f"unit={shlex.quote(unit)}; "
+        "printf 'exec='; systemctl show --property=ExecStart --value \"$unit\"; "
+        "printf 'started='; "
+        "systemctl show --property=ExecMainStartTimestampMonotonic --value \"$unit\"; "
+        "printf 'status='; systemctl show --property=ExecMainStatus --value \"$unit\"")
+    result = profile_guest_exec(
+        instance, command, phase="profile_first_boot_network_wait_qualification", timeout=30)
+    values = {}
+    for line in result.decode("utf-8", errors="strict").splitlines():
+        key, separator, value = line.partition("=")
+        require(separator and key not in values,
+                "guest returned malformed network wait-online evidence")
+        values[key] = value
+    require(set(values) == {"exec", "started", "status"},
+            "guest omitted network wait-online execution evidence")
+    require("--any -o routable" in values["exec"] and "--dns" not in values["exec"],
+            "fresh guest did not load the routable-only network wait before first readiness")
+    require(values["started"].isdecimal() and int(values["started"]) > 0
+            and values["status"] == "0",
+            "fresh guest network wait-online did not complete successfully")
+    print("profile_first_boot_network_wait=PASS loaded_before_readiness=true "
+          "routable_only=true dns_wait=false", flush=True)
+    return result
+
+
 def _profile_guest_timeout_identity_output(instance) -> bytes:
     command = (
         "set -eu; printf 'resolved_path='; readlink -f -- /usr/bin/timeout; "
@@ -8887,6 +8917,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                  stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
                  capture_diagnostics=True,
                  progress=_profile_startup_progress(instance))
+        qualify_profile_first_boot_network_wait(instance)
         public_verify_timer = STAGE_REPORTING.StageTimer()
         with profile_acceptance_stage("public_profile_verify"):
             run([str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"],

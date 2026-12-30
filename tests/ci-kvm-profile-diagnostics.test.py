@@ -7065,5 +7065,35 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             self.assertEqual(snapshot["phase"], "profile_guest_metrics_identity")
 
 
+class ProfileFirstBootNetworkWaitTests(unittest.TestCase):
+    def test_requires_effective_routable_only_wait_to_have_completed(self):
+        output = (
+            b"exec={ path=/lib/systemd/systemd-networkd-wait-online ; "
+            b"argv[]=/lib/systemd/systemd-networkd-wait-online --any -o routable }\n"
+            b"started=123456\nstatus=0\n")
+        with (mock.patch.object(PROFILE, "profile_guest_exec", return_value=output) as guest_exec,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(
+                PROFILE.qualify_profile_first_boot_network_wait(SimpleNamespace(name="dev")),
+                output)
+        command = guest_exec.call_args.args[1]
+        self.assertEqual(command.count("systemd-networkd-wait-online"), 1)
+        self.assertEqual(command.count("systemctl show"), 3)
+        self.assertEqual(
+            guest_exec.call_args.kwargs["phase"],
+            "profile_first_boot_network_wait_qualification")
+
+    def test_rejects_dns_wait_or_unsuccessful_first_boot_wait(self):
+        for output in (
+                b"exec=/lib/systemd/systemd-networkd-wait-online --dns\nstarted=123\nstatus=0\n",
+                b"exec=/lib/systemd/systemd-networkd-wait-online --any -o routable\n"
+                b"started=123\nstatus=1\n"):
+            with self.subTest(output=output), \
+                    mock.patch.object(PROFILE, "profile_guest_exec", return_value=output), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(RuntimeError):
+                PROFILE.qualify_profile_first_boot_network_wait(SimpleNamespace(name="dev"))
+
+
 if __name__ == "__main__":
     unittest.main()

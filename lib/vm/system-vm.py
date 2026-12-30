@@ -29,7 +29,6 @@ import shlex
 import shutil
 import socket
 import stat
-import struct
 import signal
 import subprocess
 import sys
@@ -770,144 +769,22 @@ def read_proxy_port(port: int | None = None) -> int:
     return port
 
 
-def _recv_qmp_line(client: socket.socket, deadline: float, buffer: bytearray) -> dict:
-    while b"\n" not in buffer:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Refused("QMP exchange exceeded its bounded deadline")
-        client.settimeout(remaining)
-        chunk = client.recv(min(4096, 65536 - len(buffer)))
-        if not chunk:
-            raise Refused("QMP peer closed before completing its response")
-        buffer.extend(chunk)
-        if len(buffer) > 65536:
-            raise Refused("QMP response exceeded its fixed size bound")
-    line, _, remainder = buffer.partition(b"\n")
-    buffer[:] = remainder
-    try:
-        value = json.loads(line)
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise Refused("QMP peer returned malformed JSON") from error
-    if not isinstance(value, dict):
-        raise Refused("QMP peer returned an invalid message")
-    return value
-
-
-def _open_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
-                   qmp_socket_path: pathlib.Path, service_uid: int,
-                   deadline: float, pidfd: int, service_gid: int | None = None):
-    _check_qmp_pidfd(pidfd)
-    _validate_runtime_directory(qmp_runtime, service_uid=service_uid)
-    if qmp_socket_path != qmp_runtime / "qmp.sock":
-        raise Refused("QMP socket is outside its fixed private runtime directory")
-    if service_gid is None:
-        try:
-            service_gid = pwd.getpwuid(service_uid).pw_gid
-        except KeyError as error:
-            raise Refused("QMP service group is unavailable") from error
-    _validate_qmp_socket_metadata(
-        qmp_socket_path, service_uid=service_uid, service_gid=service_gid)
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        client.settimeout(min(2.0, max(0.1, deadline - time.monotonic())))
-        client.connect(str(qmp_socket_path))
-        peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if peer[0] != pid or peer[1] != service_uid:
-            raise Refused("QMP peer differs from the exact QEMU PID and service identity")
-        _check_qmp_pidfd(pidfd)
-        buffer = bytearray()
-        if not isinstance(_recv_qmp_line(client, deadline, buffer).get("QMP"), dict):
-            raise Refused("QMP peer did not send its protocol greeting")
-        client.settimeout(max(0.1, deadline - time.monotonic()))
-        client.sendall((json.dumps({"execute": "qmp_capabilities"}, separators=(",", ":"))
-                        + "\r\n").encode())
-        while True:
-            response = _recv_qmp_line(client, deadline, buffer)
-            if "event" in response:
-                continue
-            if "error" in response or not isinstance(response.get("return"), dict):
-                raise Refused("QMP rejected its fixed capability negotiation")
-            break
-        return client, pidfd, buffer
-    except (OSError, TimeoutError):
-        client.close()
-        raise Refused("identity-bound QMP connection could not be completed")
-    except BaseException:
-        client.close()
-        raise
-
-
-def _check_qmp_pidfd(pidfd: int) -> None:
-    poller = select.poll()
-    poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    if poller.poll(0):
-        raise Refused("QEMU MainPID exited during identity-bound QMP operation")
-
-
-def _validate_qmp_socket_metadata(path: pathlib.Path, *, service_uid: int,
-                                  service_gid: int):
-    """Use the shared instance policy for live QMP socket metadata."""
-    try:
-        return INSTANCE_POLICY.validate_qmp_socket(
-            path, uid=service_uid, gid=service_gid)
-    except INSTANCE_POLICY.InvalidInstance as error:
-        raise Refused(str(error)) from error
-
-
 def qmp_powerdown_and_wait(pid: int, *, timeout_seconds: float = QMP_STOP_TIMEOUT,
                            qmp_runtime: pathlib.Path | None = None,
                            qmp_socket_path: pathlib.Path | None = None,
                            service_uid: int | None = None,
                            service_gid: int | None = None) -> None:
-    """Send identity-bound QMP powerdown and wait for actual QEMU process exit."""
-    if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 20:
-        raise Refused("invalid fixed QMP stop request")
+    """Keep the fixed lifecycle API while delegating QMP policy to vm-instance."""
     qmp_runtime = QMP_RUNTIME if qmp_runtime is None else pathlib.Path(qmp_runtime)
     qmp_socket_path = QMP_SOCKET_PATH if qmp_socket_path is None else pathlib.Path(qmp_socket_path)
     service_uid = os.geteuid() if service_uid is None else service_uid
-    if service_gid is None:
-        try:
-            service_gid = pwd.getpwuid(service_uid).pw_gid
-        except KeyError as error:
-            raise Refused("QMP service group is unavailable") from error
     try:
-        pidfd = os.pidfd_open(pid, 0)
-    except OSError as error:
-        # systemd can race ExecStop after QEMU has already exited.
-        if error.errno == errno.ESRCH:
-            return
-        raise Refused("could not bind shutdown to the systemd MainPID") from error
-    deadline = time.monotonic() + timeout_seconds
-    client = None
-    try:
-        client, pidfd, buffer = _open_qmp_peer(
-            pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
-            service_uid=service_uid, service_gid=service_gid,
-            deadline=deadline, pidfd=pidfd)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Refused("QMP exchange exceeded its bounded deadline")
-        client.settimeout(remaining)
-        client.sendall((json.dumps({"execute": "system_powerdown"}, separators=(",", ":"))
-                        + "\r\n").encode())
-        while True:
-            response = _recv_qmp_line(client, deadline, buffer)
-            if "event" in response:
-                continue
-            if "error" in response or not isinstance(response.get("return"), dict):
-                raise Refused("QMP rejected fixed graceful-shutdown command")
-            break
-        poller = select.poll()
-        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        if not poller.poll(remaining_ms):
-            raise Refused("QEMU did not exit after bounded QMP system_powerdown; systemd KILL fallback required")
-    except (OSError, TimeoutError) as error:
-        raise Refused("could not complete identity-bound bounded QMP shutdown") from error
-    finally:
-        if client is not None:
-            client.close()
-        os.close(pidfd)
+        INSTANCE_POLICY.qmp_powerdown_and_wait(
+            pid, timeout_seconds=timeout_seconds, qmp_runtime=qmp_runtime,
+            qmp_socket_path=qmp_socket_path, service_uid=service_uid,
+            service_gid=service_gid)
+    except INSTANCE_POLICY.InvalidInstance as error:
+        raise Refused(str(error)) from error
 
 
 def qmp_query_status(pid: int, *, qmp_runtime: pathlib.Path | None = None,
@@ -916,50 +793,16 @@ def qmp_query_status(pid: int, *, qmp_runtime: pathlib.Path | None = None,
                      service_gid: int | None = None,
                      timeout_seconds: float = 2.0) -> dict[str, bool | str]:
     """Return only allowlisted QMP status fields from the identity-pinned peer."""
-    if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 5:
-        raise Refused("invalid bounded QMP observation request")
     qmp_runtime = QMP_RUNTIME if qmp_runtime is None else pathlib.Path(qmp_runtime)
     qmp_socket_path = QMP_SOCKET_PATH if qmp_socket_path is None else pathlib.Path(qmp_socket_path)
     service_uid = os.geteuid() if service_uid is None else service_uid
-    if service_gid is None:
-        try:
-            service_gid = pwd.getpwuid(service_uid).pw_gid
-        except KeyError as error:
-            raise Refused("QMP service group is unavailable") from error
-    deadline = time.monotonic() + timeout_seconds
     try:
-        pidfd = os.pidfd_open(pid, 0)
-    except OSError as error:
-        raise Refused("could not bind QMP observation to the exact QEMU PID") from error
-    try:
-        client, pidfd, buffer = _open_qmp_peer(
+        return INSTANCE_POLICY.qmp_query_status(
             pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
             service_uid=service_uid, service_gid=service_gid,
-            deadline=deadline, pidfd=pidfd)
-    except BaseException:
-        os.close(pidfd)
-        raise
-    try:
-        client.settimeout(max(0.1, deadline - time.monotonic()))
-        client.sendall((json.dumps({"execute": "query-status"}, separators=(",", ":"))
-                        + "\r\n").encode())
-        while True:
-            response = _recv_qmp_line(client, deadline, buffer)
-            if "event" in response:
-                continue
-            result = response.get("return")
-            if "error" in response or not isinstance(result, dict):
-                raise Refused("QMP status observation was rejected")
-            status = result.get("status")
-            running = result.get("running")
-            single_step = result.get("singlestep")
-            if (not isinstance(status, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", status)
-                    or type(running) is not bool or type(single_step) is not bool):
-                raise Refused("QMP status observation has an invalid fixed schema")
-            return {"status": status, "running": running, "singlestep": single_step}
-    finally:
-        client.close()
-        os.close(pidfd)
+            timeout_seconds=timeout_seconds)
+    except INSTANCE_POLICY.InvalidInstance as error:
+        raise Refused(str(error)) from error
 
 
 def _proxy_ready() -> None:
