@@ -4083,10 +4083,11 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
         if state["LoadState"] != "loaded":
             raise Refused("workspace assignment requires known loaded consumer units")
         previous_cgroups[unit] = state["ControlGroup"]
-    with _system_vm_lease(instance, mapping) as lifecycle:
+    with _system_vm_lease(instance, mapping):
+        policy = core._instance_policy()
         try:
-            returncode = lifecycle.stop_systemd_units(units)
-        except lifecycle.Refused as error:
+            returncode = policy.stop_active_instance_services(instance)
+        except policy.InvalidInstance as error:
             raise Refused("workspace assignment could not stop old consumers") from error
     if returncode:
         raise Refused("workspace assignment could not stop old consumers")
@@ -5702,15 +5703,15 @@ def _profile_unit_names(instance) -> tuple[str, ...]:
 
 def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
     """Stop the derived profile unit graph without importing runtime code."""
-    units = _profile_unit_names(instance)
-    if (type(timeout) not in (int, float) or not 0 < timeout <= 120
-            or len(units) != 4):
+    if type(timeout) not in (int, float) or not 0 < timeout <= 120:
         raise Refused("profile systemd shutdown bounds are invalid")
-    prefix = instance.vm_unit.removesuffix(".service")
-    if (not re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}", prefix)
-            or units != (prefix + ".service", prefix + "-proxy.service",
-                         prefix + "-workspace.service", prefix + "-metrics.service")):
-        raise Refused("profile systemd shutdown unit set is not its fixed dependency graph")
+    policy = _core()._instance_policy()
+    try:
+        units = policy.systemd_unit_names(instance)
+    except policy.InvalidInstance as error:
+        raise Refused(f"profile systemd shutdown graph was refused: {error}") from error
+    if getattr(instance, "kind", None) != "profile":
+        raise Refused("profile systemd shutdown requires a named profile instance")
 
     initial = {unit: _query_systemd_unit(unit) for unit in units}
     absent = [state["LoadState"] == "not-found"
@@ -5734,36 +5735,25 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
         for unit in units:
             _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
         return 0
-    if any(absent):
+    if any(state["LoadState"] == "not-found" for state in initial.values()):
         raise Refused("profile shutdown found a partial or changing unit graph")
-    for unit, state in initial.items():
-        if (state["LoadState"] != "loaded"
-                or state["ActiveState"] not in (
-                    "active", "activating", "deactivating", "reloading", "inactive", "failed")
-                or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
-            raise Refused(f"profile unit state is unsafe or ambiguous before shutdown ({unit})")
-    _check_unit_jobs(units, action="profile shutdown")
-    deadline = time.monotonic() + timeout
+
     try:
-        result = subprocess.run(
-            ["/usr/bin/systemctl", "stop", *units],
-            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as error:
-        raise Refused("systemd did not complete the full profile stop transaction") from error
+        returncode = policy.stop_active_instance_services(instance, timeout=timeout)
+    except policy.InvalidInstance as error:
+        raise Refused(f"profile systemd shutdown was refused: {error}") from error
+
     for unit in units:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Refused("profile stop postconditions exceeded the fixed deadline")
         state = _query_systemd_unit(unit)
         if (state["LoadState"] != "loaded"
                 or state["ActiveState"] not in ("inactive", "failed")
                 or state["MainPID"] != "0"):
             raise Refused(f"systemd stop transaction did not stop all profile services: {unit}")
-        cgroup = state["ControlGroup"] or f"/system.slice/{unit}"
-        if cgroup != f"/system.slice/{unit}":
+        cgroup = f"/system.slice/{unit}"
+        if state["ControlGroup"] != cgroup:
             raise Refused(f"profile service cgroup changed during shutdown ({unit})")
         _require_empty_cgroup_tree(cgroup, unit=unit)
-    return result.returncode
+    return returncode
 
 
 def _require_profile_units_stopped(instance) -> None:

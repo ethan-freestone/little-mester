@@ -773,6 +773,147 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertFalse(catalog.exists(), "read-only catalog listing created its directory")
         self.assertEqual(loaded_paths, [core_path.resolve()])
 
+    def test_installed_profile_down_uses_signed_policy_without_candidate_runtime(self):
+        bundle = self.system_installer.PROFILE_CONTROL_BUNDLE_FILES
+        for relative in (
+                "lib/vm/profile-control.py", "lib/vm/profile-control-core.py",
+                "lib/vm/vm-instance.py"):
+            destination, mode = bundle[relative]
+            installed = self.system_root / pathlib.Path(destination).relative_to("/")
+            installed.write_bytes((ROOT / relative).read_bytes())
+            installed.chmod(mode)
+
+        helper = load_extensionless(
+            f"profile_smoke_installed_down_{id(self)}", self.helper_path)
+        helper.FIXED_LIB = self.fixed_lib
+        core = helper._core()
+        policy = core._instance_policy()
+        owner_uid = 1000
+        runtime_sha = "a" * 40
+        instance = policy.Instance.profile(
+            name="smoke", owner_uid=owner_uid, runtime_sha=runtime_sha,
+            vm_uid=400, vm_gid=401, proxy_uid=402, proxy_gid=403,
+            base_source_sha256=core._approved_base_digest(),
+            base_manifest_sha256=helper.PROFILE_BASE_MANIFEST,
+            ssh_port=22223)
+        mapping = {"state": "ready", "owner_uid": owner_uid,
+                   "runtime": {"sha": runtime_sha}}
+        candidate_root = self.root / "missing-candidate-runtime" / "v3"
+        self.assertFalse((candidate_root / runtime_sha).exists())
+        units = (instance.vm_unit, instance.proxy_unit,
+                 instance.workspace_unit, instance.metrics_unit)
+        loaded_paths = []
+        original_spec_from_file_location = importlib.util.spec_from_file_location
+        maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+        operation_fd = os.open(os.devnull, os.O_RDONLY)
+        stop_calls = []
+
+        def record_module_path(name, location, *args, **kwargs):
+            loaded_paths.append(pathlib.Path(location).resolve())
+            return original_spec_from_file_location(name, location, *args, **kwargs)
+
+        def systemctl(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                unit = argv[-1]
+                output = (f"LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                          f"ControlGroup=/system.slice/{unit}\n")
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            stop_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        try:
+            with (
+                mock.patch.object(helper, "_read_request", return_value={
+                    "operation": "down", "name": "smoke", "runtime_sha": None,
+                    "workspace_path": None, "repository": None,
+                    "unsafe_recurse": False, "reassign": False}),
+                mock.patch.object(helper.os, "geteuid", return_value=0),
+                mock.patch.dict(helper.os.environ, {"SUDO_UID": str(owner_uid)}),
+                mock.patch.object(helper, "_require_owner"),
+                mock.patch.object(helper, "_take_maintenance_lock",
+                                  return_value=maintenance_fd),
+                mock.patch.object(helper, "_take_profile_operation_lock",
+                                  return_value=operation_fd),
+                mock.patch.object(helper, "_load_profile",
+                                  return_value=(core, mapping, instance)),
+                mock.patch.object(helper, "_optional_stage_reporting",
+                                  return_value=(None, None)),
+                mock.patch.object(helper, "_cleanup_stopped_profile_artifacts"),
+                mock.patch.object(helper, "_require_empty_cgroup_tree"),
+                mock.patch.object(helper, "_runtime_root", return_value=candidate_root),
+                mock.patch.object(helper, "_system_vm",
+                                  side_effect=AssertionError("candidate runtime was loaded")),
+                mock.patch.object(helper.subprocess, "run", side_effect=systemctl),
+                mock.patch.object(importlib.util, "spec_from_file_location",
+                                  side_effect=record_module_path),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(helper.main([]), 0)
+        finally:
+            for fd in (maintenance_fd, operation_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        signed_policy = (self.helper_path.parent / "vm-instance.py").resolve()
+        self.assertIn(signed_policy, loaded_paths)
+        self.assertFalse(any(path.is_relative_to(candidate_root) for path in loaded_paths))
+        self.assertEqual(len(stop_calls), 1)
+
+    def test_installed_fixed_owner_down_uses_fixed_policy_and_sudo(self):
+        fixed_policy_path = self.fixed_lib / "vm-instance.py"
+        fixed_runtime_path = self.fixed_lib / "system-vm.py"
+        for relative, destination in (
+                ("lib/vm/vm-instance.py", fixed_policy_path),
+                ("lib/vm/system-vm.py", fixed_runtime_path)):
+            destination.write_bytes((ROOT / relative).read_bytes())
+            destination.chmod(0o644)
+
+        loaded_paths = []
+        original_spec_from_file_location = importlib.util.spec_from_file_location
+        stop_calls = []
+
+        def record_module_path(name, location, *args, **kwargs):
+            loaded_paths.append(pathlib.Path(location).resolve())
+            return original_spec_from_file_location(name, location, *args, **kwargs)
+
+        def systemctl(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                unit = argv[-1]
+                output = (f"LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                          f"ControlGroup=/system.slice/{unit}\n")
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            self.assertEqual(
+                argv, ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop",
+                       *fixed.SYSTEM_UNITS])
+            stop_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(importlib.util, "spec_from_file_location",
+                               side_effect=record_module_path):
+            fixed = load_extensionless(
+                f"profile_smoke_installed_fixed_down_{id(self)}", fixed_runtime_path)
+
+        # The installed owner-down handler is the route under test; its
+        # external fixed update lock is unrelated to the shared stop policy.
+        with (
+            mock.patch.object(fixed, "_fixed_exec",
+                              side_effect=fixed._fixed_exec_locked),
+            mock.patch.object(fixed.sys, "argv", [str(fixed_runtime_path), "owner", "down"]),
+            mock.patch.object(fixed.subprocess, "run", side_effect=systemctl),
+        ):
+            self.assertEqual(fixed.main(), 0)
+
+        self.assertIn(fixed_policy_path.resolve(), loaded_paths)
+        self.assertEqual(len(stop_calls), 1)
+
     def test_copied_helper_payload_loads_only_the_selected_runtime_provisioner(self):
         """Exercise module selection in a synthetic tree, not signed installation.
 

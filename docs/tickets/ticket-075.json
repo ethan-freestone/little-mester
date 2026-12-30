@@ -8,7 +8,7 @@
   "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
   "objective": "Establish named profiles as the canonical persistent-VM lifecycle where behavior and security parity are demonstrated; retain the existing deferred first-boot network wait and assign deterministic first-boot resolution to Child 5 as a pre-Phase-1-merge gate; preserve old state/routes until Child 4 owner migration and cutover.",
   "created_at": "2026-12-30T20:30:11.130Z",
-  "updated_at": "2026-12-30T22:32:42.499Z",
+  "updated_at": "2026-12-30T23:46:59Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -26,7 +26,7 @@
       "id": "A3",
       "text": "Consolidate duplicated production implementation at reviewed trust boundaries and retire only obsolete paths whose supported behavior has an equivalent tested canonical path; keep parent and fixed routes safe until Child 4 cutover.",
       "status": "passing",
-      "evidence": "Consolidated duplicate identity-bound QMP framing, exact peer/PID checks, bounded shutdown and allowlisted status projection into the existing vm-instance.py policy. Fixed and named-profile service hooks delegate through their existing trust boundaries; parent journal/process-identity recovery remains separate. Focused QMP and shared-policy regressions pass; no parent/fixed lifecycle route was removed. Exact-base product-source inventory is 54,646 to 54,493 (-153), with 373 route-specific QMP lines removed and 189 shared-policy lines added. The deferred cloud-init network behavior is restored; no first-boot seed improvement is included or claimed."
+      "evidence": "Consolidated duplicate identity-bound QMP framing, exact peer/PID checks, bounded shutdown and allowlisted status projection into the existing vm-instance.py policy. Fixed and named-profile service hooks delegate through their existing trust boundaries; parent journal/process-identity recovery remains separate. The separate fixed/profile systemd stop transactions are now consolidated in vm-instance.py behind canonical validated-instance graphs and two narrow stop operations. Profile confirmed-absence cgroup proofs and exact post-stop ControlGroup checks remain mandatory in the fixed signed helper; profile down does not import the pinned candidate runtime. Fixed owner-down retains sudo -n through the root-installed policy. Workspace assignment retains its pinned-runtime lease for historical runtime compatibility, while using the fixed signed policy with the validated instance rather than relying on a changed candidate-runtime API. Sol independently approved this narrowed design before implementation against clean base 48032270b8a12342b84cd7b893c056b359f4fc8e. Focused shared-policy and installed-entrypoint regressions pass; no parent/fixed lifecycle route was removed. The earlier exact-base product-source inventory (54,646 to 54,493, -153 lines) predates this shutdown convergence; the final current working tree is 54,552 lines (-94 against that base). The deferred cloud-init network behavior is restored; no first-boot seed improvement is included or claimed."
     },
     {
       "id": "A4",
@@ -66,7 +66,8 @@
       "tests/ci-kvm-profile-diagnostics.test.py: ProfileSubsequentBootNetworkWaitTests checks effective routable-only ExecStart and successful same-invocation evidence on a changed boot ID; public reassignment fixture exercises the probe after down/up.",
       "Follow-up parser regression in tests/ci-kvm-profile-diagnostics.test.py rejects /bin/true carrying copied routable flags and rejects an ExecStart entry whose own code/status is unsuccessful.",
       "Historical ledger clarification: the earlier three-failure ci-kvm-profile-diagnostics count is a prior run, not the final result; A5 records the latest and repeated run counts.",
-      "Typed systemd D-Bus ExecStart parser regression rejects same-rendered but differently grouped argv0, /bin/true, multiple records, signature and record-shape drift, duplicate JSON keys alongside an otherwise-valid record, and failed code/status."
+      "Typed systemd D-Bus ExecStart parser regression rejects same-rendered but differently grouped argv0, /bin/true, multiple records, signature and record-shape drift, duplicate JSON keys alongside an otherwise-valid record, and failed code/status.",
+      "Sol approved the narrowed fixed/profile systemd stop design against clean base 48032270b8a12342b84cd7b893c056b359f4fc8e before implementation. Current-source regressions cover canonical graph refusal, systemd stop postconditions, profile no-op/cgroup races, and installed helper provenance without loading candidate runtime code. Results: vm-instance 11/11, SystemdPolicyTests 59/59, vm-profile-install-smoke 10/10, targeted profile shutdown/workspace-assignment 7/7; full profile-control 352 tests (1 failure, 2 errors, 6 skips) and vm-systemd 187 tests (4 failures, 2 skips) remain affected by documented local environment fixtures. Final working-tree delta against the base is +890 lines overall: product source 54,552 (-94), tests 91,607 (+589), non-ticket docs 11,557 (+170), and ticket/audit records +225 net; workflow/config inventories are unchanged. No hosted result was independently verified."
     ],
     "cases": [
       "No persistent VM, owner workspace, or credential store was inspected or operated; no migration or cutover is authorized.",
@@ -124,6 +125,16 @@
       "timestamp": "2026-12-30T22:32:42.497Z",
       "author": "cli",
       "body": "Final source review: Sol reviewed exact commit 1f0866af4dd943308a6270955400f922ceaa6dab and returned PASS. Both low findings from cc56e90 are resolved; the otherwise-valid duplicate-key record makes the duplicate-key guard necessary, ticket evidence is consolidated, and no new regressions were found. Reviewer focused checks passed 3/3; local full diagnostics remains 172 tests, 3 environment failures, 1 skip. Hosted qualification and owner-published timing remain pending."
+    },
+    {
+      "timestamp": "2026-12-30T23:38:31Z",
+      "author": "cli",
+      "body": "After the broadened design review, consolidated fixed/profile systemd stop policy into vm-instance.py. Preserved fixed sudo -n and profile signed-helper/no-candidate-runtime boundaries; kept profile-specific cgroup proofs and workspace-assignment runtime lease. Current-source focused and installed-entrypoint tests pass. Full profile-control and vm-systemd suites still expose documented local mount/runtime-root, missing OpenSSH/sudo, and mode-fixture failures; hosted qualification was not independently verified and no owner state was touched."
+    },
+    {
+      "timestamp": "2026-12-30T23:46:59Z",
+      "author": "cli",
+      "body": "Compatibility pass: workspace assignment retains its exact-SHA runtime lease but now invokes the fixed signed stop policy with the validated instance, avoiding any change to historical pinned-runtime APIs. Full current-source profile-control rerun passes all touched shutdown/workspace tests; remaining 1 failure and 2 errors are mount/runtime-root environment fixture issues."
     }
   ]
 }

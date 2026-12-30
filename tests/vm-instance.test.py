@@ -8,9 +8,12 @@ import os
 import pathlib
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -155,6 +158,148 @@ class InstanceDescriptorTests(unittest.TestCase):
             with self.assertRaisesRegex(instance_module.InvalidInstance, "type=regular"):
                 instance_module.validate_qmp_socket(
                     regular, uid=os.getuid(), gid=os.getgid())
+
+    @staticmethod
+    def _state(unit, *, load="loaded", active="inactive", pid="0", cgroup=None):
+        if cgroup is None:
+            cgroup = f"/system.slice/{unit}" if load == "loaded" else ""
+        return (f"LoadState={load}\nActiveState={active}\nMainPID={pid}\n"
+                f"ControlGroup={cgroup}\n")
+
+    def test_systemd_graph_is_derived_from_canonical_instance_identity(self):
+        singleton = instance_module.Instance.singleton()
+        profile = self.profile()
+        self.assertEqual(
+            instance_module.systemd_unit_names(singleton),
+            instance_module.SYSTEMD_SINGLETON_UNITS)
+        self.assertEqual(
+            instance_module.systemd_unit_names(profile),
+            (profile.vm_unit, profile.proxy_unit, profile.workspace_unit, profile.metrics_unit))
+
+        invalid = replace(profile, proxy_unit="little-mester-vm-profile-foreign-proxy.service")
+        calls = []
+        with mock.patch.object(
+                instance_module.subprocess, "run",
+                side_effect=lambda *args, **kwargs: calls.append(args)):
+            with self.assertRaisesRegex(instance_module.InvalidInstance, "derived identity"):
+                instance_module.stop_active_instance_services(invalid)
+            with self.assertRaisesRegex(instance_module.InvalidInstance, "validated VM instance"):
+                instance_module.stop_instance_services(
+                    (profile.vm_unit, profile.proxy_unit,
+                     profile.workspace_unit, profile.metrics_unit))
+        self.assertEqual(calls, [])
+
+    def test_shared_active_stop_waits_for_complete_graph_and_preserves_status(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+        states = {
+            unit: self._state(
+                unit, active="deactivating" if unit == units[1] else "inactive",
+                pid="4321" if unit == units[1] else "0")
+            for unit in units
+        }
+        events = []
+
+        def systemctl(argv, **_kwargs):
+            events.append(argv)
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, states[argv[-1]], "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            states.update({unit: self._state(unit) for unit in units})
+            states[units[0]] = self._state(units[0], active="failed")
+            return subprocess.CompletedProcess(argv, 7)
+
+        with mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(
+                instance_module.stop_active_instance_services(instance, timeout=20), 7)
+        stop_index = next(index for index, argv in enumerate(events) if "stop" in argv)
+        self.assertGreater(stop_index, 0)
+        self.assertEqual(events[stop_index - 1][1], "list-jobs")
+        self.assertEqual(sum("show" in argv for argv in events), 2 * len(units))
+
+    def test_shared_fixed_stop_is_idempotent_only_for_repeated_complete_absence(self):
+        instance = instance_module.Instance.singleton()
+        units = instance_module.systemd_unit_names(instance)
+        calls = []
+
+        def absent(argv, **_kwargs):
+            calls.append(argv)
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, self._state(argv[-1], load="not-found"), "")
+            self.fail("confirmed absence must not issue a stop transaction")
+
+        with mock.patch.object(instance_module.subprocess, "run", side_effect=absent):
+            self.assertEqual(instance_module.stop_instance_services(instance), 0)
+        self.assertEqual(sum("show" in argv for argv in calls), 2 * len(units))
+        self.assertEqual(sum("list-jobs" in argv for argv in calls), 2)
+
+        def partial(argv, **_kwargs):
+            if "show" in argv and argv[-1] == units[0]:
+                return subprocess.CompletedProcess(argv, 0, self._state(units[0]), "")
+            if "show" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, self._state(argv[-1], load="not-found"), "")
+            self.fail("partial absence must fail before job or stop side effects")
+
+        with (mock.patch.object(instance_module.subprocess, "run", side_effect=partial),
+              self.assertRaisesRegex(instance_module.InvalidInstance, "partial")):
+            instance_module.stop_instance_services(instance)
+
+    def test_shared_profile_active_stop_rejects_raced_absence_and_pending_jobs(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+        absent = self._state(units[0], load="not-found")
+        calls = []
+
+        def raced_absence(argv, **_kwargs):
+            calls.append(argv)
+            self.assertIn("show", argv)
+            state = (absent if argv[-1] == units[0]
+                     else self._state(argv[-1]))
+            return subprocess.CompletedProcess(argv, 0, state, "")
+
+        with (mock.patch.object(instance_module.subprocess, "run",
+                                side_effect=raced_absence),
+              self.assertRaisesRegex(instance_module.InvalidInstance, "partial")):
+            instance_module.stop_active_instance_services(instance)
+        self.assertFalse(any("stop" in argv or "list-jobs" in argv for argv in calls))
+
+        def pending(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, f"42 {units[2]} stop running\n", "")
+            return subprocess.CompletedProcess(
+                argv, 0, self._state(argv[-1], active="active", pid="123"), "")
+
+        with (mock.patch.object(instance_module.subprocess, "run", side_effect=pending),
+              self.assertRaisesRegex(instance_module.InvalidInstance, "pending systemd job")):
+            instance_module.stop_active_instance_services(instance)
+
+    def test_shared_stop_refuses_residual_service_after_successful_stop(self):
+        instance = instance_module.Instance.singleton()
+        units = instance_module.systemd_unit_names(instance)
+        calls = 0
+
+        def systemctl(argv, **_kwargs):
+            nonlocal calls
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "stop" in argv:
+                return subprocess.CompletedProcess(argv, 0)
+            calls += 1
+            active = "active" if calls > len(units) and argv[-1] == units[0] else "inactive"
+            pid = "4321" if active == "active" else "0"
+            return subprocess.CompletedProcess(
+                argv, 0, self._state(argv[-1], active=active, pid=pid), "")
+
+        with (mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl),
+              self.assertRaisesRegex(instance_module.InvalidInstance, "did not stop")):
+            instance_module.stop_instance_services(instance)
 
 
 if __name__ == "__main__":

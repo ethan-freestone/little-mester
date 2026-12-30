@@ -51,9 +51,9 @@ without first establishing which valuable state needs transfer.
 - `profile-control.py` and its fixed signed control core own named-profile
   authorization, mappings, admission and transactions. Systemd owns profile
   service lifetime; `vm-instance.py` validates instance identities.
-- `system-vm.py` is the common fixed/profile QEMU, SSH-readiness and
-  systemd-lifecycle implementation. Profile operations that use the
-  per-profile copy continue to verify and lease its exact recorded SHA.
+- `system-vm.py` is the common fixed/profile QEMU and SSH-readiness
+  implementation. Profile operations that execute the per-profile copy
+  continue to verify and lease its exact recorded SHA.
 - `parent-qemu.py` and `parent-provision.py` contain shared QEMU and image
   policy used by more than the parent. They are not parent-only deletion
   candidates.
@@ -73,6 +73,17 @@ socket, and profile service UID/GID. Neither path imports caller-selected or
 per-profile runtime code for service stop/status. The parent QMP path remains
 separate because it verifies a recorded durable process identity and
 supervisor transition rather than a systemd MainPID.
+
+Fixed and named-profile shutdown now share the validated-instance systemd
+transaction in `vm-instance.py`: canonical closed unit graphs, bounded state
+reads, pending-job refusal, one complete stop request, and final stopped-state
+verification. The fixed route uses its root-installed policy and retains
+`sudo -n`; profile `down` uses the copy in the fixed signed-control bundle and
+does not load the selected candidate runtime. Profile control still owns its
+stronger confirmed-absence cgroup proofs and exact post-stop cgroup check.
+Operations that execute profile runtime code, including workspace assignment,
+retain their existing runtime lease and pass the validated instance descriptor
+to the shared fixed/profile policy instead of raw unit names.
 
 ## Behavior and regression gates
 

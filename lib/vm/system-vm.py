@@ -74,8 +74,7 @@ CODE_LOCK_SPEC.loader.exec_module(CODE_LOCK_POLICY)
 
 SERVICE_USER = INSTANCE.vm_user
 PROXY_USER = INSTANCE.proxy_user
-SYSTEM_UNITS = ("little-mester-vm.service", "little-mester-vm-proxy.service",
-               "little-mester-vm-workspace.service", "little-mester-vm-metrics.service")
+SYSTEM_UNITS = INSTANCE_POLICY.SYSTEMD_SINGLETON_UNITS
 CONTROL_GROUP = "lm-vm-control"
 KVM_GROUP = "kvm"
 STATE_DIRECTORY_MODE = 0o751
@@ -1765,105 +1764,14 @@ def _system_unit_active() -> bool:
     return result.returncode == 0 and result.stdout.strip() == "active"
 
 
-def stop_systemd_units(units: tuple[str, ...], *, privileged: bool = False,
+def stop_systemd_units(instance, *, privileged: bool = False,
                        timeout: float = 60) -> int:
-    """Stop one complete fixed VM dependency set in a single systemd job transaction.
-
-    Stopping only the VM asks systemd to propagate PartOf=/BindsTo= stop jobs,
-    but the caller's synchronous job may complete before those dependent jobs.
-    Naming every service makes their jobs explicit members of the waited-for
-    transaction; the postcondition check fails closed if any service is live or
-    still transitioning when systemctl returns.
-    """
-    if type(units) is not tuple or any(type(unit) is not str for unit in units):
-        raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")
-    if units == SYSTEM_UNITS:
-        pass
-    elif (len(units) == 4
-          and re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}\.service", units[0])
-          and units[1:] == (
-              units[0].removesuffix(".service") + "-proxy.service",
-              units[0].removesuffix(".service") + "-workspace.service",
-              units[0].removesuffix(".service") + "-metrics.service")):
-        pass
-    else:
-        raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")
-    if (type(privileged) is not bool or type(timeout) not in (int, float)
-            or not 0 < timeout <= 120):
-        raise Refused("systemd shutdown bounds are invalid")
-
-    initial = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
-    absent = [state["LoadState"] == "not-found"
-              and state["ActiveState"] == "inactive"
-              and state["MainPID"] == "0" and state["ControlGroup"] == ""
-              for state in initial.values()]
-    if all(absent):
-        _require_no_unit_jobs(units)
-        repeated = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
-        if not all(state["LoadState"] == "not-found"
-                   and state["ActiveState"] == "inactive"
-                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
-                   for state in repeated.values()):
-            raise Refused("VM service appeared during confirmed-absence shutdown")
-        _require_no_unit_jobs(units)
-        return 0
-    if any(absent):
-        raise Refused("VM shutdown found a partial or changing unit graph")
-    for unit, state in initial.items():
-        if (state["LoadState"] != "loaded"
-                or state["ActiveState"] not in (
-                    "active", "activating", "deactivating", "reloading", "inactive", "failed")
-                or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
-            raise Refused(f"VM service state is unsafe or ambiguous before shutdown: {unit}")
-    _require_no_unit_jobs(units)
-    deadline = time.monotonic() + timeout
-    prefix = ["/usr/bin/sudo", "-n"] if privileged else []
+    """Fixed-route adapter to the shared canonical systemd stop policy."""
     try:
-        result = subprocess.run(
-            [*prefix, "/usr/bin/systemctl", "stop", *units],
-            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as error:
-        raise Refused("systemd did not complete the full VM stop transaction") from error
-    for unit in units:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Refused("systemd shutdown postconditions exceeded the fixed stop deadline")
-        state = _systemd_unit_shutdown_state(unit, timeout=min(5, remaining))
-        if (state["LoadState"] != "loaded"
-                or state["ActiveState"] not in ("inactive", "failed")
-                or state["MainPID"] != "0"):
-            raise Refused(f"systemd stop transaction did not stop all VM services: {unit}")
-    return result.returncode
-
-
-def _systemd_unit_shutdown_state(unit: str, *, timeout: float = 10) -> dict[str, str]:
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
-         "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=timeout, check=False)
-    if result.returncode:
-        raise Refused(f"could not verify VM service state: {unit}")
-    values: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if not separator or key in values:
-            raise Refused(f"systemd returned malformed VM service state: {unit}")
-        values[key] = value
-    if set(values) != {"LoadState", "ActiveState", "MainPID", "ControlGroup"}:
-        raise Refused(f"systemd returned incomplete VM service state: {unit}")
-    return values
-
-
-def _require_no_unit_jobs(units: tuple[str, ...]) -> None:
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=10, check=False)
-    if result.returncode:
-        raise Refused("could not verify VM service jobs before shutdown")
-    if any(any(unit in line.split() for unit in units) for line in result.stdout.splitlines()):
-        raise Refused("VM shutdown is blocked by a pending systemd job")
+        return INSTANCE_POLICY.stop_instance_services(
+            instance, privileged=privileged, timeout=timeout)
+    except INSTANCE_POLICY.InvalidInstance as error:
+        raise Refused(f"fixed VM systemd shutdown was refused: {error}") from error
 
 
 def _fixed_exec_locked(action: str) -> int:
@@ -1878,7 +1786,7 @@ def _fixed_exec_locked(action: str) -> int:
     if action not in commands:
         if action == "down":
             with StageTimer(stream=sys.stderr).timed_stage(Stage.CLEAN_VM_SHUTDOWN):
-                return stop_systemd_units(SYSTEM_UNITS, privileged=True)
+                return stop_systemd_units(INSTANCE, privileged=True)
         raise Refused("unsupported fixed VM operation")
     if action == "ssh":
         if not _system_unit_active():

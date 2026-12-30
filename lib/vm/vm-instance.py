@@ -15,6 +15,7 @@ import select
 import socket
 import stat
 import struct
+import subprocess
 import time
 
 
@@ -445,3 +446,164 @@ class Instance:
             workspace_device=workspace_device, workspace_inode=workspace_inode,
             workspace_mount_id=workspace_mount_id,
             workspace_uid=workspace_uid, workspace_gid=workspace_gid)
+
+
+SYSTEMD_SINGLETON_UNITS = (
+    "little-mester-vm.service",
+    "little-mester-vm-proxy.service",
+    "little-mester-vm-workspace.service",
+    "little-mester-vm-metrics.service",
+)
+SYSTEMD_PROFILE_ROLES = ("vm", "proxy", "workspace", "metrics")
+
+
+def systemd_unit_names(instance: object) -> tuple[str, ...]:
+    """Return the canonical closed service graph for a validated descriptor.
+
+    Profile descriptors can originate in another import of this file (the
+    signed control helper deliberately loads its bundled policy by path), so
+    accept the frozen dataclass shape across those module instances. The
+    service graph itself is still re-derived from the profile's validated
+    owner/name identity; callers cannot supply an arbitrary unit tuple.
+    """
+    if not dataclasses.is_dataclass(instance) or isinstance(instance, type):
+        raise InvalidInstance("systemd shutdown requires a validated VM instance")
+    try:
+        kind = instance.kind
+        name = instance.name
+        owner_uid = instance.owner_uid
+        observed = tuple(getattr(instance, f"{role}_unit")
+                         for role in SYSTEMD_PROFILE_ROLES)
+    except (AttributeError, TypeError) as error:
+        raise InvalidInstance("systemd shutdown instance is incomplete") from error
+
+    if kind == "singleton":
+        if (name != "little-mester-system-vm" or owner_uid is not None
+                or observed != SYSTEMD_SINGLETON_UNITS):
+            raise InvalidInstance("systemd shutdown singleton graph is not canonical")
+        return SYSTEMD_SINGLETON_UNITS
+
+    if (kind != "profile" or type(name) is not str
+            or PROFILE_NAME.fullmatch(name) is None or name in RESERVED_NAMES
+            or type(owner_uid) is not int or not 1 <= owner_uid < 2**32 - 1):
+        raise InvalidInstance("systemd shutdown profile identity is invalid")
+    identity = hashlib.sha256(f"{owner_uid}:{name}".encode("ascii")).hexdigest()[:12]
+    prefix = f"little-mester-vm-profile-{identity}"
+    expected = (
+        prefix + ".service",
+        prefix + "-proxy.service",
+        prefix + "-workspace.service",
+        prefix + "-metrics.service",
+    )
+    if observed != expected:
+        raise InvalidInstance("systemd shutdown profile graph is not its derived identity")
+    return expected
+
+
+def _systemd_unit_shutdown_state(unit: str, *, timeout: float = 10) -> dict[str, str]:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise InvalidInstance(f"could not verify VM service state: {unit}")
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in values:
+            raise InvalidInstance(f"systemd returned malformed VM service state: {unit}")
+        values[key] = value
+    if set(values) != {"LoadState", "ActiveState", "MainPID", "ControlGroup"}:
+        raise InvalidInstance(f"systemd returned incomplete VM service state: {unit}")
+    return values
+
+
+def _require_no_systemd_unit_jobs(units: tuple[str, ...]) -> None:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        raise InvalidInstance("could not verify VM service jobs before shutdown")
+    if any(any(unit in line.split() for unit in units)
+           for line in result.stdout.splitlines()):
+        raise InvalidInstance("VM shutdown is blocked by a pending systemd job")
+
+
+def _stop_instance_services(instance: object, *, privileged: bool, timeout: float,
+                            allow_confirmed_absence: bool) -> int:
+    """Run under the caller's existing lock; this policy acquires no locks."""
+    units = systemd_unit_names(instance)
+    if (type(privileged) is not bool or type(timeout) not in (int, float)
+            or not 0 < timeout <= 120):
+        raise InvalidInstance("systemd shutdown bounds are invalid")
+
+    initial = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+    absent = [
+        state["LoadState"] == "not-found"
+        and state["ActiveState"] == "inactive"
+        and state["MainPID"] == "0"
+        and state["ControlGroup"] == ""
+        for state in initial.values()
+    ]
+    if all(absent):
+        if not allow_confirmed_absence:
+            raise InvalidInstance("VM shutdown graph is no longer completely loaded")
+        _require_no_systemd_unit_jobs(units)
+        repeated = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+        if not all(state["LoadState"] == "not-found"
+                   and state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0"
+                   and state["ControlGroup"] == ""
+                   for state in repeated.values()):
+            raise InvalidInstance("VM service appeared during confirmed-absence shutdown")
+        _require_no_systemd_unit_jobs(units)
+        return 0
+    if any(absent):
+        raise InvalidInstance("VM shutdown found a partial or changing unit graph")
+
+    for unit, state in initial.items():
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in (
+                    "active", "activating", "deactivating", "reloading", "inactive", "failed")
+                or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
+            raise InvalidInstance(
+                f"VM service state is unsafe or ambiguous before shutdown: {unit}")
+    _require_no_systemd_unit_jobs(units)
+    deadline = time.monotonic() + timeout
+    prefix = ["/usr/bin/sudo", "-n"] if privileged else []
+    try:
+        result = subprocess.run(
+            [*prefix, "/usr/bin/systemctl", "stop", *units],
+            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise InvalidInstance("systemd did not complete the full VM stop transaction") from error
+
+    for unit in units:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise InvalidInstance(
+                "systemd shutdown postconditions exceeded the fixed stop deadline")
+        state = _systemd_unit_shutdown_state(unit, timeout=min(5, remaining))
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in ("inactive", "failed")
+                or state["MainPID"] != "0"):
+            raise InvalidInstance(
+                f"systemd stop transaction did not stop all VM services: {unit}")
+    return result.returncode
+
+
+def stop_instance_services(instance: object, *, privileged: bool = False,
+                           timeout: float = 60) -> int:
+    """Idempotently stop a canonical fixed or profile service graph."""
+    return _stop_instance_services(
+        instance, privileged=privileged, timeout=timeout,
+        allow_confirmed_absence=True)
+
+
+def stop_active_instance_services(instance: object, *, timeout: float = 60) -> int:
+    """Stop only a completely loaded profile graph after caller-specific preflight."""
+    return _stop_instance_services(
+        instance, privileged=False, timeout=timeout,
+        allow_confirmed_absence=False)
