@@ -1,44 +1,46 @@
 # Persistent VM lifecycle consolidation
 
-## Architecture decision
+## Architecture decision and current routing
 
-Named profiles are the intended canonical persistent-VM lifecycle. This is a
-target architecture, not permission to redirect commands to a different disk or
-to retire a route before its state and supported behavior have a safe
-disposition.
+`./lab vm` is the canonical persistent-VM lifecycle and selects named profiles.
+It owns per-profile identity, exact-SHA runtime pins, explicit install/update/
+reset/remove transactions, workspace assignment, and protected systemd
+admission. An unassigned workspace is represented by `null`; a guest-local
+workspace is represented by `{"kind":"guest-local"}`. Host-assigned and
+guest-local profiles use the same lifecycle engine without crossing credential
+or provider-authentication boundaries.
 
-| Current path | Lifecycle and durable identity | Child 3 disposition |
+The public `lab-vm parent`, `./lab vm system ...`, owner-acceptance
+`--parent-accept`, and owner-acceptance `--system-vm` dispatches are retired.
+The new named-profile runtime and host-install dependency set omit parent-only
+lifecycle modules; exact historical runtime inventory shapes remain verifiable
+for already-pinned SHAs. This does not authorize access to, adoption of,
+migration of, or cleanup of either legacy state path. Existing disks, state,
+installed services, runtime trees, and credentials are left untouched.
+
+| Route/artifact | Durable identity and implementation | Current disposition |
 | --- | --- | --- |
-| `lab-vm parent` | Owner-private `parent-v3/default` state and disk; supervisor-owned QEMU/proxy process; guest-local workspace and parent-specific recovery journal. | Retain the working legacy route until Child 4 has owner-authorized disposition for its state. Do not redirect it merely because a named profile is also called `default`. |
-| `./lab vm system ...` | Fixed systemd singleton with a distinct `/var/lib/little-mester-vm` disk, `/etc` identity, fixed ports and host-workspace export. | Keep as an explicit transitional route until its state and owner acceptance are dispositioned. It is not a synonym for profile `default`. |
-| `./lab vm ...` / named profiles | Per-profile managed overlay, root-controlled mapping and transactions, profile service identities, selected host workspace, exact-SHA runtime pin and systemd-owned lifecycle. | Canonical target for persistent lifecycle behavior and future public routing. |
+| Retired `lab-vm parent` route | Historical `parent-v3/default` owner-private state, disk, supervisor, guest-local workspace, and recovery journal. | Shell dispatch and parent-only modules in new profile payloads are absent. Historical inventories remain pinned for exact-SHA verification; shared QEMU, provisioning, session and metrics code remains. No owner state was inspected or changed. |
+| Retired `./lab vm system ...` route | Historical fixed systemd singleton, `/var/lib/little-mester-vm` disk, `/etc` identity, fixed ports, and host-workspace export. | Public dispatch, fixed-singleton acceptance entrypoint, and hosted fixed-singleton KVM job are retired. Existing installed service artifacts and shared source implementations remain for compatibility; CI retains only profile bootstrap and separate namespace diagnostics. |
+| `./lab vm ...` / named profiles | Per-profile managed overlay, root-controlled mapping and transactions, service identities, workspace mode, exact-SHA runtime pin, and systemd-owned lifecycle. | Canonical owner-facing route. |
 
-The profile manager is the strongest canonical owner because it already
-provides per-instance identity, runtime pins, explicit install/update/reset/
-remove transactions, workspace assignment and protected systemd admission.
-There is no intrinsic guest capability that requires a separate parent
-implementation. The current commands do, however, promise different disk,
-workspace, provisioning, recovery and acceptance contracts. Their names alone
-are not an adoption mechanism.
-
-The public `lab-vm parent` and `./lab vm system` routes are therefore transitional
-compatibility surfaces, not a commitment to preserve every historical command
-indefinitely. Child 4 owns any actual state inspection, migration, retirement
-or routing cutover. Until then, both old state paths remain addressable only
-through their existing owners. No general migration framework is justified
-without first establishing which valuable state needs transfer.
+No generalized migration framework is planned absent a demonstrated
+valuable-data need. Any future owner-state inspection, migration, service
+retirement, or cutover requires separate authorization and a reviewed,
+data-preserving disposition.
 
 ## Current callers and owners
 
-- **Parent:** the `lab-vm parent` dispatch enters `parent-launcher.py`,
-  `parent-state.py` and `parent-supervisor.py`; `parent-gate.py` authorizes
-  child operations. Parent acceptance, safety-gate and endpoint-diagnostic
-  tools have additional explicit callers. Its journal and process records are
-  private to the invoking owner.
-- **Fixed singleton:** `./lab vm system ...` enters the fixed system route,
-  `system-vm.py` and the installed systemd unit graph. The fixed installer,
-  owner-acceptance tooling and the production-systemd hosted lane are callers.
-  Fixed singleton admission is guarded against named-profile units.
+- **Parent:** its public dispatch is retired. `parent-qemu.py`, provisioning,
+  session, metrics, and other parent-era modules still have shared consumers or
+  regression coverage. Parent journals and process records remain private to
+  their owner and are not inspected by this change.
+- **Fixed singleton:** its public dispatch and owner-acceptance route are
+  retired. `system-vm.py`, fixed installer/unit assets, and fixed-unit
+  admission guards remain for shared runtime capabilities and compatibility
+  with existing installations. No hosted fixed-singleton lifecycle
+  qualification remains. Fixed-unit admission remains guarded against
+  named-profile units.
 - **Named profiles:** bare `./lab vm ...` selects the named `default` profile;
   explicit profile commands enter `profile-control.py` and the signed
   `profile-control-core.py`. Native MCP/`lm-dev`, Ariadne and the
@@ -65,30 +67,31 @@ without first establishing which valuable state needs transfer.
   their durable run identity and recovery checks are not interchangeable with
   systemd MainPID or profile transaction state.
 
-Profile service QMP stop/status and fixed-singleton QMP operations now share
-the `vm-instance.py` policy implementation. The fixed singleton wrapper uses
-the root-installed copy; profile service hooks use the copy in the fixed
-signed-control bundle, passing the exact QEMU PID, private QMP runtime and
-socket, and profile service UID/GID. Neither path imports caller-selected or
-per-profile runtime code for service stop/status. The parent QMP path remains
-separate because it verifies a recorded durable process identity and
-supervisor transition rather than a systemd MainPID.
+The retained fixed/profile QMP helpers share the `vm-instance.py` policy
+implementation. The fixed singleton wrapper remains only for installed-unit
+compatibility; profile service hooks use the copy in the fixed signed-control
+bundle, passing the exact QEMU PID, private QMP runtime and socket, and profile
+service UID/GID. Neither path imports caller-selected or per-profile runtime
+code for service stop/status. The public fixed-singleton lifecycle route is
+retired. The parent QMP path remains separate because it verifies a recorded
+durable process identity and supervisor transition rather than a systemd
+MainPID.
 
-Fixed and named-profile shutdown now share the validated-instance systemd
-transaction in `vm-instance.py`: canonical closed unit graphs, bounded state
-reads, pending-job refusal, one complete stop request, and final stopped-state
-verification. The shared result carries the final deadline-checked state proof,
-so profile control does not repeat post-stop systemd reads. The same absolute
-deadline covers profile cgroup proofs and workspace revocation checks; cgroup
-walks check it between filesystem operations and refuse before cleanup or
-publication if it expires. A complete absent graph returns its first proof for
+Named-profile shutdown uses the validated-instance systemd transaction in
+`vm-instance.py`: canonical closed unit graphs, bounded state reads, pending-job
+refusal, one complete stop request, and final stopped-state verification. The
+shared result carries the final deadline-checked state proof, so profile
+control does not repeat post-stop systemd reads. The same absolute deadline
+covers profile cgroup proofs and workspace revocation checks; cgroup walks
+check it between filesystem operations and refuse before cleanup or publication
+if it expires. A complete absent graph returns its first proof for
 profile-specific repeated job/cgroup checks; loaded profiles go directly
-through the shared stop transaction without a duplicate preflight read. The
-fixed route uses its root-installed policy and retains `sudo -n`; profile `down`
-uses the copy in the fixed signed-control bundle and does not load the selected
-candidate runtime. Profile control still owns confirmed-absence cgroup proofs
-and exact post-stop cgroup validation, using the canonical unit path if systemd
-clears `ControlGroup` after stop.
+through the shared stop transaction without a duplicate preflight read. Profile
+`down` uses the copy in the fixed signed-control bundle and does not load the
+selected candidate runtime. Profile control still owns confirmed-absence
+cgroup proofs and exact post-stop cgroup validation, using the canonical unit
+path if systemd clears `ControlGroup` after stop. No fixed-singleton shutdown
+route remains available.
 Operations that execute profile runtime code, including workspace assignment,
 retain their existing runtime lease and pass the validated instance descriptor
 to the shared fixed/profile policy instead of raw unit names.
@@ -97,17 +100,17 @@ to the shared fixed/profile policy instead of raw unit names.
 
 | Contract | Existing evidence to preserve | Required before eventual retirement/rerouting |
 | --- | --- | --- |
-| Startup and readiness | Parent: `tests/vm-parent-launcher.test.py`, `vm-parent-gate.test.py`, `vm-parent-supervisor.test.py`; fixed: `tests/vm-systemd.test.py`, `ci-kvm-system-unit.py`; profiles: `tests/vm-profile-control.test.py`, `ci-kvm-profile.py`. | Public-route tests for already-running idempotence, concurrent or transitional starts, expected disk/runtime identity, strict cloud-init and pinned SSH readiness, and refusal without mutation. |
-| Stop and recovery | Parent: `tests/vm-parent-state.test.py`, `vm-parent-supervisor.test.py`, `vm-parent-qmp.test.py`, `vm-parent-safety-gate.test.py`; fixed: `tests/vm-systemd.test.py`, `ci-kvm-system-unit.py`; profiles: `tests/vm-profile-control.test.py`, `ci-kvm-profile.py`. | Same-disk/workspace/host-key persistence after restart; pending units, stale/foreign sockets and holders, interrupted transitions, and ambiguity refusal without signaling or deleting foreign evidence. |
-| SSH, auth, TUI and acceptance | Parent: `tools/vm-owner-acceptance` and owner-only lifecycle runbook; fixed/profile: `tests/vm-systemd.test.py`, `vm-browser-auth.test.py`, `ci-qemu-oauth-bridge.test.py`, `ci-kvm-profile.py`, and fixed owner acceptance. | Profile-targeted owner M2 evidence must include real consent/model interaction and post-restart history/auth persistence. Profile `accept` is not a replacement for those owner-only gates. |
-| Workspace, metrics and isolation | Fixed/profile: `tests/vm-systemd.test.py`, `vm-profile-control.test.py`, `ci-kvm-system-unit.py`, `ci-kvm-profile.py`, and `ci-kvm-profile-diagnostics.test.py`. Parent guest-local workspace/probes and metrics have separate parent tests. | Retain peer-isolation, selected-workspace identity, read-only metrics and foreign-resource refusal checks on the canonical production graph. |
-| Runtime pin and transactions | Profiles: `tests/vm-profile-control.test.py`, `vm-profile-install-smoke.test.py`, `vm-profile-account-commands.test.py`, and `ci-kvm-profile.py`; fixed: `tests/vm-systemd.test.py` and `ci-kvm-system-unit.py`; parent: `tests/vm-parent-runtime-gate.test.py`. | Preserve old installed exact-SHA trees, manifests and receipts byte-for-byte. A smaller new archive must not invalidate historical pins or their verification. |
+| Startup and readiness | Parent/fixed tests retain regression coverage, not public lifecycle dispatch. Named profiles use `tests/vm-profile-control.test.py`, `tests/vm-systemd.test.py`, and `tests/ci-kvm-profile.py`. | The named-profile lane includes guest-local first-boot and restart-persistence probes; those do not establish full lifecycle convergence. Exact-candidate hosted KVM qualification remains unverified. |
+| Stop and recovery | Parent tests cover historical helpers; named profiles use `tests/vm-profile-control.test.py` and `tests/ci-kvm-profile.py`. | Preserve same-disk/workspace/host-key behavior on named profiles, with pending units, stale/foreign sockets and holders, and ambiguity refusal. No legacy owner recovery was run. |
+| SSH, auth, TUI and acceptance | Named-profile acceptance uses `tests/vm-systemd.test.py`, `vm-browser-auth.test.py`, `ci-qemu-oauth-bridge.test.py`, and `ci-kvm-profile.py`. Retired fixed/parent acceptance routes have refusal tests. | Keep profile owner consent/model interaction and post-restart history/auth persistence gates. No fixed-singleton acceptance is run. |
+| Workspace, metrics and isolation | Named-profile coverage uses `tests/vm-systemd.test.py`, `vm-profile-control.test.py`, `ci-kvm-profile.py`, and `ci-kvm-profile-diagnostics.test.py`; shared namespace diagnostics remain separate. | Retain peer-isolation, selected-workspace identity, read-only metrics and foreign-resource refusal checks on the canonical graph. |
+| Runtime pin and transactions | Profiles: `tests/vm-profile-control.test.py`, `vm-profile-install-smoke.test.py`, `vm-profile-account-commands.test.py`, and `ci-kvm-profile.py`; exact legacy inventories are covered by `vm-profile-control.test.py`. | Preserve old installed exact-SHA trees and receipts byte-for-byte. A smaller new archive must not invalidate historical pins or their verification. |
 
-Parent-specific tests may leave the future canonical route only after each
-supported behavior has a tested replacement or an explicit owner-approved
-retirement. Fixed-singleton tests likewise remain until its distinct production,
-recovery, isolation and cleanup guarantees are covered on the canonical route.
-No test is retired solely because its implementation is slated for removal.
+The route/payload retirement does not retire security, recovery, deadline,
+runtime-verification, or first-boot regressions. Historical parent tests remain
+where they validate shared code or preserved exact-SHA artifacts; named-profile
+tests qualify the canonical owner-facing lifecycle. No owner-state behavior is
+claimed as migrated.
 
 ## First-boot network readiness
 
@@ -159,16 +162,16 @@ Until then, no first-boot improvement is claimed.
 
 ## Retirement and migration boundary
 
-The four parent-specific lifecycle modules (`parent-state.py`,
-`parent-supervisor.py`, `parent-launcher.py` and `parent-gate.py`) total 4,754
-lines at the Child 3 base. This is a gross candidate surface, not a net-savings
-claim or deletion target. Parent runtime inventories also include shared
-provisioning, QEMU, session, guest-probe and metrics contracts that must remain
-until their consumers and historical pins are separately resolved.
+The route and payload boundary removes parent-only lifecycle modules from new
+profile archives and install dependencies while freezing their historical
+runtime inventories for existing exact-SHA pins. It does not delete or rewrite
+legacy runtime trees, fixed installer/unit artifacts, disks, state, workspace
+content, or credentials. The shared QEMU, provisioning, session, guest-probe,
+and metrics contracts remain in place.
 
-Before any cutover, Child 4 must establish the value and disposition of each
-existing disk/state path, map parent guest-local workspace versus profile host
-workspace semantics, and preserve an owner-reviewed rollback. It must not
-adopt a standalone parent disk as a profile overlay or run two writable guests
-with conflicting identities. Child 3 changes no owner VM, persistent state,
-workspace or credential store.
+Any later cutover must separately establish the value and disposition of each
+existing disk/state path, map guest-local versus host-assigned workspace
+semantics, preserve owner credentials and authentication boundaries, and
+provide an owner-reviewed rollback. It must not adopt a standalone parent disk
+as a profile overlay or run two writable guests with conflicting identities.
+No owner VM lifecycle operation or state cutover was performed for this change.

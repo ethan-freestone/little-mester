@@ -22,6 +22,7 @@ from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+PARENT_SCANNER_REFERENCE_SHA = "02506acc74152336e723f3261a684649e95bdce7"
 OWNER_ACCEPTANCE_PATH = ROOT / "tools/vm-owner-acceptance"
 OWNER_ACCEPTANCE_LOADER = importlib.machinery.SourceFileLoader(
     "scanner_fixture_owner_acceptance", str(OWNER_ACCEPTANCE_PATH))
@@ -598,22 +599,43 @@ class ProcessScanTests(unittest.TestCase):
             raise unittest.SkipTest(
                 "NOT RUN: local validation skips the privileged scanner installation "
                 "under /usr/local/lib")
-        resolved = owner_acceptance.git(ROOT, "rev-parse", "--verify", "HEAD^{commit}")
-        if resolved.returncode:
-            raise AssertionError("could not resolve exact source candidate for trusted fixture")
-        cls.candidate_sha = resolved.stdout.decode("ascii").strip()
-        # CI bootstraps this exact candidate through the public VM CLI on a
-        # fresh disposable runner. A second ad-hoc /usr/local prefix would
-        # bypass the enrolled fixed runtime root and is intentionally omitted.
-        cls.protected_root = owner_acceptance.install_path(cls.candidate_sha)
         if not pathlib.Path(owner_acceptance.PROFILE_CONTROL_ENTRY).is_file():
             raise AssertionError(
                 "privileged scanner tests require public hosted profile-control bootstrap")
+        # The parent scanner is no longer part of API 3. Install its exact,
+        # previously qualified API-2 SHA through the public runtime protocol
+        # into the disposable runner's immutable runtime root.
+        cls.candidate_sha = PARENT_SCANNER_REFERENCE_SHA
+        files = owner_acceptance.candidate_runtime_commit(ROOT, cls.candidate_sha)
+        if not {"scripts/parent-readonly-safety-gate.py",
+                "lib/vm/parent-state.py"} <= set(files):
+            raise AssertionError("historical scanner SHA lacks its exact scanner inventory")
+        archive = owner_acceptance.runtime_archive_from_git(ROOT, cls.candidate_sha)
+        proof = owner_acceptance.runtime_git_proof(ROOT, cls.candidate_sha, files)
+        request = {
+            "schema_version": 1,
+            "operation": "runtime-install",
+            "runtime_sha": cls.candidate_sha,
+            "proof_bytes": len(proof),
+            "payload_bytes": len(archive),
+        }
+        envelope = (json.dumps(
+            request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        installed = _scanner_sudo_run(
+            [owner_acceptance.SUDO, "-n", str(owner_acceptance.PROFILE_CONTROL_ENTRY)],
+            input=envelope + proof + archive, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=180, check=False)
+        if installed.returncode:
+            raise AssertionError(
+                "public profile-control helper refused the exact API-2 scanner fixture: "
+                + installed.stderr.decode("utf-8", "replace")[:2048])
+        cls.protected_root = owner_acceptance.verify_install(
+            ROOT, cls.candidate_sha, files=files)
         try:
-            owner_acceptance.verify_install(ROOT, cls.candidate_sha)
+            owner_acceptance.verify_install(ROOT, cls.candidate_sha, files=files)
         except Exception as error:
             raise AssertionError(
-                f"public bootstrap did not install the exact protected scanner runtime: {error}") from error
+                f"public helper did not install the exact protected scanner runtime: {error}") from error
         cls.protected_helper = cls.protected_root / "scripts/parent-readonly-safety-gate.py"
         cls.protected_state = cls.protected_root / "lib/vm/parent-state.py"
 

@@ -99,7 +99,7 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
 
     def test_runner_ancestry_preparation_is_idempotent(self):
         first = self._run("update")
-        second = self._run("install")
+        second = self._run("update")
         self.assertEqual(first.returncode, 0, first.stderr.decode("utf-8", "replace"))
         self.assertEqual(second.returncode, 0, second.stderr.decode("utf-8", "replace"))
         self.assertEqual(self.opt_chmod_log.read_text(encoding="ascii"), "go-w -- /opt\n")
@@ -210,23 +210,22 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertEqual(timed_out.returncode, 124)
         self.assertIn(b"classification=timeout", timed_out.stderr)
 
-    def test_both_workflow_jobs_have_separately_bounded_update_and_install_steps(self):
+    def test_transient_and_profile_jobs_have_separately_bounded_update_and_install_steps(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         transient = workflow.split("  transient-qemu-integration:", 1)[1].split(
             "  # ── 5. Exploratory systemd namespace", 1)[0]
-        production = workflow.split("  production-systemd-vm-acceptance:", 1)[1].split(
-            "  # Actual workspace services", 1)[0]
-        for job in (transient, production):
+        profile = workflow.split("  vm-profile-integration:", 1)[1]
+        for job in (transient, profile):
             self.assertIn("run: bash tests/ci-kvm-host-dependencies.sh update", job)
             self.assertIn("bash tests/ci-kvm-host-dependencies.sh install", job)
             self.assertIn("timeout-minutes: 4", job)
             self.assertIn("timeout-minutes: 10", job)
             self.assertLess(job.index("ci-kvm-host-dependencies.sh update"),
                             job.index("ci-kvm-host-dependencies.sh install"))
-        self.assertIn("id: host_dependencies", production)
-        self.assertIn("steps.host_dependencies.outcome == 'success'", production)
+        self.assertIn("id: host_dependencies", profile)
+        self.assertIn("steps.host_dependencies.outcome == 'success'", profile)
         self.assertNotIn("needs:", transient)
-        self.assertNotIn("needs:", production)
+        self.assertNotIn("needs:", profile)
 
     def test_unit_contract_bootstrap_uses_shared_opt_ancestry_preparation(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

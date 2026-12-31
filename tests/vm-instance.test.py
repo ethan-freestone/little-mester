@@ -300,6 +300,117 @@ class InstanceDescriptorTests(unittest.TestCase):
                             for state in raised.exception.states.values()))
         self.assertEqual(len(calls), len(units))
 
+    def test_profile_stop_uses_one_absolute_deadline_for_preflight_jobs_and_stop(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+        clock = [100.0]
+        show_counts = {unit: 0 for unit in units}
+        calls = []
+
+        def systemctl(argv, **kwargs):
+            calls.append((argv, kwargs))
+            clock[0] += 0.25
+            if "show" in argv:
+                unit = argv[-1]
+                show_counts[unit] += 1
+                state = self._state(
+                    unit,
+                    active="active" if show_counts[unit] == 1 else "inactive",
+                    pid="123" if show_counts[unit] == 1 else "0")
+                return subprocess.CompletedProcess(argv, 0, state, "")
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (mock.patch.object(instance_module.time, "monotonic",
+                                side_effect=lambda: clock[0]),
+              mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl)):
+            result = instance_module.stop_active_instance_services(
+                instance, timeout=60, deadline=106.0)
+
+        self.assertEqual(result.deadline, 106.0)
+        self.assertEqual(
+            [kwargs["timeout"] for _argv, kwargs in calls],
+            [6.0, 5.75, 5.5, 5.25, 5.0, 4.75, 4.5, 4.25, 4.0, 3.75])
+        self.assertEqual(sum("stop" in argv for argv, _kwargs in calls), 1)
+
+    def test_profile_stop_accepts_only_a_rechecked_fully_absent_post_stop_graph(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+
+        def run_graph(post_states):
+            show_counts = {unit: 0 for unit in units}
+            calls = []
+
+            def systemctl(argv, **_kwargs):
+                calls.append(argv)
+                if "show" in argv:
+                    unit = argv[-1]
+                    show_counts[unit] += 1
+                    if show_counts[unit] == 1:
+                        payload = self._state(unit, active="active", pid="123")
+                    else:
+                        payload = post_states[unit]
+                    return subprocess.CompletedProcess(argv, 0, payload, "")
+                if "list-jobs" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+                return subprocess.CompletedProcess(argv, 0)
+
+            with mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl):
+                return instance_module.stop_active_instance_services(instance), calls, show_counts
+
+        absent = {unit: self._state(unit, load="not-found") for unit in units}
+        result, calls, show_counts = run_graph(absent)
+        self.assertTrue(all(state["LoadState"] == "not-found"
+                            for state in result.states.values()))
+        self.assertEqual(set(show_counts.values()), {3})
+        self.assertEqual(sum("list-jobs" in argv for argv in calls), 3)
+        self.assertEqual(sum("stop" in argv for argv in calls), 1)
+
+        mixed = {
+            unit: (self._state(unit, load="not-found")
+                   if index == 0 else self._state(unit, active="inactive"))
+            for index, unit in enumerate(units)
+        }
+        with self.assertRaisesRegex(instance_module.InvalidInstance, "mixed or ambiguous"):
+            run_graph(mixed)
+
+    def test_profile_stop_runs_pre_stop_proof_after_state_and_job_preflight(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+        events = []
+        show_counts = {unit: 0 for unit in units}
+
+        def systemctl(argv, **_kwargs):
+            if "show" in argv:
+                unit = argv[-1]
+                show_counts[unit] += 1
+                active = "active" if show_counts[unit] == 1 else "inactive"
+                pid = "123" if active == "active" else "0"
+                events.append("show")
+                return subprocess.CompletedProcess(
+                    argv, 0, self._state(unit, active=active, pid=pid), "")
+            if "list-jobs" in argv:
+                events.append("jobs")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            events.append("stop")
+            return subprocess.CompletedProcess(argv, 0)
+
+        def before_stop():
+            events.append("effective-config-recheck")
+
+        with mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl):
+            instance_module.stop_active_instance_services(
+                instance, before_stop=before_stop)
+
+        pre_stop = events.index("effective-config-recheck")
+        stop = events.index("stop")
+        self.assertLess(events.index("jobs"), pre_stop)
+        self.assertGreater(events[pre_stop + 1:].count("jobs"), 0)
+        self.assertLess(pre_stop, stop)
+
     def test_shared_stop_refuses_residual_service_after_successful_stop(self):
         instance = instance_module.Instance.singleton()
         units = instance_module.systemd_unit_names(instance)

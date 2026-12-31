@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Private persistent-parent state, lifecycle lock, and read-only status."""
+"""Historical persistent-parent state contract with a retired CLI entrypoint."""
 
 from __future__ import annotations
 
-import argparse
 import copy
 import fcntl
 import hashlib
@@ -3050,153 +3049,9 @@ def stop_exec_transition(identity: dict, *, term_grace_ms: int = 5000, settle_ms
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("status", "recover", "reconcile", "stop", "ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "models-check", "term-check", "telemetry-check"))
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--continue", action="store_true", dest="continue_session")
-    parser.add_argument("--token")
-    parser.add_argument("--prior-token")
-    parser.add_argument("--model")
-    parser.add_argument("--term")
-    recovery_mode = parser.add_mutually_exclusive_group()
-    recovery_mode.add_argument("--dry-run", action="store_true", help="preview recovery (the default)")
-    recovery_mode.add_argument("--execute", action="store_true",
-                               help="explicitly recover fully verified orphan children")
-    args = parser.parse_args()
-    if args.command not in ("recover", "reconcile") and (args.dry_run or args.execute):
-        parser.error("--dry-run/--execute is only valid with recover/reconcile")
-    if args.continue_session and args.command != "tui":
-        parser.error("--continue is only valid with tui")
-    if args.command in ("ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "models-check", "term-check", "telemetry-check") and args.json:
-        parser.error("--json is not valid with interactive/fixed remote parent commands")
-    if args.command == "history-probe":
-        if not args.token or not args.model:
-            parser.error("history-probe requires --token and --model")
-    elif args.command == "models-check":
-        if not args.model:
-            parser.error("models-check requires --model openai/<model-id>")
-    elif args.command == "term-check":
-        if not args.term:
-            parser.error("term-check requires --term")
-    elif args.token or args.prior_token or args.model or args.term:
-        parser.error("--token/--prior-token/--model are only valid with history-probe or models-check")
-    if args.command != "term-check" and args.term:
-        parser.error("--term is only valid with term-check")
-    try:
-        fixed_commands = {
-            "inspect": PARENT_INSPECT_COMMAND,
-            "canary-create": PARENT_CANARY_CREATE_COMMAND,
-            "canary-check": PARENT_CANARY_CHECK_COMMAND,
-            "canary-remove": PARENT_CANARY_REMOVE_COMMAND,
-            "network-check": PARENT_NETWORK_CHECK_COMMAND,
-            "tui-state": PARENT_TUI_STATE_COMMAND,
-            "protection-prepare": PARENT_PROTECTION_PREPARE_COMMAND,
-            "protection-check": PARENT_PROTECTION_CHECK_COMMAND,
-            "protection-cleanup": PARENT_PROTECTION_CLEANUP_COMMAND,
-            "auth-check": PARENT_AUTH_CHECK_COMMAND,
-            "telemetry-check": PARENT_TELEMETRY_BEHAVIOR_COMMAND,
-        }
-        if args.command == "history-probe":
-            fixed_commands[args.command] = parent_history_probe_command(
-                args.token, args.model, args.prior_token)
-        if args.command == "models-check":
-            fixed_commands[args.command] = parent_models_probe_command(args.model)
-        if args.command == "term-check":
-            fixed_commands[args.command] = parent_term_probe_command(args.term)
-        if args.command in ("ssh", "tui", *fixed_commands):
-            argv, descriptors = parent_ssh_plan(
-                attach_opencode=args.command == "tui" and not args.continue_session,
-                attach_continue=args.command == "tui" and args.continue_session,
-                remote_command=fixed_commands.get(args.command),
-                tty=args.command not in fixed_commands,
-            )
-            try:
-                # Keep the sealed memfds open in this process while OpenSSH reads
-                # their /proc/<caller>/fd paths. OpenSSH closes inherited FDs.
-                return _run_interactive_ssh(argv)
-            finally:
-                for fd in descriptors:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-        if args.command == "retire":
-            before = read_status()
-            if before.get("status") in ("NOT_CREATED", "RETIRED"):
-                print(f"Parent state: {before['status']}; no retirement action needed.")
-                return 0
-            disk = before.get("disk")
-            if not isinstance(disk, dict):
-                raise Refused("parent disk identity is unavailable; preserving all state")
-            phrase = _retirement_phrase(before.get("run_id"), disk.get("device"), disk.get("inode"))
-            print("This stops the identified parent and moves its complete disk/identity bundle into a retained private retirement directory.")
-            print(f"Parent status: {before.get('status')}; run identity: {before.get('run_id')}; disk identity: {disk.get('device')}:{disk.get('inode')}")
-            if not sys.stdin.isatty():
-                raise Refused("retirement requires an interactive terminal for explicit owner authorization")
-            try:
-                print(f"Type exactly: {phrase}")
-                confirmation = input("> ")
-            except (EOFError, KeyboardInterrupt):
-                print("Retirement cancelled; no parent state was changed.", file=sys.stderr)
-                return 3
-            try:
-                result = retire_parent(confirmation=confirmation, expected_identity=before)
-            except OSError as error:
-                raise Refused("retirement was interrupted at a recoverable boundary; preserve all state, inspect status, and rerun the identity confirmation") from error
-            print(f"Parent retired: bundle={result['retired_bundle']}; old disk retained; lifecycle lock retained")
-            return 0
-        if args.command == "factory-reset":
-            if not sys.stdin.isatty():
-                raise Refused("factory reset requires a controlling terminal for explicit owner authorization")
-            try:
-                result = factory_reset_parent()
-            except (EOFError, KeyboardInterrupt):
-                print("Factory reset cancelled; no state was deleted (a separately authorized stop may have completed).", file=sys.stderr)
-                return 3
-            print(f"Factory reset complete: {result['status']}; protected tooling and unrelated resources were not touched")
-            return 0
-        if args.command == "auth":
-            return parent_browser_auth()
-        if args.command == "recover":
-            result = recover_parent(execute=args.execute)
-        elif args.command == "reconcile":
-            result = stale_boot_reconciliation(execute=args.execute)
-        elif args.command == "stop":
-            result = request_supervisor_stop()
-        else:
-            result = read_status()
-    except Refused as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps(result, sort_keys=True))
-    else:
-        if args.command in ("recover", "reconcile"):
-            if result.get("dry_run"):
-                print(f"{args.command.title()} preview: {result['status']} (dry-run; action={result['action']})")
-            else:
-                print(f"{args.command.title()}: {result['status']} (action={result['action']}; disk retained)")
-            print(result.get("reason", ""))
-            return 0 if result["status"] in (
-                "NOT_CREATED", "UNPROVISIONED", "STOPPED", "RECOVERABLE", "RECONCILABLE",
-                "RECONCILIATION_PENDING") else 2
-        if args.command == "stop":
-            print(f"Parent supervisor stopped: run_id={result['run_id']}; persistent disk retained")
-            return 0
-        print(f"Parent: {result['status']}")
-        if result["status"] in ("RUNNING", "STARTING", "STOPPED", "UNPROVISIONED"):
-            disk = result["disk"]
-            print(f"Disk: {disk['path']} format={disk['format']} virtual_capacity_gib={disk['virtual_capacity_gib']}")
-            if disk["host_allocated_bytes"] is None:
-                print("Host allocation: disk not provisioned")
-            else:
-                print(f"Host allocation: {disk['host_allocated_bytes']} bytes; file length: {disk['file_bytes']} bytes")
-        if result["status"] in ("RUNNING", "STARTING"):
-            print(f"Run: {result['run_id']}")
-    return 0 if result["status"] in (
-        "NOT_CREATED", "RETIRED", "RETIRING", "UNPROVISIONED", "STOPPED", "STARTING", "RUNNING", "RECOVERABLE",
-        "RECONCILABLE") else 2
-
+    print("REFUSED: the parent lifecycle entrypoint is retired; use a named VM profile",
+          file=sys.stderr)
+    return 2
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared owner/CI acceptance for the fixed production systemd VM."""
+"""Shared compatibility checks and named-profile owner acceptance."""
 
 from __future__ import annotations
 
@@ -491,13 +491,14 @@ def _safe_output(value: bytes | str | None) -> str:
 def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
         operation: str = "fixed acceptance command", stream: bool = False,
         reporter=None, stage: Stage | None = None, progress_interval: float = 0,
-        progress=None) -> subprocess.CompletedProcess:
+        progress=None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     try:
         result = _STAGE_REPORTING.run_process(
             argv, timeout=timeout, capture=capture, stream=stream,
             output_limit=256 * 1024, reporter=reporter, stage=stage,
             operation=operation, progress_interval=progress_interval,
-            progress=progress, env={**os.environ, "LC_ALL": "C"})
+            progress=progress,
+            env=({**os.environ, "LC_ALL": "C"} if env is None else env))
     except subprocess.TimeoutExpired as error:
         output = _safe_output(error.stderr)
         detail = f"; stderr={output}" if output else ""
@@ -1359,21 +1360,12 @@ def _workspace_host_file_identity(path: pathlib.Path, *, owner_uid: int,
     return info.st_dev, info.st_ino
 
 
-def _workspace_immediate_no_sync_guest_exec(
-        context: object, command: str, *, operation: str) -> None:
-    if context is not None:
-        raise ValueError("singleton workspace probe does not accept guest context")
-    _guest_ssh(command, operation=operation)
-
-
 def workspace_immediate_no_sync_probe(workspace: pathlib.Path, *, owner_uid: int,
-                                      owner_gid: int, guest_exec=None,
+                                      owner_gid: int, guest_exec,
                                       guest_context: object = None) -> None:
-    """Prove both write/close/new-open directions without fsync or retry."""
-    if guest_exec is None:
-        if guest_context is not None:
-            raise ValueError("guest context requires an explicit workspace executor")
-        guest_exec = _workspace_immediate_no_sync_guest_exec
+    """Prove both write/close/new-open directions using an explicit guest executor."""
+    if not callable(guest_exec):
+        raise ValueError("workspace no-sync probe requires an explicit guest executor")
     workspace = pathlib.Path(workspace)
     host_name = ".lm-workspace-host-" + uuid.uuid4().hex
     guest_name = ".lm-workspace-guest-" + uuid.uuid4().hex
@@ -1459,73 +1451,6 @@ def workspace_immediate_no_sync_probe(workspace: pathlib.Path, *, owner_uid: int
         raise AcceptanceError("workspace no-sync fixture cleanup could not be verified")
 
 
-def verify_workspace_immediate_no_sync(workspace: pathlib.Path, *, owner_uid: int,
-                                       owner_gid: int) -> None:
-    """Run the shared no-sync probe through the singleton guest SSH route."""
-    workspace_immediate_no_sync_probe(
-        workspace, owner_uid=owner_uid, owner_gid=owner_gid)
-
-
-def _host_metrics_check() -> None:
-    _guest_ssh(host_metrics_contract_command(), operation="verify_host_metrics_transport")
-
-
-def _guest_ssh(command: str, *, timeout: int = 30,
-               operation: str = "run fixed guest SSH check") -> None:
-    key = pathlib.Path("/etc/little-mester-vm/control_ed25519").read_bytes()
-    known = pathlib.Path("/etc/little-mester-vm/known_hosts").read_bytes()
-    runtime = pathlib.Path(f"/run/user/{os.getuid()}")
-    info = os.lstat(runtime)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise AcceptanceError("private owner runtime directory is unavailable or unsafe")
-    with tempfile.TemporaryDirectory(prefix="lm-system-accept-", dir=runtime) as directory:
-        key_path, hosts_path = pathlib.Path(directory) / "identity", pathlib.Path(directory) / "known_hosts"
-        key_path.write_bytes(key)
-        key_path.chmod(0o600)
-        hosts_path.write_bytes(known)
-        hosts_path.chmod(0o600)
-        run(["/usr/bin/ssh", "-F", "/dev/null", "-p", "22222", "-i", str(key_path),
-             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={hosts_path}",
-             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
-             "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
-             "mester@127.0.0.1", f"/bin/bash -lc {shlex.quote(command)}"],
-            timeout=timeout, operation=operation)
-
-
-def _tui_check(root: pathlib.Path) -> None:
-    try:
-        _TUI_ACCEPTANCE.qualify_tui(
-            [str(root / "lab-vm"), "system", "tui"],
-            {**os.environ, "TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"})
-    except _TUI_ACCEPTANCE.TuiAcceptanceError as error:
-        raise AcceptanceError(str(error)) from error
-
-
-def _lifecycle_preflight(root: pathlib.Path) -> None:
-    """Resolve owner-side dependencies and protected credentials before starting QEMU."""
-    try:
-        import pexpect  # noqa: F401
-    except ImportError as error:
-        raise AcceptanceError("python3-pexpect is required for OpenCode TUI acceptance") from error
-    for tool in ("/usr/bin/ssh", "/usr/bin/ss", "/usr/bin/stat"):
-        if not os.path.isfile(tool) or not os.access(tool, os.X_OK):
-            raise AcceptanceError(f"fixed owner acceptance dependency is unavailable: {pathlib.Path(tool).name}")
-    runtime = pathlib.Path(f"/run/user/{os.getuid()}")
-    info = os.lstat(runtime)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise AcceptanceError("private owner runtime directory is unavailable or unsafe")
-    control_gid = grp.getgrnam("lm-vm-control").gr_gid
-    if control_gid not in os.getgroups() and control_gid != os.getegid():
-        raise AcceptanceError("invoking process lacks effective lm-vm-control group membership")
-    for path, gid, mode in ((pathlib.Path("/etc/little-mester-vm/control_ed25519"), control_gid, 0o640),
-                            (pathlib.Path("/etc/little-mester-vm/known_hosts"), 0, 0o644)):
-        info = os.lstat(path)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != gid
-                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1):
-            raise AcceptanceError(f"fixed SSH credential asset is not safely deployed: {path.name}")
-
-
 def _proxy_policy_checks(proxy_path: pathlib.Path | None = None) -> None:
     path = (pathlib.Path("/usr/lib/little-mester-vm/proxy.py")
             if proxy_path is None else pathlib.Path(proxy_path))
@@ -1553,274 +1478,11 @@ def _proxy_policy_checks(proxy_path: pathlib.Path | None = None) -> None:
             raise AcceptanceError("egress proxy policy allowed a private or link-local destination")
 
 
-def _initial_running_state(vm: dict[str, str], proxy: dict[str, str]) -> bool:
-    states = {UNIT: vm, PROXY_UNIT: proxy}
-    states.update({unit: service_state(unit) for unit in (WORKSPACE_UNIT, METRICS_UNIT)})
-    running = []
-    for unit, state in states.items():
-        active = state.get("ActiveState") == "active"
-        pid = int(state.get("MainPID", "0"))
-        if ((active and pid <= 1)
-                or (state.get("ActiveState") in ("inactive", "failed") and pid != 0)
-                or state.get("ActiveState") not in ("active", "inactive", "failed")):
-            raise AcceptanceError(f"unit state is ambiguous; preserving it without lifecycle changes: {unit}")
-        running.append(active)
-    if any(value != running[0] for value in running[1:]):
-        raise AcceptanceError("fixed VM service lifecycle state is ambiguous; preserving all units")
-    return running[0]
-
-
-def _restore_initial_state(root: pathlib.Path, was_running: bool, *,
-                           timeout: int = 45) -> tuple[dict[str, str], dict[str, str]]:
-    operation = "up" if was_running else "down"
-    run([str(root / "lab-vm"), "system", operation], timeout=1005 if was_running else 60,
-        operation=f"restore_initial_vm_state_{operation}")
-    deadline = time.monotonic() + timeout
-    previous: tuple[tuple[str | None, str | None, str | None], ...] | None = None
-    stable_samples = 0
-    states: tuple[dict[str, str], ...] = ()
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        states = tuple(service_state(unit, timeout=remaining) for unit in SYSTEM_UNITS)
-        if was_running:
-            restored = all(state.get("ActiveState") == "active"
-                           and int(state.get("MainPID", "0")) > 1 for state in states)
-        else:
-            restored = all(state.get("ActiveState") in ("inactive", "failed")
-                           and state.get("MainPID") == "0" for state in states)
-        signature = tuple((state.get("ActiveState"), state.get("MainPID"), state.get("Result"))
-                          for state in states)
-        if restored and signature == previous:
-            stable_samples += 1
-            if stable_samples >= 2:
-                return states[0], states[1]
-        else:
-            stable_samples = 0
-        previous = signature
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(0.1, remaining))
-    raise AcceptanceError(
-        f"initial lifecycle state did not settle within {timeout}s "
-        f"(initially_running={was_running}): {states}")
-
-
-def _require_normal_stop(timeout: int = 30) -> None:
-    """Wait for both systemd stop jobs to finish, rejecting failures and live PIDs."""
-    deadline = time.monotonic() + timeout
-    states: dict[str, dict[str, str]] = {}
-    while True:
-        states = {}
-        pending = False
-        for unit in SYSTEM_UNITS:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AcceptanceError(f"unit shutdown did not complete within {timeout}s: {states}")
-            state = service_state(unit, timeout=remaining)
-            states[unit] = state
-            active = state.get("ActiveState")
-            raw_pid = state.get("MainPID")
-            if raw_pid is None:
-                raise AcceptanceError(f"systemd omitted MainPID during normal shutdown: {unit} ({state})")
-            pid = int(raw_pid)
-            if active == "failed":
-                raise AcceptanceError(f"unit entered failed state during normal shutdown: {unit} ({state})")
-            if active == "inactive":
-                if pid != 0:
-                    raise AcceptanceError(f"inactive unit has an unexpected live MainPID: {unit} ({state})")
-                if state.get("Result") != "success":
-                    raise AcceptanceError(f"unit did not stop cleanly: {unit} ({state})")
-                continue
-            if active == "deactivating":
-                # A live MainPID is expected only while systemd completes this stop job.
-                if pid < 0 or pid == 1:
-                    raise AcceptanceError(f"deactivating unit has an unexpected MainPID: {unit} ({state})")
-                pending = True
-                continue
-            raise AcceptanceError(f"unit was not stopped and is not completing shutdown: {unit} ({state})")
-        if not pending:
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AcceptanceError(f"unit shutdown did not complete within {timeout}s: {states}")
-        time.sleep(min(0.1, remaining))
-
 
 def accept(root: pathlib.Path, progress=None) -> int:
-    timer = StageTimer()
-    initial_vm, initial_proxy = verify(root, progress=progress, require_workspace=True)
-    vm_running = _initial_running_state(initial_vm, initial_proxy)
-    sys.dont_write_bytecode = True
-    _lifecycle_preflight(root)
-    workspace_policy = _load_workspace_policy(root)
-    workspace_assignment = _optional_workspace_assignment(
-        workspace_policy, uid=os.getuid(), required=True)
-    if workspace_assignment is None:
-        raise AcceptanceError("owner acceptance requires its verified workspace assignment")
-    _proxy_policy_checks()
-    before_disk = disk_identity()
-    _mark(progress, "preflight", initial_vm_running=vm_running,
-          initial_vm_state=initial_vm, initial_proxy_state=initial_proxy,
-          disk_identity={"device": before_disk[0], "inode": before_disk[1]})
-    _mark(progress, "proxy_private_target_policy")
-    print("system_vm_gate=proxy_private_target_policy:PASS")
-    marker = f".lm-system-accept-{uuid.uuid4().hex}"
-    expected = f"systemd-owner-acceptance-{uuid.uuid4().hex}"
-    _mark(progress, "lifecycle_started", lifecycle_started=True,
-          restoration_outcome="PENDING")
-    stage = "guest_readiness_ssh"
-    operation = "start_initial_vm"
-    try:
-        with timer.timed_stage(Stage.INITIAL_VM_START_READINESS):
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
-                operation=operation, capture=False, stream=True, reporter=timer,
-                stage=Stage.INITIAL_VM_START_READINESS, progress_interval=15,
-                progress=_lifecycle_progress(SYSTEM_UNITS))
-            operation = "wait_for_initial_guest_readiness"
-            first = _wait_active(UNIT, operation=operation)
-            _verify_workspace_daemon_privileges()
-        _mark(progress, "guest_readiness_ssh")
-        print("system_vm_gate=guest_readiness_ssh:PASS")
-        stage = "network_boundaries"
-        operation = "verify_duplicate_start_is_idempotent"
-        run([str(root / "lab-vm"), "system", "up"], timeout=60, operation=operation)
-        duplicate = service_state(UNIT)
-        if duplicate.get("MainPID") != first.get("MainPID"):
-            raise AcceptanceError("duplicate start replaced the active QEMU MainPID")
-        operation = "verify_initial_network_boundaries"
-        with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
-            _network_checks(first)
-        _mark(progress, "network_boundaries")
-        print("system_vm_gate=network_boundaries:PASS")
-        stage = "host_metrics_transport"
-        operation = "verify_host_metrics_transport"
-        with timer.timed_stage(Stage.HOST_METRICS_TRANSPORT):
-            _host_metrics_check()
-        _mark(progress, "host_metrics_transport")
-        print("system_vm_gate=host_metrics_transport:PASS source=host")
-        stage = "workspace_immediate_coherence"
-        operation = "verify_workspace_write_close_without_sync"
-        with timer.timed_stage(Stage.WORKSPACE_IMMEDIATE_COHERENCE):
-            verify_workspace_immediate_no_sync(
-                workspace_assignment.path, owner_uid=workspace_assignment.uid,
-                owner_gid=pwd.getpwuid(workspace_assignment.uid).pw_gid)
-        _mark(progress, "workspace_immediate_coherence")
-        print("system_vm_gate=workspace_immediate_coherence:PASS sync_before_observation=not_requested")
-        stage = "persistence_fixture"
-        operation = "create_and_verify_persistence_marker"
-        with timer.timed_stage(Stage.PERSISTENCE_FIXTURE):
-            _guest_ssh(_guest_persistence_marker_command("create", marker, expected),
-                       operation=operation)
-        stage = "direct_egress_blocked"
-        operation = "verify_direct_egress_is_blocked"
-        with timer.timed_stage(Stage.DIRECT_EGRESS_BLOCKED):
-            _guest_ssh(direct_egress_blocked_command(),
-                       operation=operation)
-        _mark(progress, "direct_egress_blocked")
-        print("system_vm_gate=direct_egress_blocked:PASS")
-        stage = "opencode_tui"
-        operation = "exercise_opencode_tui"
-        with timer.timed_stage(Stage.OPENCODE_TUI):
-            _tui_check(root)
-        _mark(progress, "opencode_tui")
-        print("system_vm_gate=opencode_tui:PASS")
-        stage = "same_disk_persistence"
-        with timer.timed_stage(Stage.CLEAN_VM_SHUTDOWN):
-            operation = "stop_vm_cleanly_before_restart"
-            run([str(root / "lab-vm"), "system", "down"], timeout=60, operation=operation)
-            operation = "verify_clean_vm_shutdown"
-            _require_normal_stop()
-            operation = "verify_disk_identity_after_shutdown"
-            if disk_identity() != before_disk:
-                raise AcceptanceError("fixed disk identity changed during shutdown")
-        with timer.timed_stage(Stage.SAME_DISK_RESTART_READINESS):
-            operation = "restart_vm_on_same_disk"
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
-                operation=operation, capture=False, stream=True, reporter=timer,
-                stage=Stage.SAME_DISK_RESTART_READINESS, progress_interval=15,
-                progress=_lifecycle_progress(SYSTEM_UNITS))
-            operation = "wait_for_restarted_guest_readiness"
-            restarted = _wait_active(UNIT, operation=operation)
-            operation = "verify_disk_identity_after_restart"
-            if disk_identity() != before_disk:
-                raise AcceptanceError("fixed disk identity changed across restart")
-            operation = "verify_persistence_marker_after_restart"
-            _guest_ssh(_guest_persistence_marker_command("verify", marker, expected),
-                       operation=operation)
-            operation = "remove_persistence_marker"
-            _guest_ssh(_guest_persistence_marker_command("remove", marker, expected),
-                       operation=operation)
-            operation = "verify_restarted_network_boundaries"
-            with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
-                _network_checks(restarted)
-        _mark(progress, "same_disk_persistence")
-        _mark(progress, "final_vm_state", final_vm_state=restarted,
-              final_proxy_state=service_state(PROXY_UNIT),
-              final_workspace_state=service_state(WORKSPACE_UNIT),
-              final_metrics_state=service_state(METRICS_UNIT),
-              disk_identity={"device": before_disk[0], "inode": before_disk[1]},
-              restoration_outcome="NOT_REQUIRED_SUCCESS_VM_LEFT_RUNNING")
-        print("system_vm_gate=same_disk_persistence:PASS")
-        print("system_vm_gate=final_vm_state:PASS")
-        print(f"system_vm_accept=PASS disk_device={before_disk[0]} disk_inode={before_disk[1]} final=RUNNING")
-        print("system_vm_result=PASS")
-        return 0
-    except BaseException as failure:
-        print("system_vm_result=FAIL")
-        if isinstance(failure, AcceptanceError):
-            reason = str(failure)
-        elif isinstance(failure, OSError):
-            reason = f"{type(failure).__name__}: {failure.strerror or 'operation failed'}"
-        elif isinstance(failure, subprocess.TimeoutExpired):
-            reason = f"command timed out after {failure.timeout}s; captured output omitted"
-        else:
-            reason = "exception detail omitted to avoid recording guest or terminal output"
-        diagnostic = {
-            "stage": stage,
-            "operation": operation,
-            "exception_type": type(failure).__name__,
-            "cause_type": type(failure.__cause__).__name__ if failure.__cause__ else None,
-            "reason": reason[:1600],
-        }
-        try:
-            _mark(progress, "failure_diagnostic", failure_diagnostic=diagnostic)
-        except BaseException:
-            # Diagnostic persistence must never prevent lifecycle restoration.
-            pass
-        # Restore the initial lifecycle state on failure, including an already-running owner VM.
-        try:
-            restored = _restore_initial_state(root, vm_running)
-        except BaseException as restore_error:
-            observed = {}
-            for unit in SYSTEM_UNITS:
-                try:
-                    observed[unit] = service_state(unit)
-                except BaseException:
-                    observed[unit] = {"ActiveState": "UNAVAILABLE", "MainPID": "UNAVAILABLE"}
-            restore_reason = (str(restore_error) if isinstance(restore_error, AcceptanceError)
-                              else f"{type(restore_error).__name__}; details omitted for safety")
-            try:
-                _mark(progress, "restoration", restoration_outcome="FAIL",
-                      restoration_error=type(restore_error).__name__,
-                      restoration_reason=restore_reason[:1600],
-                      restoration_observed_state=observed)
-            except BaseException:
-                pass
-            raise AcceptanceError(
-                f"{stage}/{operation} failed ({type(failure).__name__}: {reason}); "
-                f"initial running={vm_running} state could not be restored "
-                f"({restore_reason[:500]})") from restore_error
-        try:
-            _mark(progress, "restoration", restoration_outcome="PASS",
-                  restored_vm_state=restored[0], restored_proxy_state=restored[1])
-        except BaseException:
-            # State restoration succeeded; a report write failure cannot undo it.
-            pass
-        if isinstance(failure, (KeyboardInterrupt, SystemExit)):
-            raise
-        raise AcceptanceError(
-            f"{stage}/{operation} failed ({type(failure).__name__}: {reason})") from failure
-
+    """Refuse the retired fixed-singleton acceptance route without touching state."""
+    raise AcceptanceError(
+        "fixed-singleton acceptance is retired; qualify an explicitly named profile")
 
 def _profile_target_identity(target: dict) -> tuple:
     """Return the immutable selected-profile context carried by the fixed helper."""
@@ -1872,14 +1534,16 @@ def _profile_target_identity(target: dict) -> tuple:
             or re.fullmatch(r"lmv-[0-9a-f]{12}", target["metrics_user"]) is None):
         raise AcceptanceError("fixed profile verification returned invalid runtime paths")
     if workspace is not None:
-        if (not isinstance(workspace, dict)
-                or set(workspace) != {"path", "device", "inode", "mount_id",
-                                      "owner_uid", "owner_gid"}
-                or not isinstance(workspace.get("path"), str)
-                or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
-                or any(type(workspace.get(key)) is not int or workspace[key] <= 0
-                       for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
-                or workspace["owner_uid"] != target["owner_uid"]):
+        if (type(workspace) is dict and workspace == {"kind": "guest-local"}):
+            pass
+        elif (not isinstance(workspace, dict)
+              or set(workspace) != {"path", "device", "inode", "mount_id",
+                                    "owner_uid", "owner_gid"}
+              or not isinstance(workspace.get("path"), str)
+              or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
+              or any(type(workspace.get(key)) is not int or workspace[key] <= 0
+                     for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
+              or workspace["owner_uid"] != target["owner_uid"]):
             raise AcceptanceError("fixed profile verification returned invalid workspace identity")
     for role in roles:
         service = services[role]
@@ -1916,8 +1580,9 @@ def accept_profile(target: dict, *, verify_target, lifecycle, guest_exec,
     as root, and this routine never changes the profile's pinned runtime.
     """
     initial_identity = _profile_target_identity(target)
-    if target["workspace"] is None:
-        raise AcceptanceError("profile acceptance requires a verified workspace assignment")
+    if (target["workspace"] is None
+            or target["workspace"] == {"kind": "guest-local"}):
+        raise AcceptanceError("profile acceptance requires a verified host workspace assignment")
     if (not isinstance(tui_argv, list) or not tui_argv
             or not isinstance(tui_env, dict)
             or any(not isinstance(key, str) or not isinstance(value, str)

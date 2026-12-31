@@ -358,9 +358,12 @@ def workflow_job(name):
 job = workflow_job('transient-qemu-integration')
 vm_unit_job = workflow_job('vm-unit-contract')
 diagnostics_job = workflow_job('systemd-namespace-diagnostics')
-production_job = workflow_job('production-systemd-vm-acceptance')
 workspace_job = workflow_job('vm-workspace-services')
 profile_job = workflow_job('vm-profile-integration')
+singleton_harness_mentions = [
+    line.strip() for line in workflow_text.splitlines()
+    if 'tests/ci-kvm-system-unit.py' in line
+]
 session_contract = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/parent-session-contract.py'
 session_contract_text = session_contract.read_text()
 profile_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-profile.py'
@@ -384,33 +387,33 @@ state_tests = pathlib.Path(sys.argv[1]).with_name('ci-kvm-stage-state.test.py').
 wrapper = pathlib.Path(sys.argv[1]).with_name('ci-kvm-capability.sh').read_text()
 assert 'pull_request:' in workflow_text and 'types: [opened, synchronize, reopened]' in workflow_text
 assert 'name: VM guest integration tests' in job
-assert 'name: VM default instance integration tests' in production_job
 assert 'name: VM profile integration tests' in profile_job
+assert 'name: VM workspace production services' in workspace_job
+assert 'production-systemd-vm-acceptance' not in workflow_text
+assert singleton_harness_mentions == [
+    'run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control',
+    'run: python3 tests/ci-kvm-system-unit.py --namespace-diagnostics',
+]
 assert job.count('if:') == 1 and job.count('if: always()') == 1
-assert 'needs:' not in job and 'needs:' not in production_job and 'needs:' not in profile_job
+assert 'needs:' not in job and 'needs:' not in workspace_job and 'needs:' not in profile_job
 assert 'tests/ci-kvm-system-unit.py' not in job
-assert 'steps.smoke_cleanup.outcome' not in production_job
-assert "if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}" in production_job
+assert "if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}" in profile_job
 assert 'm2-qemu-acceptance' not in workflow_text
 assert 'workflow_dispatch:' not in workflow_text
 assert 'github.event.pull_request.head.sha || github.sha' in job
 assert 'pr_merge_commit_second_parent' in job and 'source_head_sha=' in job
-assert 'github.event.pull_request.head.sha || github.sha' in production_job
-assert 'pr_merge_commit_second_parent' in production_job and 'source_head_sha=' in production_job
 assert 'timeout-minutes: 90' in job
-assert 'timeout-minutes: 90' in production_job
 assert 'timeout-minutes: 90' in profile_job
 assert 'timeout-minutes: 15' in diagnostics_job
 assert 'python3 tests/ci-kvm-system-unit.py --namespace-diagnostics' in diagnostics_job
 assert 'needs:' not in diagnostics_job
 assert '/dev/kvm' not in diagnostics_job and 'accel=kvm' not in diagnostics_job
 assert 'tests/ci-kvm-system-unit.py' not in job
-assert 'tests/ci-kvm-system-unit.py' in production_job
-assert 'workflow_sha=' in production_job and 'source_head_sha=' in production_job
-assert 'pr_merge_commit_second_parent' in production_job
-assert 'Exercise exact pinned production systemd VM unit on disposable hosted KVM' in production_job
-assert 'Require production systemd VM and proxy stopped' in production_job
-assert 'timeout-minutes: 45' in production_job
+assert 'tests/ci-kvm-system-unit.py --namespace-diagnostics' in diagnostics_job
+assert 'workflow_sha=' in profile_job and 'source_head_sha=' in profile_job
+assert 'pr_merge_commit_second_parent' in profile_job
+assert 'Exercise exact pinned production systemd VM unit on disposable hosted KVM' not in workflow_text
+assert 'Require production systemd VM and proxy stopped' not in workflow_text
 staged_invocations = [
     'bash tests/ci-kvm-stage.sh --stage prepare --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"',
@@ -541,20 +544,20 @@ assert 'terminate_oauth_bridge_groups' in text and 'bridge-process.json' in path
 assert 'oauth_cleanup_unproved' in text and 'oauth_evidence_is_clear' in text
 assert 'process_state' in text and "printf '?'" in text
 assert 'runs-on: ubuntu-26.04' in job
-assert 'runs-on: ubuntu-26.04' in production_job
+assert 'runs-on: ubuntu-26.04' in workspace_job
 assert 'runs-on: ubuntu-26.04' in profile_job
 assert 'contents: read' in workflow_text
 assert 'cancel-in-progress: true' in workflow_text
 assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in job
-assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in production_job
+assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in workspace_job
 assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in profile_job
 assert 'cache:' not in job
-assert 'cache:' not in production_job
+assert 'cache:' not in workspace_job
 assert 'cache:' not in profile_job
 assert 'cancel-in-progress: true' in workflow_text
-assert 'concurrency:' not in job and 'concurrency:' not in production_job and 'concurrency:' not in profile_job
-assert 'Prove final identity-safe cleanup' not in production_job
-assert 'tests/ci-kvm-profile.py' not in production_job
+assert ('concurrency:' not in job and 'concurrency:' not in workspace_job
+        and 'concurrency:' not in profile_job)
+assert 'tests/ci-kvm-system-unit.py' not in profile_job
 assert 'tests/ci-kvm-profile.py' in profile_job
 assert 'bootstrap_profile_control(sha)' in singleton_harness_text
 assert 'Install production host dependencies' in workspace_job
@@ -563,7 +566,7 @@ assert 'Run named-profile qualification with disposable host-local development t
 assert 'python3 tests/ci-kvm-profile.py --trust-preflight' not in profile_job
 assert profile_job.index('Install disposable-VM host dependencies') < profile_job.index(
     'Run named-profile qualification with disposable host-local development trust')
-assert 'Bootstrap exact disposable profile runtime for privileged scanner tests' in vm_unit_job
+assert 'Bootstrap profile control and historical scanner runtime' in vm_unit_job
 assert 'python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control' in vm_unit_job
 assert 'run: scripts/validate python-tests' in vm_unit_job
 assert 'Require named profile stopped' in profile_job

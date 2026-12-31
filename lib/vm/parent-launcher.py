@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Owner-invoked persistent parent up orchestration; never auto-launched."""
+"""Retired persistent-parent launcher; lifecycle entrypoints are disabled."""
 
 from __future__ import annotations
 
-import argparse
 import importlib.util
 import os
 import pathlib
@@ -14,7 +13,7 @@ import sys
 import time
 
 
-PARENT_LAUNCH_ENABLED = True
+PARENT_LAUNCH_ENABLED = False
 STARTUP_TIMEOUT_SECONDS = 900
 SUPERVISOR_COMPLETION_GRACE_SECONDS = 60
 
@@ -217,23 +216,9 @@ def up(capacity_gib: int = 64, *, home: str | None = None,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--capacity-gib", type=int, default=64)
-    parser.add_argument("--expected-disk-device", type=int)
-    parser.add_argument("--expected-disk-inode", type=int)
-    args = parser.parse_args()
-    if (args.expected_disk_device is None) != (args.expected_disk_inode is None):
-        parser.error("--expected-disk-device and --expected-disk-inode must be supplied together")
-    expected_disk_identity = None
-    if args.expected_disk_device is not None:
-        expected_disk_identity = (args.expected_disk_device, args.expected_disk_inode)
-    try:
-        status = up(args.capacity_gib, expected_disk_identity=expected_disk_identity)
-    except (OSError, ValueError, subprocess.SubprocessError, Refused) as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
-        return 2
-    print(f"RUNNING parent_id={status['parent_id']} run_id={status['run_id']}")
-    return 0
+    print("REFUSED: the parent lifecycle entrypoint is retired; use a named VM profile",
+          file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

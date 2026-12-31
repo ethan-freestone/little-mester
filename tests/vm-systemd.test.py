@@ -884,7 +884,9 @@ class SystemdPolicyTests(unittest.TestCase):
             base_path.chmod(0o444)
             profiles = []
             profile_disk_inodes = []
-            for name, ssh_port in (("profile-a", 22223), ("profile-b", 22226)):
+            for name, ssh_port, guest_local in (
+                    ("profile-a", 22223, False), ("profile-b", 22226, False),
+                    ("profile-local", 22229, True)):
                 vm_dir = root / name / "vm"
                 vm_dir.mkdir(parents=True, mode=0o700)
                 vm_dir.chmod(0o700)
@@ -958,9 +960,10 @@ class SystemdPolicyTests(unittest.TestCase):
                     proxy_port=listener_port(), metrics_port=ssh_port + 2,
                     metrics_socket=metrics_socket(profile_runtime / "metrics.sock"),
                     cpus=2, memory_mib=4096,
-                    workspace_path=pathlib.Path("/workspace"),
+                    workspace_path=(None if guest_local else pathlib.Path("/workspace")),
                     workspace_device=8, workspace_inode=19, workspace_mount_id=27,
-                    workspace_socket=profile_runtime / "virtiofs.sock")
+                    workspace_socket=profile_runtime / "virtiofs.sock",
+                    workspace_mode="guest-local" if guest_local else "host-assigned")
                 instance.qmp_socket = profile_runtime / "qmp.sock"
                 profiles.append((instance, artifacts))
 
@@ -1007,6 +1010,11 @@ class SystemdPolicyTests(unittest.TestCase):
                             if pins is not None:
                                 self.assertIn("backing=profile-base-qcow2", joined)
                                 self.assertNotIn(str(instance.base_path), joined)
+                                if instance.workspace_mode == "guest-local":
+                                    self.assertIsNone(instance.workspace_path)
+                                    self.assertNotIn("virtiofs", joined)
+                                else:
+                                    self.assertIn("virtiofs", joined)
                             else:
                                 self.assertIn("opaque=system-disk", joined)
                         finally:
@@ -1015,14 +1023,14 @@ class SystemdPolicyTests(unittest.TestCase):
 
             self.assertTrue(any(path == singleton_seed and policy[:3] == (0, service.pw_gid, 0o640)
                                 for path, policy in opened_policy))
-            self.assertEqual(sum(path == base_path for path, _policy in opened_policy), 2)
-            self.assertEqual(len(set(profile_disk_inodes)), 2,
+            self.assertEqual(sum(path == base_path for path, _policy in opened_policy), 3)
+            self.assertEqual(len(set(profile_disk_inodes)), 3,
                              "separate profiles must retain distinct overlay files")
             for instance, _pins in profiles:
                 self.assertTrue(any(path == instance.disk and policy[3] == os.O_RDWR
                                     for path, policy in opened_policy),
                                 "QEMU must keep opening writable profile disk descriptors")
-            self.assertEqual(len(proxy_listeners), 3)
+            self.assertEqual(len(proxy_listeners), 4)
             for listener in proxy_listeners:
                 listener.close()
             for listener in metrics_sockets:
@@ -1178,7 +1186,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 vm._verify_kvm_access()
         access.assert_called_once_with("/dev/kvm", vm.os.R_OK | vm.os.W_OK, effective_ids=True)
 
-    def test_sudoers_and_owner_cli_have_only_fixed_unit_and_operations(self):
+    def test_fixed_owner_cli_dispatch_is_retired(self):
         sudoers = (ROOT / "sudoers/little-mester-vm").read_text().splitlines()
         entries = [line for line in sudoers if line.startswith("%")]
         self.assertEqual(entries, [
@@ -1192,58 +1200,14 @@ class SystemdPolicyTests(unittest.TestCase):
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/stat --format=%f\\:%u\\:%g\\:%h -- /etc/sudoers.d/little-mester-vm",
         ])
         self.assertFalse(any(token in "\n".join(entries) for token in ("*", "?", "[", "\"")))
-        policy = type("Policy", (), {
-            "ASSIGNMENT": pathlib.Path("/etc/little-mester-vm/workspace.json"),
-            "verify_host_assignment": staticmethod(lambda *_args, **_kwargs: object()),
-        })()
-        with mock.patch.object(vm, "_workspace_policy", return_value=policy), \
-             mock.patch.object(vm.subprocess, "run") as run, \
-             mock.patch.object(vm, "_probe_workspace") as probe:
-            run.return_value.returncode = 0
-            self.assertEqual(vm._fixed_exec_locked("up"), 0)
-            self.assertEqual(run.call_args.args[0], [
-                "/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "little-mester-vm.service"])
-            probe.assert_called_once_with()
-        invalid_policy = type("Policy", (), {
-            "Refused": RuntimeError,
-            "verify_host_assignment": staticmethod(
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("bad drop-in"))),
-        })()
-        with mock.patch.object(vm, "_workspace_policy", return_value=invalid_policy), \
-                mock.patch.object(vm.subprocess, "run") as run:
-            with self.assertRaisesRegex(vm.Refused, "before VM lifecycle.*bad drop-in"):
-                vm._fixed_exec_locked("up")
-        run.assert_not_called()
-        with self.assertRaises(vm.Refused):
-            vm._fixed_exec_locked("systemctl")
+        self.assertFalse(hasattr(vm, "_fixed_exec"))
+        self.assertFalse(hasattr(vm, "_fixed_exec_locked"))
         with mock.patch.object(vm.sys, "argv", ["system-vm.py", "owner", "up"]), \
-             mock.patch.object(vm, "_fixed_exec", return_value=0) as dispatch:
-            self.assertEqual(vm.main(), 0)
-            dispatch.assert_called_once_with("up")
-        with mock.patch.object(vm.sys, "argv", ["system-vm.py", "owner", "up", "--unit", "evil"]):
+                mock.patch.object(vm.subprocess, "run") as run:
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     vm.main()
-        with mock.patch.object(vm, "_system_unit_active", return_value=True), \
-             mock.patch.object(vm, "_guest_ssh", return_value=0) as ssh, \
-             mock.patch.object(vm, "_browser_auth", return_value=0) as auth:
-            self.assertEqual(vm._fixed_exec_locked("auth"), 0)
-            auth.assert_called_once_with()
-            self.assertEqual(vm._fixed_exec_locked("tui"), 0)
-            self.assertEqual(ssh.call_args.args[0], "/usr/local/bin/lm-opencode")
-
-    def test_fixed_down_delegates_canonical_instance_and_privilege_to_shared_policy(self):
-        with mock.patch.object(
-                vm.INSTANCE_POLICY, "stop_instance_services", return_value=0) as stop:
-            self.assertEqual(vm._fixed_exec_locked("down"), 0)
-        stop.assert_called_once_with(vm.INSTANCE, privileged=True, timeout=60)
-
-    def test_fixed_stop_adapter_translates_shared_policy_refusal(self):
-        with (mock.patch.object(
-                  vm.INSTANCE_POLICY, "stop_instance_services",
-                  side_effect=vm.INSTANCE_POLICY.InvalidInstance("unsafe graph")),
-              self.assertRaisesRegex(vm.Refused, "unsafe graph")):
-            vm.stop_systemd_units(vm.INSTANCE, privileged=True)
+        run.assert_not_called()
 
     def test_install_manifest_contains_all_fixed_assets(self):
         required = {
@@ -2635,36 +2599,24 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("unavailable (diagnostic-error)", error_output.getvalue())
         self.assertNotIn("untrusted diagnostic detail", error_output.getvalue())
 
-    def test_normal_guest_routes_refuse_when_startup_gate_is_not_active(self):
-        with mock.patch.object(vm, "_system_unit_active", return_value=False), \
-             mock.patch.object(vm, "_guest_ssh") as ssh, \
-             mock.patch.object(vm, "_browser_auth") as auth:
-            for action in ("ssh", "auth", "tui"):
-                with self.subTest(action=action), self.assertRaisesRegex(vm.Refused, "not active"):
-                    vm._fixed_exec_locked(action)
-        ssh.assert_not_called()
-        auth.assert_not_called()
-
-    def test_owner_acceptance_is_only_an_adapter_to_lab_vm(self):
-        with mock.patch.object(owner.subprocess, "run") as run:
-            run.return_value.returncode = 0
-            self.assertEqual(owner.owner_system_vm(pathlib.Path("/opt/fixed"), "down"), 0)
-            self.assertEqual(run.call_args.args[0], ["/opt/fixed/lab-vm", "system", "down"])
-        with self.assertRaises(owner.GateError):
-            owner.owner_system_vm(pathlib.Path("/opt/fixed"), "down;id")
-
-    def test_lifecycle_acceptance_requires_explicit_consent_without_tty(self):
-        with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
-                self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
-            owner.owner_system_vm(pathlib.Path("/opt/fixed"), "accept")
-        with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
-                self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
-            owner.owner_system_vm(pathlib.Path("/opt/fixed"), "workspace-accept")
-
-    def test_owner_acceptance_cli_has_read_only_verify_and_explicit_accept_modes(self):
+    def test_fixed_owner_acceptance_cli_route_is_retired(self):
         cli = (ROOT / "tools/vm-owner-acceptance").read_text()
-        self.assertIn('choices=("verify", "accept", "workspace-accept",', cli)
-        self.assertIn('"--approve-system-vm-lifecycle"', cli)
+        self.assertNotIn("--system-vm", cli)
+        self.assertNotIn("owner_system_vm", cli)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                owner.parser().parse_args(["--system-vm", "verify"])
+
+    def test_fixed_singleton_acceptance_refuses_before_service_or_guest_access(self):
+        with (mock.patch.object(acceptance, "service_state") as state,
+              mock.patch.object(acceptance, "run") as run,
+              mock.patch.object(acceptance, "verify") as verify,
+              self.assertRaisesRegex(
+                  acceptance.AcceptanceError, "fixed-singleton acceptance is retired")):
+            acceptance.accept(pathlib.Path("/unused"))
+        state.assert_not_called()
+        run.assert_not_called()
+        verify.assert_not_called()
 
     def test_workspace_acceptance_starts_only_the_workspace_unit_then_cleans_it(self):
         states = {unit: {"ActiveState": "inactive", "MainPID": "0"}
@@ -2739,131 +2691,6 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 acceptance.accept_workspace(pathlib.Path("/opt/candidate"))
         run.assert_not_called()
 
-    def test_acceptance_refuses_ambiguous_start_states_without_stopping_vm(self):
-        with mock.patch.object(acceptance, "service_state", return_value={
-                "ActiveState": "inactive", "MainPID": "0"}), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "lifecycle state is ambiguous"):
-            acceptance._initial_running_state(
-                {"ActiveState": "active", "MainPID": "123"},
-                {"ActiveState": "inactive", "MainPID": "0"})
-        with mock.patch.object(acceptance, "service_state", return_value={
-                "ActiveState": "inactive", "MainPID": "0"}), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "unit state is ambiguous"):
-            acceptance._initial_running_state(
-                {"ActiveState": "active", "MainPID": "0"},
-                {"ActiveState": "active", "MainPID": "456"})
-
-    def test_acceptance_failure_restores_preexisting_running_state(self):
-        with mock.patch.object(acceptance, "run") as run, \
-                mock.patch.object(acceptance, "service_state", return_value={
-                    "ActiveState": "active", "MainPID": "987"}):
-            acceptance._restore_initial_state(pathlib.Path("/opt/candidate"), True)
-        self.assertEqual(run.call_args.args[0], [
-            "/opt/candidate/lab-vm", "system", "up"])
-        self.assertEqual(run.call_args.kwargs["timeout"], 1005)
-
-    def test_acceptance_restoration_waits_for_dependency_shutdown_to_settle(self):
-        stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-        stopping = {"ActiveState": "deactivating", "MainPID": "987", "Result": "success"}
-        states = [stopping, stopped, stopped, stopped] + [stopped] * 12
-        with mock.patch.object(acceptance, "run"), \
-                mock.patch.object(acceptance, "service_state", side_effect=states) as state, \
-                mock.patch.object(acceptance.time, "sleep") as sleep:
-            acceptance._restore_initial_state(pathlib.Path("/opt/candidate"), False)
-        self.assertEqual(state.call_count, 16)
-        self.assertEqual(sleep.call_count, 3)
-
-    def test_acceptance_restoration_fails_closed_when_services_do_not_settle(self):
-        stopping = {"ActiveState": "deactivating", "MainPID": "987", "Result": "success"}
-        with mock.patch.object(acceptance, "run"), \
-                mock.patch.object(acceptance, "service_state", return_value=stopping), \
-                mock.patch.object(acceptance.time, "monotonic", side_effect=[0, 0, 0, 0, 2]), \
-                mock.patch.object(acceptance.time, "sleep"), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "did not settle"):
-            acceptance._restore_initial_state(pathlib.Path("/opt/candidate"), False, timeout=1)
-
-    def test_acceptance_requires_effective_control_group_before_lifecycle_preflight(self):
-        fake_pexpect = type("Pexpect", (), {})()
-        runtime_dir = type("Info", (), {
-            "st_mode": stat.S_IFDIR | 0o700, "st_uid": 1234,
-        })()
-        with mock.patch.dict("sys.modules", {"pexpect": fake_pexpect}), \
-             mock.patch.object(acceptance.os.path, "isfile", return_value=True), \
-             mock.patch.object(acceptance.os, "access", return_value=True), \
-             mock.patch.object(acceptance.os, "getuid", return_value=1234), \
-             mock.patch.object(acceptance.os, "getgroups", return_value=[99]), \
-             mock.patch.object(acceptance.os, "getegid", return_value=100), \
-             mock.patch.object(acceptance.os, "lstat", return_value=runtime_dir), \
-             mock.patch.object(acceptance.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 42})()), \
-             self.assertRaisesRegex(acceptance.AcceptanceError, "lacks effective lm-vm-control"):
-            acceptance._lifecycle_preflight(pathlib.Path("/opt/candidate"))
-
-    def test_acceptance_accepts_effective_supplementary_control_group_and_checks_key_metadata(self):
-        fake_pexpect = type("Pexpect", (), {})()
-        runtime_dir = type("Info", (), {
-            "st_mode": stat.S_IFDIR | 0o700, "st_uid": 1234,
-        })()
-        control_key = type("Info", (), {
-            "st_mode": stat.S_IFREG | 0o640, "st_uid": 0, "st_gid": 42, "st_nlink": 1,
-        })()
-        known_hosts = type("Info", (), {
-            "st_mode": stat.S_IFREG | 0o644, "st_uid": 0, "st_gid": 0, "st_nlink": 1,
-        })()
-        with mock.patch.dict("sys.modules", {"pexpect": fake_pexpect}), \
-             mock.patch.object(acceptance.os.path, "isfile", return_value=True), \
-             mock.patch.object(acceptance.os, "access", return_value=True), \
-             mock.patch.object(acceptance.os, "getuid", return_value=1234), \
-             mock.patch.object(acceptance.os, "getgroups", return_value=[42]), \
-             mock.patch.object(acceptance.os, "getegid", return_value=100), \
-             mock.patch.object(acceptance.os, "lstat", side_effect=[runtime_dir, control_key, known_hosts]), \
-             mock.patch.object(acceptance.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 42})()):
-            acceptance._lifecycle_preflight(pathlib.Path("/opt/candidate"))
-
-    def test_tui_acceptance_executes_installed_owner_interface_directly(self):
-        class FakeChild:
-            exitstatus = 0
-            signalstatus = None
-            closed = False
-
-            def __init__(self):
-                self.read_fd, self.write_fd = os.pipe()
-                self.controls = []
-                self.sent = []
-                os.write(self.write_fd, b"Ask anything")
-
-            def fileno(self):
-                return self.read_fd
-
-            def sendcontrol(self, value):
-                self.controls.append(value)
-                if value != "c":
-                    raise AssertionError(f"unexpected TUI control: {value!r}")
-                os.write(self.write_fd, b"Close Little Mester?")
-
-            def send(self, value):
-                self.sent.append(value)
-
-            def expect(self, pattern, timeout=None):
-                if (pattern is not fake_pexpect.EOF
-                        or self.controls != ["c"] or self.sent != [b"q"]):
-                    raise AssertionError("TUI completion was not awaited after both markers")
-
-            def close(self, force=False):
-                self.closed = True
-                os.close(self.read_fd)
-                os.close(self.write_fd)
-
-        child = FakeChild()
-        fake_pexpect = type("Pexpect", (), {
-            "EOF": object(), "TIMEOUT": type("TIMEOUT", (Exception,), {}),
-            "spawn": mock.Mock(return_value=child)})()
-        with mock.patch.dict("sys.modules", {"pexpect": fake_pexpect}):
-            acceptance._tui_check(pathlib.Path("/opt/candidate"))
-        args, kwargs = fake_pexpect.spawn.call_args
-        self.assertEqual(args[:2], ("/opt/candidate/lab-vm", ["system", "tui"]))
-        self.assertEqual(kwargs["encoding"], None)
-        self.assertEqual(kwargs["timeout"], 1.0)
-
     def test_owner_acceptance_no_longer_depends_on_sg_but_ci_group_activation_remains(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()
         ci_source = (ROOT / "tests/ci-kvm-system-unit.py").read_text()
@@ -2891,49 +2718,6 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("ProtectHome=tmpfs", unit_source)
         self.assertIn("ProtectSystem=strict", unit_source)
         self.assertIn("BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root", unit_source)
-
-    def test_normal_acceptance_stop_rejects_systemd_fallback_failure(self):
-        with mock.patch.object(acceptance, "service_state", side_effect=[
-                {"ActiveState": "failed", "MainPID": "0", "Result": "exit-code"},
-                {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}]), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "failed state"):
-            acceptance._require_normal_stop()
-
-    def test_normal_acceptance_stop_waits_for_proxy_deactivation_then_requires_clean_exit(self):
-        vm_stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-        proxy_stopping = {"ActiveState": "deactivating", "MainPID": "4321", "Result": "success"}
-        proxy_stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-        with mock.patch.object(acceptance, "service_state", side_effect=[
-                vm_stopped, proxy_stopping, vm_stopped, vm_stopped,
-                proxy_stopped, vm_stopped, vm_stopped, vm_stopped]) as state, \
-                mock.patch.object(acceptance.time, "sleep") as sleep:
-            acceptance._require_normal_stop()
-        self.assertEqual(state.call_count, 8)
-        sleep.assert_called_once()
-
-    def test_normal_acceptance_stop_times_out_if_deactivating_unit_never_exits(self):
-        vm_stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-        proxy_stopping = {"ActiveState": "deactivating", "MainPID": "4321", "Result": "success"}
-        with mock.patch.object(acceptance, "service_state", side_effect=[
-                vm_stopped, proxy_stopping, vm_stopped, vm_stopped]), \
-                mock.patch.object(acceptance.time, "monotonic",
-                                  side_effect=[10.0, 10.0, 10.0, 41.0]), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "did not complete within 30s"):
-            acceptance._require_normal_stop(timeout=30)
-
-    def test_normal_acceptance_stop_rejects_inactive_unit_with_live_mainpid(self):
-        vm_unexpected = {"ActiveState": "inactive", "MainPID": "4321", "Result": "success"}
-        proxy_stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-        with mock.patch.object(acceptance, "service_state", side_effect=[
-                vm_unexpected, proxy_stopped, proxy_stopped, proxy_stopped]), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "unexpected live MainPID"):
-            acceptance._require_normal_stop()
-
-    def test_normal_acceptance_stop_rejects_missing_mainpid_evidence(self):
-        vm_without_pid = {"ActiveState": "inactive", "Result": "success"}
-        with mock.patch.object(acceptance, "service_state", return_value=vm_without_pid), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "omitted MainPID"):
-            acceptance._require_normal_stop()
 
     def test_effective_systemd_command_parser_preserves_exact_argument_boundaries(self):
         value = ('{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I '
@@ -3331,20 +3115,19 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             "Id": unit, "LoadState": "loaded", "ActiveState": "inactive",
         })
 
-    def test_system_acceptance_report_contains_protected_lifecycle_gates(self):
-        report = owner.report_template("a" * 40, "system_vm_accept", pathlib.Path("attempt"))
-        self.assertEqual(report["evidence"]["restoration_outcome"], "NOT_REQUIRED")
-        self.assertIn("candidate", report["gates"])
-        self.assertIn("deployed_candidate_verification", report["gates"])
-        self.assertIn("same_disk_persistence", report["gates"])
-        self.assertIn("final_vm_state", report["gates"])
-
-    def test_workspace_acceptance_report_tracks_only_candidate_and_unit_qualification(self):
-        report = owner.report_template(
-            "a" * 40, "system_vm_workspace_accept", pathlib.Path("attempt"))
-        self.assertEqual(set(report["gates"]), {
-            "candidate", "deployed_candidate_verification", "workspace_unit_qualification"})
-        self.assertNotIn("restoration_outcome", report["evidence"])
+    def test_retired_system_and_parent_acceptance_modes_are_not_exposed(self):
+        parser = owner.parser()
+        for args in (
+                ["--system-vm", "accept"],
+                ["--system-vm", "workspace-accept"],
+                ["--parent-accept", "--sha", "a" * 40]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(args)
+        profile = parser.parse_args([
+            "--profile-operation", "accept", "--profile-name", "default"])
+        self.assertEqual(profile.profile_operation, "accept")
+        self.assertEqual(profile.profile_name, "default")
 
     def test_acceptance_command_failure_has_bounded_sanitized_operation_diagnostic(self):
         result = subprocess.CompletedProcess(
@@ -3376,45 +3159,14 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertNotIn("incomplete-private-key-material", message)
         self.assertLess(len(message), 1400)
 
-    def test_system_acceptance_failure_diagnostic_is_printed_to_ci_output(self):
-        report = owner.report_template("a" * 40, "system_vm_accept", pathlib.Path("attempt"))
-        report["evidence"]["failure_diagnostic"] = {
-            "stage": "same_disk_persistence",
-            "operation": "restart_vm_on_same_disk",
-            "exception_type": "AcceptanceError",
-            "reason": "restart_vm_on_same_disk failed (exit=1)",
-        }
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            owner.print_report(report)
-        self.assertIn('system_vm_failure_diagnostic={"exception_type":"AcceptanceError"', output.getvalue())
-        self.assertIn('"operation":"restart_vm_on_same_disk"', output.getvalue())
-
     def test_failure_report_write_error_does_not_skip_initial_state_restoration(self):
-        stopped = {"ActiveState": "inactive", "MainPID": "0", "Result": "success"}
-
-        def progress(name, **_evidence):
-            if name == "failure_diagnostic":
-                raise OSError("report storage unavailable")
-
-        with mock.patch.object(acceptance, "verify", return_value=(stopped, stopped)), \
-                mock.patch.object(acceptance, "_initial_running_state", return_value=False), \
-                mock.patch.object(acceptance, "_lifecycle_preflight"), \
-                mock.patch.object(acceptance, "_load_workspace_policy", return_value=object()), \
-                mock.patch.object(acceptance, "_optional_workspace_assignment",
-                                  return_value=SimpleNamespace(
-                                      path=pathlib.Path("/unused/workspace"), uid=os.getuid())), \
-                mock.patch.object(acceptance, "_proxy_policy_checks"), \
-                mock.patch.object(acceptance, "disk_identity", return_value=(1, 2)), \
-                mock.patch.object(acceptance, "run", side_effect=[
-                    acceptance.AcceptanceError("initial VM start failed"),
-                    subprocess.CompletedProcess([], 0, b"", b""),
-                ]) as run, \
-                mock.patch.object(acceptance, "service_state", return_value=stopped):
-            with self.assertRaisesRegex(acceptance.AcceptanceError, "start_initial_vm"):
-                acceptance.accept(pathlib.Path("/opt/candidate"), progress=progress)
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args.kwargs["operation"], "restore_initial_vm_state_down")
+        with mock.patch.object(acceptance, "service_state") as state, \
+                mock.patch.object(acceptance, "run") as run, \
+                self.assertRaisesRegex(
+                    acceptance.AcceptanceError, "fixed-singleton acceptance is retired"):
+            acceptance.accept(pathlib.Path("/opt/candidate"))
+        state.assert_not_called()
+        run.assert_not_called()
 
     def test_system_disk_paths_are_new_fixed_paths_and_never_parent_v3(self):
         self.assertEqual(str(vm.DISK), "/var/lib/little-mester-vm/disk.qcow2")
@@ -3423,45 +3175,11 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertNotIn("v3-smoke", str(vm.DISK))
         self.assertNotIn("/workspace", str(vm.DISK))
 
-    def test_acceptance_persistence_marker_is_on_guest_disk_and_verified_before_removal(self):
+    def test_fixed_singleton_acceptance_persistence_route_is_retired(self):
         source = inspect.getsource(acceptance.accept)
-        self.assertRegex(
-            source,
-            r'marker\s*=\s*f"\.lm-system-accept-[^" ]*',
-        )
-        self.assertNotIn('marker = f"/workspace/', source)
-        self.assertNotIn('marker = f"/var/lib/', source)
-        self.assertIn('GUEST_PERSISTENCE_STATE = "/home/mester/.local/state"',
-                      inspect.getsource(acceptance))
-
-        tags = list(re.finditer(r'(?m)^\s*operation = "([^"]+)"', source))
-        positions = {match.group(1): match.start() for match in tags}
-
-        def operation_segment(name, stop_name=None):
-            start = positions[name]
-            if stop_name is not None:
-                end = positions[stop_name]
-            else:
-                end = next((match.start() for match in tags if match.start() > start), len(source))
-            return source[start:end]
-
-        create = operation_segment("create_and_verify_persistence_marker")
-        self.assertIn("_guest_persistence_marker_command(", create)
-        self.assertIn('"create"', create)
-        self.assertNotIn("mkdir", create)
-
-        proof = operation_segment("verify_persistence_marker_after_restart")
-        self.assertIn("_guest_ssh(", proof)
-        self.assertIn("_guest_persistence_marker_command(", proof)
-        self.assertIn('"verify"', proof)
-
-        remove_position = positions["remove_persistence_marker"]
-        failure_position = source.index("except BaseException as failure:")
-        self.assertLess(positions["verify_persistence_marker_after_restart"], remove_position)
-        self.assertLess(remove_position, failure_position)
-        remove = operation_segment("remove_persistence_marker")
-        self.assertIn("_guest_ssh(", remove)
-        self.assertIn('"remove"', remove)
+        self.assertIn("fixed-singleton acceptance is retired", source)
+        self.assertNotIn("_guest_persistence_marker_command", source)
+        self.assertNotIn("service_state(", source)
 
     def test_guest_persistence_marker_script_uses_no_follow_dirfds_and_virtio_blk_topology(self):
         script = acceptance.GUEST_PERSISTENCE_MARKER_SCRIPT
@@ -3864,6 +3582,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
 
             directory = root / "package-directory"
             directory.mkdir(mode=0o755)
+            directory.chmod(0o755)
             with self.assertRaises(bootstrap.NpmBootstrapError):
                 bootstrap.normalize_opencode_package_json(directory)
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
@@ -4290,12 +4009,18 @@ class ProfileGuestExecCliTests(unittest.TestCase):
 
 
 class WorkspaceNoSyncVisibilityTests(unittest.TestCase):
+    def test_shared_probe_requires_an_explicit_executor(self):
+        with self.assertRaisesRegex(ValueError, "explicit guest executor"):
+            acceptance.workspace_immediate_no_sync_probe(
+                pathlib.Path("/not-created"), owner_uid=os.getuid(),
+                owner_gid=os.getgid(), guest_exec=None)
+
     def test_shared_probe_observes_both_closed_writes_without_fsync_and_cleans_fixtures(self):
         with tempfile.TemporaryDirectory(prefix="workspace-no-sync-") as temporary:
             workspace = pathlib.Path(temporary)
             operations = []
 
-            def run_guest_fixture(command: str, *, operation: str):
+            def run_guest_fixture(_context, command: str, *, operation: str):
                 operations.append(operation)
                 argv = shlex.split(command)
                 self.assertEqual(argv[:3], ["python3", "-I", "-c"])
@@ -4312,17 +4037,35 @@ class WorkspaceNoSyncVisibilityTests(unittest.TestCase):
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
-            with (mock.patch.object(acceptance, "_guest_ssh", side_effect=run_guest_fixture),
-                  mock.patch.object(acceptance.os, "fsync",
+            with (mock.patch.object(acceptance.os, "fsync",
                                     side_effect=AssertionError("no-sync probe called fsync"))):
-                acceptance.verify_workspace_immediate_no_sync(
-                    workspace, owner_uid=os.getuid(), owner_gid=os.getgid())
+                acceptance.workspace_immediate_no_sync_probe(
+                    workspace, owner_uid=os.getuid(), owner_gid=os.getgid(),
+                    guest_exec=run_guest_fixture)
 
             self.assertEqual(operations, [
                 "verify_workspace_host_write_close_without_sync",
                 "verify_workspace_guest_write_close_without_sync",
             ])
             self.assertEqual(list(workspace.iterdir()), [])
+
+
+class HostAssignedWorkspaceLaunchTests(unittest.TestCase):
+    def test_unassigned_profile_cannot_launch_with_only_stale_share_socket(self):
+        service = pwd.getpwuid(os.geteuid())
+        instance = SimpleNamespace(
+            kind="profile", name="profile-unassigned", vm_user=service.pw_name,
+            vm_uid=service.pw_uid, vm_gid=service.pw_gid,
+            qmp_runtime=pathlib.Path("/run/profile-unassigned/qmp"),
+            workspace_mode="host-assigned", workspace_path=None,
+            workspace_socket=pathlib.Path(
+                "/run/profile-unassigned/workspace/virtiofs.sock"))
+        with (mock.patch.object(vm, "_verify_kvm_access"),
+              mock.patch.object(vm, "_validate_runtime_directory"),
+              mock.patch.object(vm, "_verify_workspace_share") as verify_share,
+              self.assertRaisesRegex(vm.Refused, "host-assigned profile workspace is not assigned")):
+            vm.prepare_qemu_launch(instance, profile_artifacts={})
+        verify_share.assert_not_called()
 
 
 class LocalGuestCommandTimeoutTests(unittest.TestCase):
@@ -5832,16 +5575,10 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             self.assertIn(("post-close",), self.last_events)
 
     def test_production_guest_command_uses_the_installed_fixed_cli(self):
-        with mock.patch.object(acceptance, "_guest_ssh") as guest_ssh:
-            acceptance._host_metrics_check()
-        guest_ssh.assert_called_once()
-        self.assertEqual(
-            guest_ssh.call_args.args[0],
-            "/usr/bin/python3 -I /usr/local/libexec/"
-            "mester-vm-host-metrics-contract.py")
-        self.assertEqual(guest_ssh.call_args.kwargs["operation"],
-                         "verify_host_metrics_transport")
-        self.assertEqual(shlex.split(guest_ssh.call_args.args[0]), [
+        command = acceptance.host_metrics_contract_command()
+        self.assertEqual(command, "/usr/bin/python3 -I /usr/local/libexec/"
+                                  "mester-vm-host-metrics-contract.py")
+        self.assertEqual(shlex.split(command), [
             "/usr/bin/python3", "-I",
             "/usr/local/libexec/mester-vm-host-metrics-contract.py",
         ])

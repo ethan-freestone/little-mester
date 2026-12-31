@@ -71,11 +71,16 @@ class ParentStateTests(unittest.TestCase):
         self.assertTrue(parent_state._allowed_term_probe(
             parent_state.parent_term_probe_command("xterm-256color")))
 
-    def test_lab_vm_has_a_distinct_factory_reset_dispatch(self):
+    def test_parent_lifecycle_cli_dispatch_is_retired_without_state_access(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")
-        self.assertIn('      factory-reset)', source)
-        self.assertIn('parent-state.py" factory-reset "$@"', source)
-        self.assertNotIn('retire|factory-reset)', source)
+        self.assertNotIn('parent-state.py" factory-reset "$@"', source)
+        self.assertNotIn('parent-state.py" status "$@"', source)
+        with (mock.patch.object(parent_state.sys, "argv", [str(MODULE), "recover", "--execute"]),
+              mock.patch.object(parent_state, "recover_parent") as recover,
+              contextlib.redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(parent_state.main(), 2)
+        recover.assert_not_called()
+        self.assertIn("parent lifecycle entrypoint is retired", error.getvalue())
 
     def test_guest_term_probe_is_exactly_allowlisted(self):
         command = parent_state.parent_term_probe_command("xterm-256color")
@@ -671,18 +676,12 @@ class ParentStateTests(unittest.TestCase):
             expected, unexpected, {"qemu": "STOPPED", "proxy": "TARGET"}))
 
     def test_recoverable_preview_exit_code_matches_text_and_json(self):
-        recoverable = {"dry_run": True, "action": "recover", "status": "RECOVERABLE",
-                       "parent_id": "default", "run_id": "0" * 32,
-                       "children": {"qemu": "TARGET", "proxy": "TARGET"}}
-        with mock.patch.object(parent_state, "recover_parent", return_value=recoverable):
-            with mock.patch.object(sys, "argv", [str(MODULE), "recover"]), contextlib.redirect_stdout(io.StringIO()):
-                text_status = parent_state.main()
-            with mock.patch.object(sys, "argv", [str(MODULE), "recover", "--json"]), \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
-                json_status = parent_state.main()
-        self.assertEqual(text_status, 0)
-        self.assertEqual(json_status, 0)
-        self.assertEqual(json.loads(output.getvalue())["status"], "RECOVERABLE")
+        with mock.patch.object(sys, "argv", [str(MODULE), "recover"]), \
+                mock.patch.object(parent_state, "recover_parent") as recover, \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(parent_state.main(), 2)
+        recover.assert_not_called()
+        self.assertIn("parent lifecycle entrypoint is retired", error.getvalue())
 
     def test_recovery_preview_refuses_symlinked_lock_without_following_it(self):
         parent_state.initialize(home=self.home)

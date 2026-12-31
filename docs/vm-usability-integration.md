@@ -1,9 +1,13 @@
 # VM usability integration: shared profile and CLI contract
 
-**Status:** design baseline for tickets #66–#70, with implementation now present
-in the profile-control and CLI paths. This document records contract intent; it
-does not establish hosted KVM qualification or owner acceptance. Any implementation
-divergence requires an explicit reviewed change to the contract. The integration PR remains based on
+**Status:** historical design baseline for tickets #66–#70, with current
+profile-control implementation documented alongside it. It does not establish
+hosted KVM qualification or owner acceptance. The later lifecycle consolidation
+supersedes the fixed-singleton and persistent-parent owner routes described in
+older sections below: those dispatches and the fixed-singleton acceptance lane
+are retired. Existing disks, installed services, runtime trees, and credentials
+were not inspected or changed. Treat remaining legacy route details as
+compatibility background, not runnable procedures. The integration PR remains based on
 `e10ebd76e1e362c7b6e95bdb631d12c22b2e2d7f` on
 `feat/vm-useability-tweaks`, targeting `feat/vm-approach-3`.
 
@@ -183,45 +187,13 @@ only the matching signed recovery operation may inspect its own existing marker.
 The control-artifact updater refuses while any managed profile unit/job is
 active or pending.
 
-The fixed singleton's current `system-acceptance.py` verifier requires exact
-ordered `ExecStartPre` commands, but it only requires the expected code-update
-drop-in to be present for the VM, proxy and metrics units; it does not reject all
-extra drop-ins there. The protected updater/rollback verifier has the same
-presence-only gap. This integration must tighten both verifiers, not weaken
-them: with no common control manifest or profile guards, accept only the exact
-baseline drop-in sets `{90-code-update-guard.conf}` for the VM, proxy and
-metrics units. The workspace unit has two exact valid states: with a validated
-workspace assignment, its set is `{20-workspace.conf, 90-code-update-guard.conf}`
-and the `20` bytes must match that assignment; with no assignment, it must be
-stopped and its set is `{90-code-update-guard.conf}` with no `20` drop-in or
-workspace bind. With the common artifact installed, add only the exact
-artifact-owned `95-profile-exclusion.conf` to the corresponding sets, plus
-exactly one appended, ordered
-`singleton-start-guard` command. The root-owned control manifest at
-`/usr/libexec/little-mester-vm/control-manifest.json` binds artifact identity,
-helper API/version and the exact bytes/digests of all four guards. Both
-verifiers validate the no-follow root-owned, non-writable path ancestry, file
-identity/mode, manifest schema and guard digests before
-allowing the expanded sets. A missing/invalid manifest with any profile guard,
-or a present manifest with missing/modified guards, fails closed; it never falls
-back to the baseline. Any other drop-in, command, ordering, fragment or base-
-unit difference fails.
-Both verifiers explicitly recognize the no-assignment state only as a stopped
-static installation layout; the full live owner-acceptance/TUI path still
-requires an assigned workspace. If an assignment exists without the exact `20`
-drop-in, or the drop-in exists without a valid assignment, verification fails.
-The current `system-acceptance.py` reads an assignment unconditionally, so its
-static installation-layout verification must gain this distinct no-assignment
-case without weakening the live acceptance gate.
-This verifier/owner-runner compatibility is owned by #70 and coordinated with
-#67; it does not change the base units or `/usr/lib` singleton runtime. Tests
-must show the fixed singleton passes its existing owner-acceptance path both
-before and after common bootstrap, and rejects a modified/unowned guard.
-The separate protected updater/rollback verifier in
-`tools/vm-system-install._verify_effective_unit_guard` must accept the same
-exact baseline or manifest-bound guard set and command order. Its code-only
-update and rollback paths remain supported; they may not overwrite profile
-guards or accept extra drop-ins. This compatibility is also owned by #70.
+The original fixed-singleton owner-acceptance plan in this section is
+superseded. `system-acceptance.py::accept` now refuses before service or guest
+access, and the fixed-singleton hosted acceptance job is removed. Fixed unit
+and updater guard checks remain as compatibility code for preserved artifacts;
+this change neither invokes them on an owner installation nor changes their
+installed bytes. Named-profile verification and admission remain the active
+owner-facing contract.
 
 The common control-artifact publication/update is one journaled transaction on
 all supported distributions. First use displays the exact candidate and requires
@@ -974,17 +946,16 @@ Running services are verified without a restart. This supplies a narrowly
 scoped qualification path; actual hosted execution and owner acceptance remain
 pending.
 
-The fixed system VM remains available as the explicit transitional singleton
-route (`./lab vm system ...`); installing or selecting a profile never adopts,
-replaces, or retargets its `/var/lib/little-mester-vm` disk, `/etc` identity, or
-`/usr/lib` runtime. Its component units are mutually exclusive with named
-profile component units: either start path refuses while any unit on the other
-side is active, activating, deactivating, or has a pending start job. Named profiles remain mutually
-concurrent subject to resource admission. The original `feat/vm-approach`
-development VM is a third, distinct implementation and is explicitly excluded
-from this singleton gate; it must remain usable concurrently with profiles. The
-guard does not alter that VM's code, unit, runtime or state and does not add a
-resource cap to it.
+The fixed system VM's public `./lab vm system ...` route, owner acceptance, and
+hosted fixed-singleton KVM lane have been retired. Installing or selecting a
+profile still never adopts, replaces, or retargets its `/var/lib/little-mester-vm`
+disk, `/etc` identity, or `/usr/lib` runtime. Its component-unit admission
+guards remain compatibility code for preserved installed artifacts, not an
+owner-facing lifecycle route. Named profiles remain mutually concurrent subject
+to resource admission. The original
+`feat/vm-approach` development VM is a third, distinct implementation and is
+explicitly excluded from this singleton gate; its code, unit, runtime and state
+are not altered by this retirement.
 
 The Phase 1 canonical-lifecycle decision, shared module boundaries, regression
 gates and Child 4 state/cutover boundary are recorded in
@@ -1328,8 +1299,7 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm installations
 ./lab vm prune --dry-run
 ./lab vm prune
-./lab vm system up|down|status|ssh|auth|tui|verify|accept  # existing singleton
-./lab vm prepare-dependencies [production|profile-update|acceptance|system-install] # existing global host prerequisite
+./lab vm prepare-dependencies [production|profile-update|acceptance|system-install] # global host prerequisite
 ```
 
 Named-profile `auth` requires the selected VM to be active and uses that
@@ -1461,10 +1431,12 @@ dialog, send `q`, and require a clean exit. Launch commands and validated
 environments remain route-specific. The check retains no raw terminal transcript,
 uses bounded output and cleanup, and never submits a prompt or makes a model call.
 
-#### CI lane source comparison and deferred consolidation (2026-12)
+#### Historical CI lane comparison (2026-12; fixed route superseded)
 
-The four VM/workspace acceptance lanes compared here are separate workflow
-jobs. This is a source comparison, not evidence that any hosted lane passed:
+The original VM/workspace acceptance lanes were separate workflow jobs. This
+source comparison is historical, not evidence of any hosted run or current
+routing. The fixed-singleton acceptance lane described below has since been
+removed:
 
 - `transient-qemu-integration` runs `tests/ci-kvm-stage.sh` through prepare,
   transient guest boot/cloud-init/SSH, protected config/TUI/service,
@@ -1474,13 +1446,9 @@ jobs. This is a source comparison, not evidence that any hosted lane passed:
   lifecycle. Its initial and restricted-restart network modes are not the
   production proxy/metrics route; synthetic OAuth does not use real credentials
   or model access.
-- `production-systemd-vm-acceptance` runs `tests/ci-kvm-system-unit.py` on a
-  fresh hosted KVM runner. It installs the candidate through the protected
-  system installer, configures a disposable workspace, then invokes the installed
-  owner-facing `tools/vm-owner-acceptance` with
-  `--system-vm accept --approve-system-vm-lifecycle` and pinned SHA/repo/prefix
-  arguments. This is the fixed singleton's systemd, guest and lifecycle
-  contract, including its persistence and forced-stop recovery checks.
+- The retired `production-systemd-vm-acceptance` lane previously ran
+  `tests/ci-kvm-system-unit.py` on a fresh hosted KVM runner. That fixed-
+  singleton lifecycle qualification no longer runs.
 - `vm-workspace-services` runs
   `tests/ci-kvm-profile.py --workspace-services-only`. It installs the signed
   control artifact and two same-SHA profiles, then exercises two actual
@@ -1489,7 +1457,8 @@ jobs. This is a source comparison, not evidence that any hosted lane passed:
   reassignment and cleanup.
 - `vm-profile-integration` runs the same qualification program with its KVM
   path enabled. It tests the signed named-profile install and sparse overlay,
-  the standalone workspace-unit gate, public profile boot/SSH/workspace/network/
+  the standalone workspace-unit gate, an explicit guest-local profile first
+  boot without a host export, public profile boot/SSH/workspace/network/
   metrics/TUI paths, forced-stop recovery, and a concurrently running same-SHA
   peer with cross-profile isolation and independent shutdown. Before workspace
   service startup or QEMU boot, it also checks the installed restricted-caller
@@ -1500,12 +1469,9 @@ the parser regression runs with the VM Python suite, and the actual installed
 policy is qualified on the profile integration runner that consumes it.
 
 There is real implementation reuse, but not one interchangeable acceptance
-contract. The fixed singleton/default acceptance job does **not** invoke
-`tests/ci-kvm-profile-observer.py`. It exercises overlapping production
-confinement through the fixed-unit system acceptance path and
-`system-vm-workspace.py::_native_workspace_ready`; this does not replace the
-profile observer's retained-FD snapshot cross-check or the named-profile
-two-profile peer probes.
+contract. The retired fixed-singleton job had separate confinement checks; they
+are not evidence for the named-profile observer's retained-FD snapshot
+cross-check or the named-profile two-profile peer probes.
 
 The observer's `fd_table_snapshot_equivalent` result is supporting evidence,
 not an exact kernel FD-table-owner proof: it records that the candidate proc-FD
@@ -1681,9 +1647,9 @@ candidate behavior against each contract and preserve meaningful negative tests.
   never reclaims accounts, units, mutable state or workspaces.
 - `prepare-dependencies` remains the existing global host-prerequisite command;
   it does not create, select, or mutate a profile and remains on the current
-  owner-acceptance path. Native package changes are limited to host dependencies
+  host-dependency path. Native package changes are limited to host dependencies
   and retain their separate interactive approval/no-upgrade guarantees. The
-  fixed-system `system` route has no profile selector.
+  fixed-system `system` route has no profile selector and is retired.
 - Every command on an existing profile reads the authoritative mapping;
   operations that execute or start runtime code verify the recorded SHA and
   immutable manifest first. Fixed-helper safety operations (`status`, `down`,
@@ -1812,22 +1778,28 @@ parallel streams.
 | Ticket | Primary ownership | Shared seam / restriction |
 |---|---|---|
 | #67 profiles | Fixed root-owned control helper and protocol v1; common signed bootstrap/update transaction; authoritative mappings; manifest/inventory/prune; profile accounts, units, locks, paths and lifecycle; profile-aware runtime support and tests. Owns the four manifest-owned guard drop-ins on fixed-singleton component units and profile/singleton unit-state admission. | Runtime operations execute only from a profile-pinned `/opt/<SHA>` install. The singleton base units, `/usr/lib` runtime, disk and credentials are not replaced. The guards affect only the fixed singleton; they must not gate or alter `feat/vm-approach`. Do not edit public `lab` grammar; provide the fixed helper protocol to #70. Coordinate PTY and metrics seams with #69/#68. |
-| #70 CLI/settings | `lab` public grammar and request construction for the fixed helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; legacy `lab-vm`/`tools/vm-owner-acceptance` compatibility dispatch; exact artifact allowlists in both `lib/vm/system-acceptance.py` and `tools/vm-system-install` update/rollback verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. No profile metadata/lifecycle/GC policy here. Profile commands never load checkout lifecycle code. Preserve singleton as explicit `./lab vm system ...`; the existing global host-dependency command remains separate. Native package managers install dependencies only; the signed common artifact bootstraps/updates the helper and guards, while the fixed helper installs immutable SHA runtimes from committed Git trees. |
+| #70 CLI/settings | `lab` public grammar and request construction for the named-profile helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; profile owner routing; exact artifact allowlists in fixed installer/update verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. Profile commands never load checkout lifecycle code. `./lab vm` is the canonical owner lifecycle; fixed and parent dispatches are retired while their artifacts remain untouched. Native package managers install dependencies only; signed bootstrap/update and immutable SHA runtime policy remain separate trust transitions. |
 | #69 terminal | Shared fixed-system/profile TUI SSH/PTy helper and actual interactive regressions; document observed key semantics. | Request JSON is consumed before interactive I/O; helper then reopens `/dev/tty`, restores it to fd 0/1/2, and `exec`s the pinned client in the existing foreground process group. Require TTY on all three streams. The typed context contains only a resolved fixed loopback SSH port, canonical profile key/known-host paths, and validated TERM; no caller argv or remote command. Use fixed SSH options, `-tt`, `EscapeChar=none`, no forwarding, strict pinned host key, and fixed `/usr/local/bin/lm-opencode`. Preserve stdin bytes, output, resize/SIGWINCH, Ctrl+C, and exact SSH exit status; no JSON is mixed into TUI output. The client uses OpenCode's guest-local managed service; SSH disconnect does not stop the backend. SSH private key is generated atomically at its canonical protected path and never staged to `/tmp` or workspace. Do not edit `system-vm.py`; #67 owns the profile call site and #70 public routing. |
 | #68 metrics | Host collector availability projection and TUI sensor-specific rendering; fixture, history, stale/error and renderer tests. | Keep the canonical collector contract in `parent-metrics.py`. `/metrics` returns exact `{source,run_id,sequence,timestamp,cpu,memory,gpu,availability,temperatures}`; `run_id` is new per service process and `sequence` increases once per completed collection attempt. Identical cached payloads keep the same sequence. `/history?n=60` returns completed samples `{run_id,sequence,timestamp,gpu_util,vram_pct,gpu_temp,availability}`; unavailable readings and VRAM with no valid denominator are `null`, never zero, and a repeated request does not append a duplicate sample. `availability` has exactly `cpu`, `memory`, `gpus`, `temperatures`, each `available` or a collector code (`no_device`, `no_sensors`, `unsupported`, `permission_denied`, `timeout`, `collector_failed`, `malformed`). Unavailable CPU/memory/temperatures are `null`; unavailable GPU is `[]` with its reason. Server sets `Cache-Control: no-store`; client requests with `cache:"no-store"`. #67 owns per-profile service/history state, unit, runtime port file and QEMU guestfwd binding. TUI polls every 500 ms, preserves null chart gaps and renders unavailable values as `—`. A valid response refreshes freshness only when `(run_id,sequence)` advances; same-sequence cached responses, HTTP errors and malformed payloads do not. Use guest-monotonic `performance.now()` receipt time and mark retained last-known values stale after 2 seconds without a newer valid sample. No new host listener or transport. |
 | #66 integration | Contract, evidence ledger, common-base integration and final cross-stream verification. | No stream changes `feat/vm-approach-3`, pushes, merges, performs Ariadne operations, or reports owner acceptance without supplied evidence. |
 
-Known legacy shared-routing facts: `./lab vm tui` currently flows through `lab` →
-`tools/vm-owner-acceptance --system-vm tui` → `lab-vm system tui` →
-`lib/vm/system-vm.py`, which opens SSH with a forced PTY to the fixed guest
- launcher; the guest client uses OpenCode's default guest-local managed service. The profile implementation
-does not use that checkout-SHA dispatch path: the fixed control helper resolves
-the profile, then starts its pinned `/opt/<SHA>` profile entrypoint. For legacy
-`system verify|accept`, keep the existing owner-acceptance candidate/runner
-match gate and its explicit authorization; those commands do not determine or
-change a profile's runtime pin.
+Current routing: bare `./lab vm ...` selects named profile `default`; explicit
+profile commands enter the fixed signed control helper and execute the profile's
+pinned `/opt/<SHA>` entrypoint. The `lab-vm parent`, `./lab vm system`, and
+owner-acceptance `--parent-accept`/`--system-vm` routes are retired. Their
+underlying modules and installed artifacts are not thereby removed, adopted,
+or operated on. The remaining fixed-unit CI entrypoints are limited to profile
+bootstrap and separate namespace diagnostics; they do not qualify the fixed
+singleton lifecycle.
 
 ## Required cross-stream checks
+
+This checklist records the original integration plan and is not evidence that
+every item ran. Fixed-singleton race/acceptance steps are superseded by route
+retirement; named-profile checks remain subject to exact-candidate hosted KVM
+verification and owner authorization. See
+[`vm-lifecycle-consolidation.md`](vm-lifecycle-consolidation.md) for current
+status and boundaries.
 
 - Candidate SHA A is installed and pinned; checkout moves to B; all operations
   still dispatch to A. A second profile pinned to B dispatches to B. Same-SHA

@@ -249,8 +249,8 @@ bootstrap is absent or weaken sudoers. `verify` does not grant acceptance.
 `accept` asks for exact typed confirmation bound to the profile and pinned
 runtime; it may start, stop and restart that profile, and successful acceptance
 leaves it running. If any preflight or verification refuses, retain the
-diagnostic; do not switch to `./lab vm system accept`, which targets the fixed
-singleton, not this profile.
+diagnostic and stop for review. The former `./lab vm system accept` route is
+retired; do not substitute another VM or legacy disk for this profile.
 
 For a later, separately reviewed compatible runtime, use the distinct explicit
 update operation only while the profile is stopped:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import errno
+import hashlib
 import grp
 import json
 import os
@@ -84,6 +85,47 @@ def protected_file_bytes(target: str, limit: int) -> bytes:
         return bytes(data)
     finally:
         os.close(fd)
+
+
+def protected_file_identities(targets: list[str], limit: int) -> dict[str, dict[str, int | str]]:
+    """Read and hash a bounded batch of protected regular files in one helper call."""
+    if (type(targets) is not list or not 1 <= len(targets) <= 64
+            or any(not isinstance(target, str) for target in targets)
+            or len(set(targets)) != len(targets)
+            or type(limit) is not int or not 0 < limit <= 1024 * 1024):
+        raise ValueError("protected file identity request is malformed")
+    result: dict[str, dict[str, int | str]] = {}
+    for target in targets:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_size > limit):
+                raise ValueError("protected identity target is not a bounded regular file")
+            digest = hashlib.sha256()
+            size = 0
+            while block := os.read(fd, min(65536, limit + 1 - size)):
+                size += len(block)
+                if size > limit:
+                    raise ValueError("protected identity target exceeds its read bound")
+                digest.update(block)
+            after = os.fstat(fd)
+            current = os.stat(target, follow_symlinks=False)
+            stable = lambda info: (
+                info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                stat.S_IMODE(info.st_mode), info.st_nlink, info.st_size)
+            if (stable(before) != stable(after) or stable(after) != stable(current)
+                    or size != before.st_size):
+                raise ValueError("protected identity target changed while being read")
+            result[target] = {
+                "device": before.st_dev, "inode": before.st_ino,
+                "uid": before.st_uid, "gid": before.st_gid,
+                "mode": stat.S_IMODE(before.st_mode), "nlink": before.st_nlink,
+                "size": size, "sha256": digest.hexdigest(),
+            }
+        finally:
+            os.close(fd)
+    return result
 
 
 def write_systemd_units(
@@ -501,11 +543,14 @@ def diagnostic_lock_fixture(
         except BaseException:
             try:
                 current_parent = os.lstat(parent)
+                created_facts = _facts(parent_created)
+                configured_facts = {
+                    **created_facts, "uid": owner_uid, "gid": group_gid, "mode": 0o750,
+                }
                 if (stat.S_ISDIR(current_parent.st_mode) and not stat.S_ISLNK(current_parent.st_mode)
                         and (current_parent.st_dev, current_parent.st_ino)
                         == (parent_created.st_dev, parent_created.st_ino)
-                        and current_parent.st_uid == owner_uid and current_parent.st_gid == group_gid
-                        and stat.S_IMODE(current_parent.st_mode) == 0o750):
+                        and _facts(current_parent) in (created_facts, configured_facts)):
                     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                     try:
                         if lock_created and lock_identity is not None:
@@ -600,12 +645,22 @@ def main(arguments: list[str]) -> int:
             result = protected_path_lstat(target)
             if result is None:
                 return 3
+        elif arguments == ["paths-lstat"]:
+            targets = request.get("paths")
+            if (type(targets) is not list or not 1 <= len(targets) <= 64
+                    or any(not isinstance(target, str) for target in targets)
+                    or len(set(targets)) != len(targets)):
+                raise ValueError("protected paths request is malformed")
+            result = {target: protected_path_lstat(target) for target in targets}
         elif arguments == ["protected-read"]:
             target, limit = request.get("path"), request.get("limit")
             if not isinstance(target, str) or type(limit) is not int:
                 raise ValueError("protected read request is malformed")
             sys.stdout.buffer.write(protected_file_bytes(target, limit))
             return 0
+        elif arguments == ["protected-identities"]:
+            targets, limit = request.get("paths"), request.get("limit")
+            result = protected_file_identities(targets, limit)
         elif arguments == ["write-units"]:
             write_systemd_units(request)
             result = {"status": "installed"}

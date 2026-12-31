@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import importlib.util
 import importlib.machinery
+import contextlib
+import io
 import pathlib
 import subprocess
 import sys
@@ -403,24 +405,26 @@ class HostDependencyTests(unittest.TestCase):
         ci = (ROOT / "tests/ci-kvm-system-unit.py").read_text()
         self.assertIn('"/usr/bin/sg", "lm-vm-control", "-c"', ci)
 
-    def test_owner_verify_stays_read_only_and_accept_keeps_independent_lifecycle_gate(self):
+    def test_fixed_singleton_owner_cli_route_is_retired(self):
         source = (ROOT / "tools/vm-owner-acceptance").read_text()
-        verify_branch = source.split(
-            'if args.system_vm not in ("verify", "accept", "workspace-accept"):', 1
-        )[1].split('current_gate = "candidate"', 1)[0]
-        self.assertNotIn("ensure(\"acceptance\")", verify_branch)
-        self.assertIn("if args.system_vm == \"accept\":", source)
-        self.assertIn("--approve-system-vm-lifecycle", source)
-        self.assertIn("--prepare-dependencies", source)
+        self.assertNotIn("--system-vm", source)
+        self.assertNotIn("owner_system_vm", source)
+        self.assertIn("--profile-operation", source)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                owner_cli.parser().parse_args(["--system-vm", "verify"])
 
     def test_vm_dispatcher_is_thin_and_preserves_docker_commands(self):
         source = (ROOT / "lab").read_text()
         self.assertIn('vm)', source)
         self.assertIn('GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1', source)
         self.assertIn('dependency_scope=production', source)
-        self.assertIn('dependency_scope=acceptance', source)
         self.assertIn('[[ "$vm_operation" != update ]] || dependency_scope=profile-update', source)
-        self.assertIn('exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm', source)
+        self.assertIn('profile_args=(--profile-operation "$vm_operation" --profile-name "$vm_profile")',
+                      source)
+        self.assertIn('exec "$LAB_DIR/tools/vm-owner-acceptance" "${profile_args[@]}"',
+                      source)
+        self.assertNotIn('"system")', source)
         self.assertIn('setup)', source)
         self.assertIn('dc --profile setup', source)
 
@@ -430,7 +434,10 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_production_vm_implementation_is_not_duplicated_or_modified(self):
         system_vm = (ROOT / "lib/vm/system-vm.py").read_text()
-        self.assertIn('"up": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "little-mester-vm.service"]', system_vm)
+        self.assertNotIn('"up": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl"', system_vm)
+        self.assertNotIn("def _fixed_exec", system_vm)
+        self.assertIn("def _load_profile_provision", system_vm)
+        self.assertIn("def _locked_service_exec", system_vm)
         install = (ROOT / "tools/vm-system-install").read_text()
         self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py", 0o644)', install)
 

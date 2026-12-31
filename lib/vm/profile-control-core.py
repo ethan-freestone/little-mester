@@ -17,7 +17,8 @@ import uuid
 from types import ModuleType
 
 MAPPING_SCHEMA_VERSION = 2
-RUNTIME_API_VERSION = 2
+RUNTIME_API_VERSION = 3
+SUPPORTED_RUNTIME_API_VERSIONS = frozenset({2, RUNTIME_API_VERSION})
 HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
@@ -161,6 +162,10 @@ def mapping_schema() -> dict:
                 ("schema_version", "operation", "transaction_id", "phase", "generation")),
         _object({**transaction_common,
                  "operation": {"const": "remove"},
+                 "cleanup_disk_identity": _object({
+                     "device": {"type": "integer", "minimum": 0},
+                     "inode": {"type": "integer", "minimum": 1},
+                 }, ("device", "inode")),
                  "generation": {"type": ["string", "null"], "pattern": UUID},
                  "source_state": {"enum": ["ready", "unprovisioned", "empty-install"]},
                  "unit_files": _object({
@@ -192,6 +197,9 @@ def mapping_schema() -> dict:
     workspace = {
         "oneOf": [
             {"type": "null"},
+            # Guest-local workspace mode is explicitly tagged. Null continues
+            # to mean that a host workspace has not yet been assigned.
+            _object({"kind": {"const": "guest-local"}}, ("kind",)),
             # Schema-2 records created by earlier helpers are readable only so
             # an owner can explicitly revalidate them through `up --dir --reassign`.
             _object({
@@ -224,7 +232,7 @@ def mapping_schema() -> dict:
                 "sha": {"type": "string", "pattern": SHA40},
                 "manifest_sha256": {"type": "string", "pattern": SHA256},
                 "helper_api": {"const": HELPER_API_VERSION},
-                "runtime_api": {"const": RUNTIME_API_VERSION},
+                "runtime_api": {"enum": sorted(SUPPORTED_RUNTIME_API_VERSIONS)},
             }, ("sha", "manifest_sha256", "helper_api", "runtime_api")),
             "base": approved_bases,
             "resources": _object({
@@ -464,7 +472,7 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
     _sha(runtime["manifest_sha256"], 64, "runtime manifest digest")
     if (type(runtime["helper_api"]) is not int or runtime["helper_api"] != HELPER_API_VERSION
             or type(runtime["runtime_api"]) is not int
-            or runtime["runtime_api"] != RUNTIME_API_VERSION):
+            or runtime["runtime_api"] not in SUPPORTED_RUNTIME_API_VERSIONS):
         raise Refused("profile runtime/helper API is incompatible")
 
     base = _exact_object(record["base"], {"source_sha256", "manifest_sha256"}, "base")
@@ -507,46 +515,56 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         raise Refused("profile unit names must be distinct")
 
     workspace = record["workspace"]
+    host_workspace_assigned = False
     if workspace is not None:
         if not isinstance(workspace, dict):
             raise Refused("profile workspace observation is malformed")
         workspace_keys = set(workspace)
-        if workspace_keys not in (
+        if workspace_keys == {"kind"}:
+            if workspace["kind"] != "guest-local":
+                raise Refused("profile workspace kind is unsupported")
+            if "workspace" not in accounts:
+                raise Refused("guest-local profile has no protected workspace identity")
+            workspace = None
+        elif workspace_keys not in (
                 {"path", "device", "inode", "mount_id"}, {"path", "identity"}):
             raise Refused("profile workspace observation has an unknown or missing field")
-        path = workspace["path"]
-        if (not isinstance(path, str) or not path.startswith("/")
-                or path.startswith("//")
-                or any(character in path for character in "\0\r\n")
-                or str(pathlib.PurePosixPath(path)) != path
-                or ".." in pathlib.PurePosixPath(path).parts):
-            raise Refused("profile workspace observation is not an absolute safe path")
-        if set(workspace) == {"path", "device", "inode", "mount_id"}:
-            for key in ("device", "inode", "mount_id"):
-                _integer(workspace[key], 1, 2**63 - 1, f"workspace {key}")
-        elif set(workspace) == {"path", "identity"}:
-            identity = _exact_object(workspace["identity"], {
-                "filesystem_uuid", "subvolume_uuid", "handle_type", "handle",
-            }, "native workspace identity")
-            filesystem_uuid = identity["filesystem_uuid"]
-            if (not isinstance(filesystem_uuid, str)
-                    or re.fullmatch(r"(?:[0-9a-f]{2}){8,16}", filesystem_uuid) is None
-                    or not any(bytes.fromhex(filesystem_uuid))):
-                raise Refused("profile workspace filesystem UUID is malformed")
-            subvolume_uuid = identity["subvolume_uuid"]
-            if subvolume_uuid is not None and (
-                    not isinstance(subvolume_uuid, str)
-                    or re.fullmatch(r"[0-9a-f]{32}", subvolume_uuid) is None
-                    or not any(bytes.fromhex(subvolume_uuid))):
-                raise Refused("profile workspace Btrfs subvolume UUID is malformed")
-            _integer(identity["handle_type"], 1, 2**31 - 1,
-                     "workspace native file-handle type")
-            handle = identity["handle"]
-            if (not isinstance(handle, str)
-                    or re.fullmatch(r"(?:[0-9a-f]{2}){1,128}", handle) is None):
-                raise Refused("profile workspace native file handle is malformed")
         else:
-            raise Refused("profile workspace observation has an unknown or missing field")
+            host_workspace_assigned = True
+        if workspace is None:
+            pass
+        else:
+            path = workspace["path"]
+            if (not isinstance(path, str) or not path.startswith("/")
+                    or path.startswith("//")
+                    or any(character in path for character in "\0\r\n")
+                    or str(pathlib.PurePosixPath(path)) != path
+                    or ".." in pathlib.PurePosixPath(path).parts):
+                raise Refused("profile workspace observation is not an absolute safe path")
+            if set(workspace) == {"path", "device", "inode", "mount_id"}:
+                for key in ("device", "inode", "mount_id"):
+                    _integer(workspace[key], 1, 2**63 - 1, f"workspace {key}")
+            else:
+                identity = _exact_object(workspace["identity"], {
+                    "filesystem_uuid", "subvolume_uuid", "handle_type", "handle",
+                }, "native workspace identity")
+                filesystem_uuid = identity["filesystem_uuid"]
+                if (not isinstance(filesystem_uuid, str)
+                        or re.fullmatch(r"(?:[0-9a-f]{2}){8,16}", filesystem_uuid) is None
+                        or not any(bytes.fromhex(filesystem_uuid))):
+                    raise Refused("profile workspace filesystem UUID is malformed")
+                subvolume_uuid = identity["subvolume_uuid"]
+                if subvolume_uuid is not None and (
+                        not isinstance(subvolume_uuid, str)
+                        or re.fullmatch(r"[0-9a-f]{32}", subvolume_uuid) is None
+                        or not any(bytes.fromhex(subvolume_uuid))):
+                    raise Refused("profile workspace Btrfs subvolume UUID is malformed")
+                _integer(identity["handle_type"], 1, 2**31 - 1,
+                         "workspace native file-handle type")
+                handle = identity["handle"]
+                if (not isinstance(handle, str)
+                        or re.fullmatch(r"(?:[0-9a-f]{2}){1,128}", handle) is None):
+                    raise Refused("profile workspace native file handle is malformed")
 
     transaction = record["transaction"]
     if transaction is not None:
@@ -563,6 +581,8 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         }.get(operation)
         if transaction_keys is None:
             raise Refused("profile transaction operation is unsupported")
+        if operation == "remove" and "cleanup_disk_identity" in transaction:
+            transaction_keys = {*transaction_keys, "cleanup_disk_identity"}
         transaction = _exact_object(transaction, transaction_keys, "transaction")
         if type(transaction["schema_version"]) is not int or transaction["schema_version"] != 2:
             raise Refused("profile transaction schema version is unsupported")
@@ -575,6 +595,14 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         if transaction["generation"] is not None:
             _uuid(transaction["generation"], "transaction generation")
         if operation == "remove":
+            if "cleanup_disk_identity" in transaction:
+                cleanup_disk = _exact_object(
+                    transaction["cleanup_disk_identity"], {"device", "inode"},
+                    "remove cleanup disk identity")
+                _integer(cleanup_disk["device"], 0, 2**63 - 1,
+                         "remove cleanup disk device")
+                _integer(cleanup_disk["inode"], 1, 2**63 - 1,
+                         "remove cleanup disk inode")
             unit_files = _exact_object(transaction["unit_files"], {
                 "vm", "proxy", "workspace", "metrics", "workspace_dropin",
             }, "remove unit-file evidence")
@@ -640,7 +668,7 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         unit_files = transaction["unit_files"]
         unit_identities = [unit_files[role] for role in ("vm", "proxy", "workspace", "metrics")]
         if source_state == "empty-install":
-            if (provisioning is not None or record["workspace"] is not None
+            if (provisioning is not None or host_workspace_assigned
                     or any(identity is not None for identity in unit_files.values())):
                 raise Refused("empty-install removal journal contains unexpected owned artifacts")
         else:
@@ -651,7 +679,8 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
             if (source_state == "ready" and provisioning is None
                     or source_state == "unprovisioned" and provisioning is not None):
                 raise Refused("remove transaction source state disagrees with provisioning evidence")
-            if ((record["workspace"] is None) != (unit_files["workspace_dropin"] is None)):
+            if (host_workspace_assigned
+                    != (unit_files["workspace_dropin"] is not None)):
                 raise Refused("remove transaction workspace drop-in identity disagrees with assignment")
     if require_ready and (state != "ready" or transaction is not None or provisioning is None):
         raise Refused("profile is not ready for VM execution")
@@ -679,6 +708,8 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
     accounts = record["accounts"]
     units = record["units"]
     workspace = record["workspace"]
+    workspace_mode = ("guest-local" if isinstance(workspace, dict)
+                      and workspace.get("kind") == "guest-local" else "host-assigned")
     try:
         instance = policy.Instance.profile(
             name=record["name"], owner_uid=record["owner_uid"],
@@ -691,10 +722,12 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
             base_manifest_sha256=record["base"]["manifest_sha256"],
             ssh_port=record["resources"]["ssh_port"],
             cpus=record["resources"]["cpus"], memory_mib=record["resources"]["memory_mib"],
-            workspace_path=None if workspace is None else workspace["path"],
+            workspace_path=(workspace["path"] if isinstance(workspace, dict)
+                            and "path" in workspace else None),
             workspace_device=(None if workspace is None else workspace.get("device")),
             workspace_inode=(None if workspace is None else workspace.get("inode")),
-            workspace_mount_id=(None if workspace is None else workspace.get("mount_id")))
+            workspace_mount_id=(None if workspace is None else workspace.get("mount_id")),
+            workspace_mode=workspace_mode)
     except policy.InvalidInstance as error:
         raise Refused("profile mapping cannot derive a safe instance identity") from error
     expected = {

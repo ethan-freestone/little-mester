@@ -7,6 +7,7 @@ import dataclasses
 import errno
 import hashlib
 import json
+import math
 import os
 import pathlib
 import pwd
@@ -299,6 +300,7 @@ class Instance:
     workspace_mount_id: int | None
     workspace_uid: int | None = None
     workspace_gid: int | None = None
+    workspace_mode: str = "host-assigned"
 
     @property
     def workspace_user(self) -> str:
@@ -365,10 +367,11 @@ class Instance:
                 vm_uid: int, vm_gid: int, proxy_uid: int, proxy_gid: int,
                 base_source_sha256: str, base_manifest_sha256: str, ssh_port: int,
                 cpus: int = 2, memory_mib: int = 4096,
-                workspace_path: str | None = None, workspace_device: int | None = None,
-                 workspace_inode: int | None = None,
-                 workspace_mount_id: int | None = None,
-                 workspace_uid: int = 3, workspace_gid: int = 3) -> "Instance":
+                 workspace_path: str | None = None, workspace_device: int | None = None,
+                  workspace_inode: int | None = None,
+                  workspace_mount_id: int | None = None,
+                  workspace_uid: int = 3, workspace_gid: int = 3,
+                  workspace_mode: str = "host-assigned") -> "Instance":
         """Validate mapping values and derive every privileged path/name locally.
 
         The caller must first read and validate the protected mapping. Neither a
@@ -416,6 +419,10 @@ class Instance:
                 not isinstance(workspace_path, str) or not workspace_path.startswith("/")
                 or any(character in workspace_path for character in "\0\n\r")):
             raise InvalidInstance("profile workspace observation must be an absolute safe path")
+        if workspace_mode not in ("host-assigned", "guest-local"):
+            raise InvalidInstance("profile workspace mode is unsupported")
+        if workspace_mode == "guest-local" and workspace_path is not None:
+            raise InvalidInstance("guest-local profile cannot contain a host workspace path")
         workspace_identity = (workspace_device, workspace_inode, workspace_mount_id)
         if workspace_path is None:
             if any(value is not None for value in workspace_identity):
@@ -453,7 +460,8 @@ class Instance:
             workspace_path=None if workspace_path is None else pathlib.Path(workspace_path),
             workspace_device=workspace_device, workspace_inode=workspace_inode,
             workspace_mount_id=workspace_mount_id,
-            workspace_uid=workspace_uid, workspace_gid=workspace_gid)
+            workspace_uid=workspace_uid, workspace_gid=workspace_gid,
+            workspace_mode=workspace_mode)
 
 
 SYSTEMD_SINGLETON_UNITS = (
@@ -508,12 +516,22 @@ def systemd_unit_names(instance: object) -> tuple[str, ...]:
     return expected
 
 
-def _systemd_unit_shutdown_state(unit: str, *, timeout: float = 10) -> dict[str, str]:
+def _stop_deadline_remaining(deadline: float, *, action: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise InvalidInstance(f"{action} exceeded the fixed shutdown deadline")
+    return remaining
+
+
+def _systemd_unit_shutdown_state(unit: str, *, deadline: float) -> dict[str, str]:
+    remaining = _stop_deadline_remaining(
+        deadline, action=f"systemd state query for {unit}")
     result = subprocess.run(
         ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
          "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=timeout, check=False)
+        text=True, timeout=min(10, remaining), check=False)
+    _stop_deadline_remaining(deadline, action=f"systemd state query for {unit}")
     if result.returncode:
         raise InvalidInstance(f"could not verify VM service state: {unit}")
     values: dict[str, str] = {}
@@ -527,11 +545,13 @@ def _systemd_unit_shutdown_state(unit: str, *, timeout: float = 10) -> dict[str,
     return values
 
 
-def _require_no_systemd_unit_jobs(units: tuple[str, ...]) -> None:
+def _require_no_systemd_unit_jobs(units: tuple[str, ...], *, deadline: float) -> None:
+    remaining = _stop_deadline_remaining(deadline, action="pending systemd job proof")
     result = subprocess.run(
         ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=10, check=False)
+        text=True, timeout=min(10, remaining), check=False)
+    _stop_deadline_remaining(deadline, action="pending systemd job proof")
     if result.returncode:
         raise InvalidInstance("could not verify VM service jobs before shutdown")
     if any(any(unit in line.split() for unit in units)
@@ -550,15 +570,25 @@ class ActiveStopResult:
 
 def _stop_instance_services(
         instance: object, *, privileged: bool, timeout: float,
-        allow_confirmed_absence: bool,
-) -> tuple[int, dict[str, dict[str, str]], float | None]:
+        allow_confirmed_absence: bool, deadline: float | None = None,
+        before_stop=None,
+) -> tuple[int, dict[str, dict[str, str]], float]:
     """Run under the caller's existing lock; this policy acquires no locks."""
     units = systemd_unit_names(instance)
     if (type(privileged) is not bool or type(timeout) not in (int, float)
-            or not 0 < timeout <= 120):
+            or not math.isfinite(timeout) or not 0 < timeout <= 120):
         raise InvalidInstance("systemd shutdown bounds are invalid")
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    elif (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise InvalidInstance("systemd shutdown deadline is invalid")
+    if before_stop is not None and not callable(before_stop):
+        raise InvalidInstance("systemd shutdown pre-stop check is invalid")
+    _stop_deadline_remaining(deadline, action="systemd shutdown preflight")
 
-    initial = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+    initial = {
+        unit: _systemd_unit_shutdown_state(unit, deadline=deadline) for unit in units
+    }
     absent = [
         state["LoadState"] == "not-found"
         and state["ActiveState"] == "inactive"
@@ -569,16 +599,18 @@ def _stop_instance_services(
     if all(absent):
         if not allow_confirmed_absence:
             raise SystemdGraphAbsent(initial)
-        _require_no_systemd_unit_jobs(units)
-        repeated = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+        _require_no_systemd_unit_jobs(units, deadline=deadline)
+        repeated = {
+            unit: _systemd_unit_shutdown_state(unit, deadline=deadline) for unit in units
+        }
         if not all(state["LoadState"] == "not-found"
                    and state["ActiveState"] == "inactive"
                    and state["MainPID"] == "0"
                    and state["ControlGroup"] == ""
                    for state in repeated.values()):
             raise InvalidInstance("VM service appeared during confirmed-absence shutdown")
-        _require_no_systemd_unit_jobs(units)
-        return 0, repeated, None
+        _require_no_systemd_unit_jobs(units, deadline=deadline)
+        return 0, repeated, deadline
     if any(absent):
         raise InvalidInstance("VM shutdown found a partial or changing unit graph")
 
@@ -589,26 +621,46 @@ def _stop_instance_services(
                 or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
             raise InvalidInstance(
                 f"VM service state is unsafe or ambiguous before shutdown: {unit}")
-    _require_no_systemd_unit_jobs(units)
-    deadline = time.monotonic() + timeout
+    _require_no_systemd_unit_jobs(units, deadline=deadline)
+    if before_stop is not None:
+        before_stop()
+        _stop_deadline_remaining(deadline, action="systemd pre-stop configuration proof")
+        _require_no_systemd_unit_jobs(units, deadline=deadline)
+    remaining = _stop_deadline_remaining(deadline, action="systemd stop transaction")
     prefix = ["/usr/bin/sudo", "-n"] if privileged else []
     try:
         result = subprocess.run(
             [*prefix, "/usr/bin/systemctl", "stop", *units],
-            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+            stdin=subprocess.DEVNULL, timeout=remaining, check=False)
     except subprocess.TimeoutExpired as error:
         raise InvalidInstance("systemd did not complete the full VM stop transaction") from error
 
+    observed = {
+        unit: _systemd_unit_shutdown_state(unit, deadline=deadline) for unit in units
+    }
+    load_states = {state["LoadState"] for state in observed.values()}
+    if load_states == {"not-found"}:
+        if not all(state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
+                   for state in observed.values()):
+            raise InvalidInstance(
+                "systemd stop transaction produced an ambiguous absent unit graph")
+        _require_no_systemd_unit_jobs(units, deadline=deadline)
+        repeated = {
+            unit: _systemd_unit_shutdown_state(unit, deadline=deadline) for unit in units
+        }
+        if not all(state["LoadState"] == "not-found"
+                   and state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
+                   for state in repeated.values()):
+            raise InvalidInstance("VM service graph changed after complete absence")
+        _require_no_systemd_unit_jobs(units, deadline=deadline)
+        return result.returncode, repeated, deadline
+    if load_states != {"loaded"}:
+        raise InvalidInstance("systemd stop transaction left a mixed or ambiguous unit graph")
+
     stopped: dict[str, dict[str, str]] = {}
-    for unit in units:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise InvalidInstance(
-                "systemd shutdown postconditions exceeded the fixed stop deadline")
-        state = _systemd_unit_shutdown_state(unit, timeout=min(5, remaining))
-        if time.monotonic() >= deadline:
-            raise InvalidInstance(
-                "systemd shutdown postconditions exceeded the fixed stop deadline")
+    for unit, state in observed.items():
         if (state["LoadState"] != "loaded"
                 or state["ActiveState"] not in ("inactive", "failed")
                 or state["MainPID"] != "0"):
@@ -619,19 +671,20 @@ def _stop_instance_services(
 
 
 def stop_instance_services(instance: object, *, privileged: bool = False,
-                           timeout: float = 60) -> int:
+                           timeout: float = 60,
+                           deadline: float | None = None) -> int:
     """Idempotently stop a canonical fixed or profile service graph."""
     returncode, _states, _deadline = _stop_instance_services(
         instance, privileged=privileged, timeout=timeout,
-        allow_confirmed_absence=True)
+        allow_confirmed_absence=True, deadline=deadline)
     return returncode
 
 
-def stop_active_instance_services(instance: object, *, timeout: float = 60) -> ActiveStopResult:
+def stop_active_instance_services(instance: object, *, timeout: float = 60,
+                                  deadline: float | None = None,
+                                  before_stop=None) -> ActiveStopResult:
     """Stop only a completely loaded profile graph after caller-specific preflight."""
     returncode, states, deadline = _stop_instance_services(
         instance, privileged=False, timeout=timeout,
-        allow_confirmed_absence=False)
-    if deadline is None:
-        raise InvalidInstance("active VM stop did not produce a transaction deadline")
+        allow_confirmed_absence=False, deadline=deadline, before_stop=before_stop)
     return ActiveStopResult(returncode, states, deadline)

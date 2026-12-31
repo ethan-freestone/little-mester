@@ -195,7 +195,9 @@ This correction remains limited to named-profile artifacts and workspace
 assignments. The fixed singleton workspace and its lifecycle identity checks
 retain their existing host-local format; no singleton behavior is migrated or
 qualified here. Existing profile-removal journal identity pins for generated
-unit files are also unchanged. Physical host reboot acceptance still requires
+unit files are also unchanged. Receipt-bound hosted cleanup journals also pin
+the exact disk device/inode and enforce that pin on ordinary removal retries
+and final retirement. Physical host reboot acceptance still requires
 the owner to repeat the test on the same host; hosted disposable-guest tests
 cannot establish that result.
 

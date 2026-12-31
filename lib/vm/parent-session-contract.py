@@ -184,7 +184,8 @@ ASSET_SHA256.update({
 
 
 def readiness_checks(*, include_opencode: bool = True,
-                     workspace_path: str = DEFAULT_WORKSPACE) -> str:
+                     workspace_path: str = DEFAULT_WORKSPACE,
+                     include_metrics_plugin: bool | None = None) -> str:
     checks = ["test -x /usr/local/bin/lm-opencode || exit 43"]
     if include_opencode:
         checks.extend([
@@ -200,7 +201,11 @@ def readiness_checks(*, include_opencode: bool = True,
     digests.update({path: hashlib.sha256(content).hexdigest()
                     for path, content in {**PROTECTED_PLUGIN_ASSETS,
                                           **LOGO_PLUGIN_ASSETS}.items()})
-    if workspace_path == SYSTEM_WORKSPACE:
+    if include_metrics_plugin is None:
+        include_metrics_plugin = workspace_path == SYSTEM_WORKSPACE
+    if type(include_metrics_plugin) is not bool:
+        raise ValueError("metrics plugin selection must be a boolean")
+    if include_metrics_plugin:
         digests.update({path: hashlib.sha256(content).hexdigest()
                         for path, content in METRICS_PLUGIN_ASSETS.items()})
     for path, digest in sorted(digests.items()):
@@ -228,7 +233,8 @@ def parent_cloud_init_data(*, host_private: str, host_public: str,
 
 def add_protected_session(data: dict, *, host_private: str, host_public: str,
                           control_public: str,
-                          workspace_path: str = DEFAULT_WORKSPACE) -> dict:
+                          workspace_path: str = DEFAULT_WORKSPACE,
+                          include_metrics_plugin: bool | None = None) -> dict:
     """Layer protected SSH, OpenCode, proxy and session assets over a guest base."""
     for value in (host_private, host_public, control_public):
         if not isinstance(value, str) or not value.strip() or "\0" in value:
@@ -247,7 +253,11 @@ def add_protected_session(data: dict, *, host_private: str, host_public: str,
         ("package.json", "/etc/opencode/plugins/little-mester-logo/package.json"),
         ("tui.tsx", "/etc/opencode/plugins/little-mester-logo/tui.tsx"),
     ]
-    if workspace_path == SYSTEM_WORKSPACE:
+    if include_metrics_plugin is None:
+        include_metrics_plugin = workspace_path == SYSTEM_WORKSPACE
+    if type(include_metrics_plugin) is not bool:
+        raise ValueError("metrics plugin selection must be a boolean")
+    if include_metrics_plugin:
         plugin_destinations.extend((
             ("package.json", "/etc/opencode/plugins/little-mester-host-metrics-tui/package.json"),
             ("tui.tsx", "/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx"),

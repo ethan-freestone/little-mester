@@ -2048,7 +2048,7 @@ def _validate_profile_control_candidate(helper: bytes) -> tuple[int, int, int, i
     maximum = values["PROFILE_CONTROL_API_MAX"]
     runtime_api = values["PROFILE_RUNTIME_API"]
     if (api != PROFILE_CONTROL_API or minimum > api or maximum < api
-            or runtime_api != 2):
+            or runtime_api not in (2, 3)):
         refuse("signed helper API/runtime contract is incompatible with this host")
     return api, minimum, maximum, runtime_api
 
@@ -2090,6 +2090,12 @@ def _validate_profile_control_catalog_and_runtime(root: pathlib.Path,
         mappings = candidate._profile_catalog_mappings()
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         raise RuntimeError("existing profile catalog or mappings failed signed update validation") from error
+    supported_runtime_apis = getattr(candidate, "SUPPORTED_PROFILE_RUNTIME_APIS", None)
+    if (type(supported_runtime_apis) is not frozenset
+            or not supported_runtime_apis
+            or not supported_runtime_apis <= frozenset({2, runtime_api})
+            or runtime_api not in supported_runtime_apis):
+        refuse("signed helper has an unsupported runtime compatibility declaration")
     if candidate.MAPPING_ROOT != PROFILE_MAPPING_ROOT:
         refuse("signed helper catalog root differs from the fixed owner protocol")
     if not mappings and mappings_present and catalog_names:
@@ -2102,7 +2108,10 @@ def _validate_profile_control_catalog_and_runtime(root: pathlib.Path,
             manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=_unique_json_pairs)
         except (OSError, RuntimeError, ValueError, KeyError) as error:
             raise RuntimeError(f"profile {name} runtime is invalid; signed update refuses") from error
-        if (manifest.get("profile_runtime_api") != runtime_api
+        if (type(manifest.get("profile_runtime_api")) is not int
+                or manifest["profile_runtime_api"] not in supported_runtime_apis
+                or manifest["profile_runtime_api"]
+                != mapping["runtime"]["runtime_api"]
                 or type(manifest.get("control_helper_api_min")) is not int
                 or type(manifest.get("control_helper_api_max")) is not int
                 or not manifest["control_helper_api_min"] <= candidate_api

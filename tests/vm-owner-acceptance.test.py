@@ -86,6 +86,14 @@ class OwnerAcceptanceTests(unittest.TestCase):
         process.terminate.assert_called_once_with()
         self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_runtime_api_is_read_from_exact_pinned_source_literal(self):
+        self.assertEqual(
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 2\n"), 2)
+        self.assertEqual(
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 3\n"), 3)
+        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 4\n")
+
     @staticmethod
     def verified_profile_target(name="docs", *, workspace=None, active=False):
         prefix = "little-mester-vm-profile-" + "a" * 12
@@ -151,6 +159,32 @@ class OwnerAcceptanceTests(unittest.TestCase):
             with self.assertRaises(acceptance.GateError) as raised:
                 acceptance.profile_verification_target("docs")
         self.assertEqual(raised.exception.category, "profile_state_unavailable")
+
+    def test_profile_verify_uses_canonical_guest_local_workspace_identity(self):
+        target = self.verified_profile_target(workspace={"kind": "guest-local"})
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            self.assertEqual(acceptance.profile_verification_target("docs"), target)
+
+        target["workspace"] = {"mode": "guest-local"}
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(
+                    acceptance.GateError, "profile workspace identity is invalid"):
+                acceptance.profile_verification_target("docs")
+
+    def test_guest_local_acceptance_refuses_before_approval_or_report_creation(self):
+        target = self.verified_profile_target(workspace={"kind": "guest-local"})
+        with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+              mock.patch.object(acceptance, "load_host_dependencies") as dependencies,
+              mock.patch.object(acceptance, "new_report_dir") as report_dir,
+              mock.patch("builtins.input") as approval):
+            with self.assertRaisesRegex(
+                    acceptance.GateError, "requires a verified host-assigned workspace"):
+                acceptance.owner_profile_accept("docs")
+        dependencies.assert_not_called()
+        report_dir.assert_not_called()
+        approval.assert_not_called()
 
     def test_profile_accept_requires_interactive_explicit_approval(self):
         target = self.verified_profile_target(workspace={
@@ -730,59 +764,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
             self.assertEqual(operations, [("status", "--json")])
             owner_approval.assert_not_called()
             parent_ok.assert_not_called()
-
-    def test_provenance_block_writes_fixed_failure_category_to_report(self):
-        with tempfile.TemporaryDirectory(prefix="owner-provenance-category-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            orphan_id = "20261117T070100Z-" + "9" * 32
-            orphan_dir = reports / orphan_id
-            orphan_dir.mkdir(mode=0o700)
-            orphan = orphan_dir / "report.json"
-            orphan.write_text(json.dumps({
-                "candidate_sha": "a" * 40, "mode": "parent_accept",
-                "attempt_id": orphan_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {
-                    "parent_identity": {"status": "STOPPED",
-                                        "disk_identity": {"device": 55, "inode": 11441015}},
-                    "provisioning_origin": {"bad_prior_link": True},
-                },
-            }), encoding="utf-8")
-            os.chmod(orphan, 0o600)
-            report_dir = reports / ("20261117T085100Z-" + "a" * 32)
-            report_dir.mkdir(mode=0o700)
-            output = TTYBuffer()
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "new_report_dir",
-                                                      return_value=report_dir))
-                stack.enter_context(mock.patch.object(acceptance, "candidate_commit"))
-                stack.enter_context(mock.patch.object(acceptance, "verify_install",
-                    return_value=pathlib.Path("/protected/install")))
-                stack.enter_context(mock.patch.object(acceptance, "installed_preflight"))
-                parent_command = stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0,
-                        b'{"parent_id":"default","status":"NOT_CREATED"}', b"")))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with contextlib.redirect_stderr(io.StringIO()):
-                    result = acceptance.main([
-                        "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                        "--repo", str(ROOT), "--model", "openai/gpt-test",
-                    ])
-            self.assertEqual(result, 3)
-            parent_command.assert_called_once_with(pathlib.Path("/protected/install"),
-                                                   "status", "--json")
-            parent_ok.assert_not_called()
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["evidence"]["failure_category"],
-                             "provenance_invalid_descendant")
-            self.assertNotIn("bad_prior_link", json.dumps(report))
 
     def test_ambiguous_reset_then_not_created_provision_is_explicit_and_links_reset(self):
         with tempfile.TemporaryDirectory(prefix="owner-reset-fresh-transition-") as temporary:
@@ -1449,9 +1430,11 @@ class OwnerAcceptanceTests(unittest.TestCase):
             set(acceptance.INSTALL_FILES) - {"lab-vm"},
             set(executable_policy.HOST_INSTALLATION_DEPENDENCIES))
         self.assertIn("validate-host-installation", source)
-        self.assertIn("accept)", source)
-        self.assertIn("--parent-accept", source)
-        self.assertIn("--milestone M2", source)
+        self.assertIn("preflight)", source)
+        self.assertIn("smoke)", source)
+        self.assertNotIn("accept)", source)
+        self.assertNotIn("--parent-accept", source)
+        self.assertNotIn("--milestone M2", source)
 
     def test_lab_vm_routes_bootstrap_and_control_update_without_profile_or_sha_selectors(self):
         command = ROOT / "lab"
@@ -1672,6 +1655,31 @@ class OwnerAcceptanceTests(unittest.TestCase):
             workspace_dir=None, unsafe_recurse=False, reassign=False,
             sha_explicit=True)
 
+    def test_profile_install_cli_forwards_fixed_workspace_mode(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "install", "--profile-name", "ci-profile",
+                "--sha", "a" * 40, "--repo", str(ROOT),
+                "--profile-workspace-mode", "guest-local"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "install", "ci-profile", repository=ROOT, sha="a" * 40, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            workspace_mode="guest-local")
+
+    def test_profile_install_owner_request_records_guest_local_mode(self):
+        sha = "c" * 40
+        with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=None),
+              mock.patch.object(acceptance, "install_candidate", return_value=ROOT / "runtime"),
+              mock.patch.object(acceptance.subprocess, "run", return_value=(
+                  subprocess.CompletedProcess([], 0, b"", b""))) as run):
+            self.assertEqual(acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha=sha,
+                workspace_mode="guest-local"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["workspace_mode"], "guest-local")
+        self.assertEqual(request["operation"], "install")
+
     def test_profile_mcp_cli_requires_explicit_enablement_and_store(self):
         store = "/workspace/acceptance-tickets"
         with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
@@ -1873,6 +1881,35 @@ class OwnerAcceptanceTests(unittest.TestCase):
         request = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(request, {
             "schema_version": 1, "operation": "remove", "name": "ci-profile"})
+
+    def test_profile_cleanup_identity_is_attached_only_to_down_or_remove_request(self):
+        identity = {
+            "generation": "12345678-1234-4234-9234-123456789abc",
+            "runtime_sha": "a" * 40,
+            "disk": {"device": 1, "inode": 2},
+            "units": {
+                role: {
+                    "name": f"little-mester-vm-profile-0123456789ab-{role}.service",
+                    "identity": {
+                        "device": 1, "inode": index + 2, "sha256": "b" * 64,
+                    },
+                }
+                for index, role in enumerate(("vm", "proxy", "workspace", "metrics"))
+            },
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+        with (mock.patch.dict(os.environ, {"LM_CI_PROFILE_CLEANUP_IDENTITY": encoded}),
+              mock.patch.object(
+                  acceptance.subprocess, "run",
+                  return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run):
+            self.assertEqual(acceptance.owner_profile("down", "ci-profile"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["expected_profile_identity"], identity)
+        self.assertEqual(request["operation"], "down")
+
+        with (mock.patch.dict(os.environ, {"LM_CI_PROFILE_CLEANUP_IDENTITY": encoded}),
+              self.assertRaisesRegex(acceptance.GateError, "supported only")):
+            acceptance.owner_profile("status", "ci-profile")
 
     def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -2100,215 +2137,21 @@ class OwnerAcceptanceTests(unittest.TestCase):
         debug = acceptance.parser().parse_args(["--run", "--sha", "a" * 40, "--debug"])
         self.assertTrue(debug.debug)
         self.assertFalse(any(getattr(parsed, name) for name in (
-            "preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept"
+            "preflight", "install", "storage_proof", "run", "verify_cleanup", "all"
         )))
 
-    def test_parent_acceptance_has_simulated_complete_positive_pass_path(self):
-        with tempfile.TemporaryDirectory(prefix="owner-m2-positive-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            operations = []
-            old = {"status": "RUNNING", "run_id": "a" * 32, "parent_id": "default",
-                   "supervisor_pid": 101, "qemu_pid": 202,
-                   "retired_bundle": "retired-" + "c" * 32,
-                   "retired_disk_identity": {"device": 1, "inode": 11},
-                    "disk": {"path": "disk.qcow2", "device": 1, "inode": 22, "format": "qcow2", "provisioned": True,
-                            "virtual_capacity_gib": 64, "file_bytes": 4096,
-                            "host_allocated_bytes": 4096}}
-            after = {**old, "run_id": "b" * 32}
-            status_results = iter((old, old, old, old, old,
-                                   {**old, "status": "STOPPED"}, after, after))
-            protections = {name: True for name in (
-                "project_config_ignored", "protected_update_disabled", "runtime_config_update_disabled",
-                "protected_share_disabled", "runtime_config_sharing_disabled",
-                "update_share_positive_control_accepted",
-                "hostile_fixture_is_expected_negative_control",
-                "share_command_absent_from_pinned_runtime", "runtime_opencode_version_supported",
-                "hostile_plugin_not_executed", "managed_service_process_unique",
-                "runtime_project_config_disabled", "runtime_config_path_protected",
-                "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
-                "runtime_sharing_disabled", "runtime_telemetry_optout", "runtime_error_reporting_off",
-                "runtime_otel_sdk_disabled", "runtime_otel_exporters_disabled",
-                "runtime_otlp_exporter_absent", "hostile_fixture_cleaned_after_probe")}
-            protections["hostile_fixture_cleaned_after_probe"] = False
-            post_protections = {**protections,
-                                "hostile_fixture_is_expected_negative_control": False,
-                                "hostile_fixture_cleaned_after_probe": True}
-            protection_checks = iter((protections, post_protections))
-
-            def parent_json(_root, *args, **_kwargs):
-                operations.append(("json", args[0]))
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                if args[0] == "status":
-                    return None, next(status_results)
-                if args[0] == "network-check":
-                    return None, {"public_proxy": "PASS", "private_proxy": "BLOCKED", "direct_public": "BLOCKED"}
-                if args[0] == "models-check":
-                    return None, {"status": "OK", "model_list_command_succeeded": True,
-                                  "selected_openai_model_listed": True, "empty_user_data_before_probe": True}
-                if args[0] == "telemetry-check":
-                    return None, {"status": "PASS", "both_runtime_invocations_succeeded": True,
-                                  "positive_control_exported_to_loopback": True,
-                                  "no_exporter_configured_control_exported_nothing": True}
-                if args[0] == "auth-check":
-                    return None, {"openai_credential_present": True}
-                if args[0] == "protection-check":
-                    return None, next(protection_checks)
-                if args[0] in ("recover", "reconcile"):
-                    return None, {"action": "none", "status": "STOPPED"}
-                if args[0] == "inspect":
-                    return None, {"service_loopback": True, "session_count": 1}
-                self.fail(f"unexpected parent JSON operation: {args}")
-
-            def parent_command(_root, *args, **_kwargs):
-                operations.append(("command", args[0]))
-                if args == ("status", "--json"):
-                    return subprocess.CompletedProcess([], 0, json.dumps(next(status_results)).encode(), b"")
-                blocked = args[:2] == ("recover", "--dry-run")
-                return subprocess.CompletedProcess(
-                    [], 2 if blocked else 0, b"",
-                    b"REFUSED: live supervisor or lifecycle operation owns the parent lock" if blocked else b"")
-
-            def wait_tui(_root, predicate, timeout=8.0):
-                states = ({"service_loopback": True, "session_count": 1, "target_count": 1},)
-                return next(state for state in states if predicate(state))
-
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "inspect_live_parent", {"return_value": {
-                        "m2_contract_compatible": True,
-                        "guest_opencode_version":
-                            acceptance.OPENCODE_VERSION_POLICY.EXPECTED_EXECUTABLE_OUTPUT,
-                        "guest_assets": {"protected": "verified"}}}),
-                    (acceptance, "_parent_json", {"side_effect": parent_json}),
-                    (acceptance, "_parent_ok", {"side_effect": lambda _root, *args, **_kwargs: (
-                        operations.append(("command", args[0])) or subprocess.CompletedProcess([], 0))}),
-                    (acceptance, "_parent_command", {"side_effect": parent_command}),
-                    (acceptance, "_replacement_provision_origin", {"return_value": {
-                        "attempt_id": "20261116T220000Z-" + "4" * 32,
-                        "factory_reset_attempt_id": "20261116T220000Z-" + "4" * 32,
-                        "disk_identity": {"device": 1, "inode": 22}}}),
-                    (acceptance, "_wait_tui", {"side_effect": wait_tui}),
-                    (acceptance, "_probe_history", {"side_effect": (
-                        {"first_response_persisted": True, "session_id_sha256": "d" * 64},
-                        {"first_response_persisted": True, "second_response_persisted": True,
-                         "same_session": True, "conversation_ordered": True,
-                         "session_id_sha256": "d" * 64})}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                stack.enter_context(mock.patch("builtins.input", side_effect=(
-                    "YES", "xterm test profile", "CLIPBOARD_UNCHANGED",
-                    f"STOP-AND-RESTART parent=default run={'a' * 32} disk=1:22")))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(result, 0, output.getvalue() + json.dumps(report, indent=2))
-            self.assertEqual(report["status"], "PASS")
-            self.assertTrue(all(value == "PASS" for value in report["gates"].values()))
-            self.assertEqual(report["evidence"]["m1_revalidation"]["result"], "PASS")
-            self.assertFalse(report["evidence"]["m1_revalidation"][
-                "destructive_stale_boot_recovery_repeated"])
-            self.assertIn("M2_OWNER_ACCEPTANCE_PASS", output.getvalue())
-            names = [name for _kind, name in operations]
-            self.assertGreater(names.index("term-check"), names.index("up"))
-            serialized = json.dumps(report)
-            self.assertNotIn("LM-CLIPBOARD-CANARY", serialized)
-            self.assertNotIn("OAuth", serialized)
-
-    def test_parent_acceptance_blocks_ambiguous_identity_without_lifecycle_actions(self):
-        report_dir = pathlib.Path(tempfile.mkdtemp(prefix="owner-m2-ambiguous-"))
-        try:
-            status_reads = 0
-            def parent_json(_root, *args, **_kwargs):
-                nonlocal status_reads
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                self.assertEqual(args, ("status", "--json"))
-                status_reads += 1
-                return None, {"status": "NOT_CREATED"}
-
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "_parent_json", {"side_effect": parent_json}),
-                    (acceptance, "_parent_command", {"return_value": subprocess.CompletedProcess(
-                        [], 2, b'{"status":"AMBIGUOUS"}', b"")}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval",
-                    side_effect=acceptance.GateError("BLOCKED", "fresh provisioning not approved in test")))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            self.assertEqual(result, 3)
-            parent_ok.assert_called_once()
-            self.assertEqual(parent_ok.call_args.args[1], "factory-reset")
-            self.assertIn("factory-reset", approval.call_args.args[0])
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "BLOCKED")
-            self.assertIn("M2_OWNER_ACCEPTANCE_FAIL", output.getvalue())
-        finally:
-            import shutil
-            shutil.rmtree(report_dir)
-
-    def test_parent_acceptance_cancellation_is_reported_and_does_not_provision(self):
-        with tempfile.TemporaryDirectory(prefix="owner-m2-cancel-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "_parent_json", {"side_effect": lambda _root, *args, **_kwargs: (
-                        (None, {"status": "PASS", "terminfo_entry": True,
-                                "clear_capability": True, "clear_command": True})
-                         if args[0] == "term-check" else
-                        (None, {"status": "RETIRED", "retired_bundle": "retired-" + "c" * 32,
-                                "retired_disk_identity": {"device": 1, "inode": 2}}))}),
-                    (acceptance, "_parent_command", {"return_value": subprocess.CompletedProcess(
-                        [], 0, b'{"status":"RETIRED"}', b"")}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                approve = stack.enter_context(mock.patch.object(acceptance, "_owner_approval",
-                    side_effect=acceptance.GateError("BLOCKED", "owner approval cancelled")))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            self.assertEqual(result, 3)
-            approve.assert_called_once()
-            parent_ok.assert_not_called()
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "BLOCKED")
-            self.assertEqual(report["gates"]["fresh_provision"], "BLOCKED")
-            self.assertIn("M2_OWNER_ACCEPTANCE_FAIL", output.getvalue())
+    def test_parent_owner_acceptance_cli_route_is_retired(self):
+        parser = acceptance.parser()
+        self.assertNotIn("--parent-accept", parser.format_help())
+        self.assertNotIn("--system-vm", parser.format_help())
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                parser.parse_args(["--parent-accept", "--sha", "a" * 40])
+        self.assertEqual(error.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                parser.parse_args(["--system-vm", "verify", "--sha", "a" * 40])
+        self.assertEqual(error.exception.code, 2)
 
     def test_native_service_state_requires_guest_loopback(self):
         state = {"status": "OK", "service_loopback": True, "session_count": 1,
@@ -2319,12 +2162,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
         with mock.patch.object(acceptance, "_parent_json", return_value=(None, state)):
             with self.assertRaisesRegex(acceptance.GateError, "not guest-loopback"):
                 acceptance._tui_state(ROOT)
-
-    def test_parent_acceptance_requires_explicit_source_repository(self):
-        with self.assertRaises(SystemExit):
-            acceptance.main([
-                "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-            ])
 
     def test_changed_parent_asset_detection_is_full_sha_pinned_and_path_scoped(self):
         sha = "b" * 40
@@ -2555,6 +2392,61 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertIn("observed[type=drwxr-xr-x uid=0 gid=0 mode=0755 nlink=2]", diagnostic)
         self.assertIn("expected[absent from exact directory inventory]", diagnostic)
         self.assertNotIn("untracked.cpython-314.pyc", diagnostic)
+
+    def test_install_verifier_accepts_exact_historical_api_two_directories(self):
+        sha = "02506acc74152336e723f3261a684649e95bdce7"
+        files = acceptance.candidate_runtime_commit(ROOT, sha)
+        archive_bytes = acceptance.runtime_archive_from_git(ROOT, sha)
+        payloads = {}
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+            for relative in files:
+                payloads[relative] = archive.extractfile(relative).read()
+
+        with tempfile.TemporaryDirectory(prefix="install-api2-inventory-") as temporary:
+            root = pathlib.Path(temporary) / sha
+            root.mkdir(mode=0o755)
+            for relative, mode in files.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                path.write_bytes(payloads[relative])
+                path.chmod(mode)
+            for directory in sorted(
+                    {root, *(root / parent for relative in files
+                             for parent in pathlib.PurePosixPath(relative).parents
+                             if str(parent) != ".")},
+                    key=lambda item: len(item.parts), reverse=True):
+                directory.chmod(0o755)
+            rows = [
+                {"path": relative,
+                 "git_mode": "100755" if files[relative] == 0o755 else "100644",
+                 "sha256": hashlib.sha256(payloads[relative]).hexdigest()}
+                for relative in sorted(files)
+            ]
+            manifest = {
+                "schema_version": 1, "commit_sha": sha, "profile_runtime_api": 2,
+                "control_helper_api_min": 3, "control_helper_api_max": 3,
+                "files": rows,
+            }
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="ascii")
+            manifest_path.chmod(0o444)
+            real_lstat = os.lstat
+
+            def root_owned_lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                path = pathlib.Path(path)
+                if path == root or root in path.parents:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink)
+                return info
+
+            with (mock.patch.object(acceptance, "install_path", return_value=root),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance.os, "lstat", side_effect=root_owned_lstat)):
+                self.assertEqual(
+                    acceptance.verify_install(ROOT, sha, files=files), root)
 
     def test_runtime_archive_is_exact_for_an_available_non_head_commit(self):
         # Keep this regression independent of the checkout's own history (and

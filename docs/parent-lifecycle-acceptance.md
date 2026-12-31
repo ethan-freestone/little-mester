@@ -1,5 +1,13 @@
 # Owner-run persistent-parent M1a acceptance
 
+> **Archived; do not run.** The public `lab-vm parent` route and
+> `tools/vm-owner-acceptance --parent-accept` entrypoint have been retired.
+> Commands and procedures below describe historical behavior only and are not
+> supported ways to operate, reset, migrate, or inspect an owner VM. No owner
+> disk, state, installed service, workspace, or credential is authorized for
+> inspection or change by this archived procedure. Use the named-profile
+> lifecycle only for a separately authorized profile operation.
+
 **Owner action only.** This procedure installs trusted code and starts a real VM. The
 agent must not run it. The owner-reported QEMU/qemu-img scratch PASS ×2 is compatibility
 evidence only. NVIDIA timing remains separately pending.

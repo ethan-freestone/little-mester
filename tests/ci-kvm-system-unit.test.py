@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static and isolated fail-closed checks for hosted production-unit KVM CI."""
+"""Static and isolated checks for retired singleton routes and namespace diagnostics."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ast
 import base64
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import io
 import json
@@ -298,19 +299,18 @@ class HostedSystemUnitTests(unittest.TestCase):
             reproduce.assert_not_called()
             self.assertFalse(workspace.exists())
 
-    def test_production_default_and_cleanup_do_not_ensure_diagnostic_group(self):
-        with mock.patch.object(unit, "_ensure_diagnostic_control_group") as ensure, \
-                mock.patch.object(unit, "hosted_kvm_guard", side_effect=RuntimeError("stop")), \
-                mock.patch.object(unit.sys, "argv", [str(SCRIPT)]), \
-                mock.patch("sys.stderr", io.StringIO()):
-            self.assertEqual(unit.main(), 1)
-        ensure.assert_not_called()
-        with mock.patch.object(unit, "_ensure_diagnostic_control_group") as ensure, \
-                mock.patch.object(unit, "hosted_kvm_guard", side_effect=RuntimeError("stop")), \
-                mock.patch.object(unit.sys, "argv", [str(SCRIPT), "--cleanup"]), \
-                mock.patch("sys.stderr", io.StringIO()):
-            self.assertEqual(unit.main(), 1)
-        ensure.assert_not_called()
+    def test_retired_default_and_cleanup_routes_do_not_enter_host_or_mutate(self):
+        for args in ([], ["--cleanup"]):
+            with self.subTest(args=args), \
+                    mock.patch.object(unit, "_ensure_diagnostic_control_group") as ensure, \
+                    mock.patch.object(unit, "hosted_kvm_guard") as guard, \
+                    mock.patch.object(unit, "run") as run, \
+                    mock.patch.object(unit.sys, "argv", [str(SCRIPT), *args]), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(unit.main(), 2)
+                ensure.assert_not_called()
+                guard.assert_not_called()
+                run.assert_not_called()
 
     def test_hosted_runner_provenance_guard_does_not_require_kvm(self):
         sha = "a" * 40
@@ -387,39 +387,46 @@ class HostedSystemUnitTests(unittest.TestCase):
             lock_fixture.assert_not_called()
             self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
 
-    def test_default_acceptance_and_cleanup_still_enter_kvm_guard(self):
-        with mock.patch.object(unit, "hosted_kvm_guard",
-                               side_effect=RuntimeError("guard reached")) as guard, \
-                self.assertRaisesRegex(RuntimeError, "guard reached"):
-            unit.cleanup_only()
-        guard.assert_called_once_with()
-        with mock.patch.object(unit.sys, "argv", [str(SCRIPT)]), \
-                mock.patch.object(unit, "hosted_kvm_guard",
-                                  side_effect=RuntimeError("guard reached")) as guard, \
-                mock.patch("sys.stderr", io.StringIO()):
-            self.assertEqual(unit.main(), 1)
-        guard.assert_called_once_with()
+    def test_fixed_singleton_lifecycle_entrypoints_are_retired(self):
+        stderr = io.StringIO()
+        for args in ([], ["--cleanup"], ["--system-acceptance", "a" * 40],
+                     ["--guest-workspace-boundary"]):
+            with self.subTest(args=args), \
+                    mock.patch.object(unit.sys, "argv", [str(SCRIPT), *args]), \
+                    mock.patch.object(unit, "hosted_kvm_guard") as guard, \
+                    mock.patch.object(unit, "run") as run, \
+                    mock.patch("sys.stderr", stderr):
+                self.assertEqual(unit.main(), 2)
+                guard.assert_not_called()
+                run.assert_not_called()
+        self.assertIn("fixed-singleton lifecycle qualification is retired",
+                      stderr.getvalue())
 
-    def test_workflow_separates_production_acceptance_from_transient_guest_job(self):
+    def test_workflow_qualifies_named_profiles_without_fixed_singleton_kvm_lane(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("name: TypeScript build and tests", workflow_job(workflow, "node"))
         self.assertIn("name: CLI and TUI tests", workflow_job(workflow, "bats"))
         self.assertIn("name: VM unit and contract tests", workflow_job(workflow, "vm-unit-contract"))
         transient = workflow_job(workflow, "transient-qemu-integration")
         diagnostics = workflow_job(workflow, "systemd-namespace-diagnostics")
-        production = workflow_job(workflow, "production-systemd-vm-acceptance")
+        workspace_services = workflow_job(workflow, "vm-workspace-services")
         profile = workflow_job(workflow, "vm-profile-integration")
+        singleton_harness_mentions = [
+            line.strip() for line in workflow.splitlines()
+            if re.search(r"(?<![A-Za-z0-9_.-])(?:tests/)?ci-kvm-system-unit\.py\b", line)
+        ]
+        self.assertEqual(singleton_harness_mentions, [
+            "run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control",
+            "run: python3 tests/ci-kvm-system-unit.py --namespace-diagnostics",
+        ])
         self.assertIn("name: VM guest integration tests", transient)
-        self.assertIn("name: VM default instance integration tests", production)
         self.assertIn("name: VM profile integration tests", profile)
-        self.assertIn("timeout-minutes: 90", profile)
+        self.assertIn("timeout-minutes: 75", workspace_services)
+        self.assertIn("timeout-minutes: 20", workspace_services)
+        self.assertIn("timeout-minutes: 120", profile)
+        self.assertIn("timeout-minutes: 20", profile)
         self.assertIn("timeout-minutes: 40", profile)
-        self.assertIn("runs-on: ubuntu-26.04", production)
-        self.assertIn("GITHUB_SHA", production)
-        self.assertIn("tests/ci-kvm-system-unit.py", production)
-        self.assertIn("timeout-minutes: 45", production)
-        self.assertIn("timeout-minutes: 90", production)
-        self.assertNotIn("runs-on: self-hosted", production)
+        self.assertNotIn("production-systemd-vm-acceptance", workflow)
         self.assertNotIn("tests/ci-kvm-system-unit.py", transient)
         self.assertIn("name: VM namespace diagnostics", diagnostics)
         self.assertIn("runs-on: ubuntu-26.04", diagnostics)
@@ -427,11 +434,6 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("tests/ci-kvm-system-unit.py", diagnostics)
         self.assertNotIn("/dev/kvm", diagnostics)
         self.assertNotIn("accel=kvm", diagnostics)
-        self.assertNotIn("production-systemd-vm-acceptance", diagnostics)
-        self.assertIn("Exercise exact pinned production systemd VM unit", production)
-        self.assertIn("python3 tests/ci-kvm-system-unit.py --cleanup", production)
-        self.assertEqual(production.count("if: always()"), 1)
-        self.assertNotIn("tests/ci-kvm-profile.py", production)
         self.assertIn("tests/ci-kvm-profile.py", profile)
         self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
         self.assertNotIn("needs: profile-sudo-policy", profile)
@@ -464,13 +466,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
         self.assertNotIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
         self.assertEqual(transient.count("if: always()"), 1)
-        self.assertNotIn("needs:", transient + diagnostics + production)
-        self.assertNotIn("steps.smoke_cleanup", production)
-        self.assertIn("steps.host_dependencies.outcome == 'success'", production)
+        self.assertNotIn("needs:", transient + diagnostics)
         self.assertIn("steps.host_dependencies.outcome == 'success'", profile)
-        self.assertIn("LM_CI_SOURCE_HEAD_SHA", production)
-        self.assertIn("pr_merge_commit_second_parent", production)
-        self.assertIn("LM_CI_PR_MERGE_PARENT_SHA", production)
+        self.assertIn("LM_CI_SOURCE_HEAD_SHA", profile)
+        self.assertIn("pr_merge_commit_second_parent", profile)
         self.assertIn("types: [opened, synchronize, reopened]", workflow)
         self.assertNotIn("workflow_dispatch:", workflow)
         self.assertNotIn("labeled", workflow)
@@ -489,23 +488,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertEqual(len(job_names), len(set(job_names)))
         self.assertIn("name: Code quality", workflow_job(workflow, "hygiene"))
         self.assertIn("name: Ticket system validation", workflow_job(workflow, "ticket-store"))
-        self.assertIn("run: python3 tests/ci-kvm-system-unit.py", production)
-        self.assertIn("Install disposable-VM host dependencies", production)
-        self.assertEqual(production.count("if: always()"), 1)
-        self.assertIn("workflow_sha={sha} source_head_sha={source_sha}", SCRIPT.read_text())
-        self.assertIn("pr_merge_commit_second_parent={merge_parent}", SCRIPT.read_text())
-        self.assertIn("LM_CI_SOURCE_HEAD_SHA", SCRIPT.read_text())
+        self.assertIn("--namespace-diagnostics", diagnostics)
         self.assertEqual(unit.CI_INSTALL_PREFIX, pathlib.Path("/opt/little-mester"))
         self.assertEqual(unit.CI_INSTALL_PARENT, unit.CI_INSTALL_PREFIX / "v3")
-        self.assertLess(production.index("Exercise exact pinned production systemd VM unit"),
-                        production.index("Require production systemd VM and proxy stopped"))
-        self.assertIn("if: always()", production)
-        self.assertIn("python3 tests/ci-kvm-system-unit.py --cleanup", production)
-        self.assertIn("production_unit_forced_stop=PASS", SCRIPT.read_text())
         self.assertIn("cancel-in-progress: true", workflow)
         self.assertNotIn("concurrency:", transient)
         self.assertNotIn("concurrency:", diagnostics)
-        self.assertNotIn("concurrency:", production)
         self.assertNotIn("concurrency:", profile)
 
     def test_default_recovery_primitive_shares_cleanup_and_gates_marker_by_scenario(self):
@@ -730,7 +718,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                             next(i for i, event in enumerate(events) if event[0] == "signal"))
             self.assertEqual(close.call_count, 2)
 
-    def test_default_lane_orchestrates_both_fault_cases_in_order(self):
+    def test_retired_default_lane_does_not_dispatch_fault_or_lifecycle_operations(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         main = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
@@ -738,11 +726,11 @@ class HostedSystemUnitTests(unittest.TestCase):
             ((node.lineno, node.func.id) for node in ast.walk(main)
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)),
             key=lambda item: item[0])
-        fallback_line = next(line for line, name in calls
-                             if name == "force_systemd_fallback")
-        sigkill_line = next(line for line, name in calls
-                            if name == "force_systemd_sigkill_recovery")
-        self.assertLess(fallback_line, sigkill_line)
+        names = {name for _, name in calls}
+        self.assertNotIn("force_systemd_fallback", names)
+        self.assertNotIn("force_systemd_sigkill_recovery", names)
+        self.assertNotIn("invoke_lab", names)
+        self.assertNotIn("invoke_verified_cleanup", names)
 
     def test_fixed_qemu_pidfd_guard_refuses_changed_mainpid_before_proc_inspection(self):
         pid = os.getpid()
@@ -788,32 +776,18 @@ class HostedSystemUnitTests(unittest.TestCase):
             finally:
                 parent.chmod(0o700)
 
-    def test_sigkill_guest_marker_uses_fixed_dirfd_safe_acceptance_api(self):
-        marker = ".lm-system-accept-sigkill-" + "a" * 32
-        value = "sigkill-recovery-" + "b" * 64
-        acceptance = unit.SYSTEM_ACCEPTANCE
-        with (mock.patch.object(acceptance, "_guest_ssh") as guest_ssh,
-              mock.patch.object(unit.sys, "argv", [
-                  str(SCRIPT), "--guest-persistence-marker", "verify", marker, value])):
-            self.assertEqual(unit.main(), 0)
-            guest_ssh.assert_called_once_with(
-                acceptance._guest_persistence_marker_command("verify", marker, value),
-                timeout=30, operation="SIGKILL recovery guest disk marker verify")
-            guest_ssh.reset_mock()
-            with self.assertRaisesRegex(RuntimeError, "parameters are invalid"):
-                unit.sigkill_guest_persistence_marker_only(
-                    "verify", ".lm-system-accept-unrelated", value)
-            guest_ssh.assert_not_called()
-
-        with mock.patch.object(unit, "run") as run:
-            unit.invoke_sigkill_guest_marker("create", marker, value)
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[:3], ["/usr/bin/sg", "lm-vm-control", "-c"])
-        self.assertEqual(shlex.split(argv[3]), [
-            sys.executable, "-I", str(SCRIPT), "--guest-persistence-marker",
-            "create", marker, value,
-        ])
-        self.assertEqual(run.call_args.kwargs, {"timeout": 45, "capture": False})
+    def test_fixed_singleton_guest_marker_cli_route_is_retired(self):
+        source = SCRIPT.read_text()
+        main = source[source.index("def main() -> int:"):]
+        self.assertNotIn("--guest-persistence-marker", main)
+        with mock.patch.object(unit.sys, "argv", [
+                str(SCRIPT), "--guest-persistence-marker", "verify",
+                ".lm-system-accept-sigkill-" + "a" * 32,
+                "sigkill-recovery-" + "b" * 64]), \
+                mock.patch.object(unit, "run") as run, \
+                mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(unit.main(), 2)
+        run.assert_not_called()
 
     def test_retired_procfs_and_candidate_order_experiments_are_absent(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -1983,12 +1957,28 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_shared_protected_path_helpers_use_bounded_fixed_root_probes(self):
         path = pathlib.Path("/etc/sudoers.d/protected-test")
+        second = pathlib.Path("/run/little-mester-vm-profile/test")
         metadata = {"mode": stat.S_IFREG | 0o440, "uid": 0, "gid": 0,
                     "nlink": 1, "size": 7, "device": 1, "inode": 2}
         with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                 returncode=0, stdout=json.dumps(metadata).encode(), stderr=b"")) as run:
             self.assertEqual(unit.protected_path_lstat(path), metadata)
         run.assert_called_once_with("path-lstat", {"path": str(path)}, timeout=10)
+
+        batch = {str(path): metadata, str(second): None}
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(batch).encode(), stderr=b"")) as run:
+            self.assertEqual(unit.protected_paths_lstat([path, second]), batch)
+        run.assert_called_once_with(
+            "paths-lstat", {"paths": [str(path), str(second)]}, timeout=10)
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=b"{}", stderr=b"")):
+            with self.assertRaisesRegex(RuntimeError, "unsupported path set"):
+                unit.protected_paths_lstat([path])
+        with self.assertRaisesRegex(RuntimeError, "duplicated"):
+            unit.protected_paths_lstat([path, path])
+        with self.assertRaisesRegex(RuntimeError, "oversized"):
+            unit.protected_paths_lstat([path] * 65)
 
         with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                 returncode=0, stdout=b"raw\x00bytes", stderr=b"")) as run:
@@ -2001,8 +1991,39 @@ class HostedSystemUnitTests(unittest.TestCase):
                              b"receipt")
         run.assert_called_once_with(
             "protected-read", {"path": str(path), "limit": 4 * 1024 * 1024}, timeout=10)
+        identities = {
+            str(path): {
+                "device": 1, "inode": 2, "uid": 0, "gid": 0, "mode": 0o644,
+                "nlink": 1, "size": 7,
+                "sha256": hashlib.sha256(b"receipt").hexdigest(),
+            },
+        }
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(identities).encode(), stderr=b"")) as run:
+            self.assertEqual(
+                unit.protected_file_identities([path], limit=32), identities)
+        run.assert_called_once_with(
+            "protected-identities", {"paths": [str(path)], "limit": 32}, timeout=10)
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps({}).encode(), stderr=b"")):
+            with self.assertRaisesRegex(RuntimeError, "unsupported path set"):
+                unit.protected_file_identities([path])
         with self.assertRaises(RuntimeError):
             unit.protected_file_bytes(path, limit=4 * 1024 * 1024 + 1)
+        with tempfile.TemporaryDirectory(prefix="protected-identities-") as temporary:
+            root = pathlib.Path(temporary)
+            first, second = root / "first.unit", root / "second.unit"
+            first.write_bytes(b"[Unit]\n")
+            second.write_bytes(b"[Service]\n")
+            first.chmod(0o644)
+            second.chmod(0o644)
+            actual = unit.SYSTEM_UNIT_HELPER.protected_file_identities(
+                [str(first), str(second)], limit=64)
+            self.assertEqual(actual[str(first)]["sha256"],
+                             hashlib.sha256(first.read_bytes()).hexdigest())
+            self.assertEqual(actual[str(second)]["sha256"],
+                             hashlib.sha256(second.read_bytes()).hexdigest())
+            self.assertEqual(actual[str(first)]["mode"], 0o644)
         helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
         self.assertIn("os.O_NOFOLLOW", helper_source)
         self.assertIn("os.O_NONBLOCK", helper_source)
@@ -2016,6 +2037,138 @@ class HostedSystemUnitTests(unittest.TestCase):
                 returncode=1, stdout=b"", stderr=b"protected read refused")), \
                 self.assertRaisesRegex(RuntimeError, "privileged bounded read failed"):
             unit.protected_file_bytes(path, limit=32)
+
+    def test_system_unit_helper_setup_and_operation_share_one_timeout_budget(self):
+        clock = [0.0]
+        helper_path = pathlib.Path("/run/lm-ci-system-unit-helper.test.py")
+        calls = []
+
+        def helper_path_with_delay(*, deadline):
+            self.assertEqual(deadline, 10.0)
+            clock[0] = 8.0
+            return helper_path
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+        with (mock.patch.object(unit.time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(unit, "_system_unit_helper_path",
+                                side_effect=helper_path_with_delay) as prepare,
+              mock.patch.object(unit.subprocess, "run", side_effect=run)):
+            result = unit._run_system_unit_helper(
+                "protected-identities", {"paths": ["/etc/example"], "limit": 32},
+                timeout=10)
+
+        self.assertEqual(result.returncode, 0)
+        prepare.assert_called_once_with(deadline=10.0)
+        self.assertEqual(calls[0][1]["timeout"], 2.0)
+        self.assertIn(str(helper_path), calls[0][0])
+
+    def test_system_unit_helper_recomputes_budget_after_request_serialization(self):
+        clock = [0.0]
+        helper_path = pathlib.Path("/run/lm-ci-system-unit-helper.test.py")
+        calls = []
+        original_dumps = json.dumps
+
+        def serialize(*args, **kwargs):
+            payload = original_dumps(*args, **kwargs)
+            clock[0] = 9.5
+            return payload
+
+        with (mock.patch.object(unit.time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(unit, "_system_unit_helper_path", return_value=helper_path),
+              mock.patch.object(unit.json, "dumps", side_effect=serialize),
+              mock.patch.object(
+                  unit.subprocess, "run",
+                  side_effect=lambda argv, **kwargs:
+                  calls.append((argv, kwargs)) or subprocess.CompletedProcess(
+                      argv, 0, b"{}", b""))):
+            unit._run_system_unit_helper(
+                "protected-identities", {"paths": ["/etc/example"]}, timeout=10)
+        self.assertEqual(calls[0][1]["timeout"], 0.5)
+
+    def test_failed_helper_install_cleanup_uses_only_the_original_deadline(self):
+        with tempfile.TemporaryDirectory(prefix="system-unit-helper-budget-") as temporary:
+            source = pathlib.Path(temporary) / "helper.py"
+            source.write_bytes(b"helper source\n")
+            source.chmod(0o644)
+            clock = [0.0]
+            calls = []
+            real_lstat = os.lstat
+
+            def run(argv, **kwargs):
+                calls.append((argv, kwargs))
+                if "/usr/bin/install" in argv:
+                    clock[0] += 2.0
+                elif "/usr/bin/stat" in argv:
+                    clock[0] += 2.0
+                    return subprocess.CompletedProcess(
+                        argv, 0, "0:0:555:1:regular file\n", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            run_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+            original_installed = unit._SYSTEM_UNIT_HELPER_INSTALLED
+            try:
+                unit._SYSTEM_UNIT_HELPER_INSTALLED = None
+                with (mock.patch.object(unit, "_SYSTEM_UNIT_HELPER_SOURCE", source),
+                      mock.patch.object(unit.os, "lstat",
+                                        side_effect=lambda path:
+                                        run_info if str(path) == "/run"
+                                        else real_lstat(path)),
+                      mock.patch.object(unit.time, "monotonic",
+                                        side_effect=lambda: clock[0]),
+                      mock.patch.object(unit.subprocess, "run", side_effect=run),
+                      mock.patch.object(unit.atexit, "register"),
+                      self.assertRaises(subprocess.TimeoutExpired)):
+                    unit._system_unit_helper_path(deadline=5.0)
+            finally:
+                unit._SYSTEM_UNIT_HELPER_INSTALLED = original_installed
+        self.assertEqual([argv[2] for argv, _kwargs in calls], [
+            "/usr/bin/install", "/usr/bin/stat", "/usr/bin/unlink"])
+        self.assertEqual(calls[-1][1]["timeout"], 1.0)
+        self.assertLessEqual(calls[-1][1]["timeout"], 5.0 - clock[0])
+
+    def test_failed_or_timed_out_install_attempt_still_gets_bounded_unlink(self):
+        with tempfile.TemporaryDirectory(prefix="system-unit-helper-install-failure-") as temporary:
+            source = pathlib.Path(temporary) / "helper.py"
+            source.write_bytes(b"helper source\n")
+            source.chmod(0o644)
+            run_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+            real_lstat = os.lstat
+            original_installed = unit._SYSTEM_UNIT_HELPER_INSTALLED
+            try:
+                for mode in ("nonzero", "timeout"):
+                    clock = [0.0]
+                    calls = []
+
+                    def run(argv, **kwargs):
+                        calls.append((argv, kwargs))
+                        if argv[2] == "/usr/bin/install":
+                            clock[0] = 9.0
+                            if mode == "timeout":
+                                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                            return subprocess.CompletedProcess(argv, 1, b"", b"failed")
+                        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+                    unit._SYSTEM_UNIT_HELPER_INSTALLED = None
+                    with (self.subTest(mode=mode),
+                          mock.patch.object(unit, "_SYSTEM_UNIT_HELPER_SOURCE", source),
+                          mock.patch.object(unit.os, "lstat",
+                                            side_effect=lambda path:
+                                            run_info if str(path) == "/run"
+                                            else real_lstat(path)),
+                          mock.patch.object(unit.time, "monotonic",
+                                            side_effect=lambda: clock[0]),
+                          mock.patch.object(unit.subprocess, "run", side_effect=run),
+                          self.assertRaises((RuntimeError, subprocess.TimeoutExpired))):
+                        unit._system_unit_helper_path(deadline=10.0)
+                    self.assertEqual([argv[2] for argv, _kwargs in calls], [
+                        "/usr/bin/install", "/usr/bin/unlink"])
+                    self.assertEqual(calls[0][1]["timeout"], 9.0)
+                    self.assertEqual(calls[1][1]["timeout"], 1.0)
+            finally:
+                unit._SYSTEM_UNIT_HELPER_INSTALLED = original_installed
 
     def test_profile_control_install_reuses_exact_asset_and_sudoers_verification(self):
         sha = "e" * 40
@@ -2174,38 +2327,23 @@ class HostedSystemUnitTests(unittest.TestCase):
                  self.assertRaisesRegex(RuntimeError, "invalid privileged installed asset metadata"):
                 unit.installed_asset_metadata(dest)
 
-    def test_shared_acceptance_reads_group_protected_ssh_assets_without_root_interface(self):
+    def test_fixed_acceptance_does_not_retain_a_host_ssh_or_root_service_route(self):
         source = (ROOT / "lib/vm/system-acceptance.py").read_text()
-        self.assertIn('pathlib.Path("/etc/little-mester-vm/control_ed25519").read_bytes()', source)
-        self.assertIn('pathlib.Path("/etc/little-mester-vm/known_hosts").read_bytes()', source)
-        self.assertIn('"/usr/bin/sudo", "-n", "/usr/bin/cat", "--", destination', source)
+        self.assertIn("fixed-singleton acceptance is retired", source)
+        self.assertNotIn('pathlib.Path("/etc/little-mester-vm/control_ed25519")', source)
+        self.assertNotIn('pathlib.Path("/etc/little-mester-vm/known_hosts")', source)
+        self.assertFalse(hasattr(system_acceptance, "_guest_ssh"))
 
-    def test_ci_invokes_exact_installed_owner_acceptance_command(self):
+    def test_fixed_system_acceptance_refuses_without_starting_or_stopping_services(self):
         source = SCRIPT.read_text()
-        self.assertIn('installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"', source)
-        self.assertIn('"--system-vm", "accept", "--approve-system-vm-lifecycle"', source)
-        self.assertIn("invoke_shared_acceptance(sha, reporter=stage_timer)", source)
-        self.assertNotIn('invoke_lab(installed_root, "up", 16 * 60 + 45)', source)
-
-    def test_hosted_acceptance_has_no_getunit_diagnostic_only_route(self):
-        sha = "a" * 40
-        with mock.patch.object(unit, "run") as run:
-            unit.invoke_shared_acceptance(sha)
-        command = shlex.split(run.call_args.args[0][3])
-        self.assertEqual(run.call_args.args[0][:3], ["/usr/bin/sg", "lm-vm-control", "-c"])
-        self.assertEqual(command[1:4], ["--system-vm", "accept",
-                                      "--approve-system-vm-lifecycle"])
-        self.assertEqual(run.call_args.kwargs["capture"], False)
-        self.assertEqual(run.call_args.kwargs["timeout"], 45 * 60)
-
-        source = SCRIPT.read_text()
-        main = source[source.index("def main()") :]
-        self.assertNotIn("--diagnostic-only", main)
-        self.assertNotIn("diagnostic_only", main)
+        self.assertNotIn("--system-acceptance", source)
+        self.assertNotIn("--system-vm", source)
+        with self.assertRaisesRegex(
+                system_acceptance.AcceptanceError, "fixed-singleton acceptance is retired"):
+            system_acceptance.accept(pathlib.Path("/unused"))
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        production = workflow_job(workflow, "production-systemd-vm-acceptance")
-        self.assertIn("tests/ci-kvm-system-unit.py", production)
-        self.assertNotIn("--diagnostic-only", production)
+        self.assertNotIn("production-systemd-vm-acceptance", workflow)
+        self.assertIn("vm-profile-integration:", workflow)
 
     def test_git_object_fetch_uses_exact_sha_path_and_raw_bytes(self):
         sha = "c" * 40
@@ -2242,14 +2380,11 @@ class HostedSystemUnitTests(unittest.TestCase):
             unit.production_host_preflight()
 
     def test_nonresponsive_system_manager_rejects_before_install(self):
-        with mock.patch.object(unit, "hosted_kvm_guard"), \
-             mock.patch.object(unit.pathlib.Path, "is_file", return_value=True), \
-             mock.patch.object(unit.subprocess, "run", side_effect=[
-                 SimpleNamespace(returncode=1, stdout=""),
-                 SimpleNamespace(returncode=0)]), \
+        with mock.patch.object(unit, "production_host_preflight") as preflight, \
              mock.patch.object(unit, "run") as run, \
              mock.patch.object(unit.sys, "argv", [str(SCRIPT)]):
-            self.assertEqual(unit.main(), 1)
+            self.assertEqual(unit.main(), 2)
+        preflight.assert_not_called()
         run.assert_not_called()
 
     def test_shared_probe_separates_system_manager_and_noninteractive_sudo_failures(self):
@@ -2324,58 +2459,30 @@ class HostedSystemUnitTests(unittest.TestCase):
             invoke.assert_not_called()
             verified.assert_not_called()
 
-    def test_verified_cleanup_passes_the_selected_install_prefix(self):
-        with mock.patch.object(unit, "run") as run:
+    def test_verified_cleanup_stops_only_the_disposable_fixed_unit(self):
+        with mock.patch.object(unit, "invoke_lab") as invoke:
             unit.invoke_verified_cleanup("a" * 40)
-        command = run.call_args.args[0]
-        self.assertEqual(command[:3], ["/usr/bin/sg", "lm-vm-control", "-c"])
-        self.assertIn("--prefix", shlex.split(command[3]))
-        self.assertEqual(shlex.split(command[3])[shlex.split(command[3]).index("--prefix") + 1],
-                         str(unit.CI_INSTALL_PREFIX))
+        invoke.assert_called_once_with(
+            unit.CI_INSTALL_PARENT / ("a" * 40), "down", 90)
 
-    def test_ci_activates_post_install_control_group_for_shared_acceptance(self):
-        sha = "a" * 40
-        with mock.patch.object(unit, "run") as run:
-            unit.invoke_shared_acceptance(sha)
-        command = run.call_args.args[0]
-        self.assertEqual(command[:3], ["/usr/bin/sg", "lm-vm-control", "-c"])
-        self.assertIn(f"/tools/vm-owner-acceptance --system-vm accept", command[3])
-        self.assertIn("--approve-system-vm-lifecycle", command[3])
-
-    def test_fresh_production_install_configures_disposable_host_source_before_real_unit_start(self):
+    def test_ci_does_not_retain_private_fixed_singleton_acceptance_dispatch(self):
         source = SCRIPT.read_text()
-        configure = source.index("def configure_disposable_workspace")
-        configure_body_end = source.index("def remove_disposable_workspace", configure)
-        config_body = source[configure:configure_body_end]
-        main = source[source.index("def main()") :]
-        self.assertIn("disposable_workspace_path()", config_body)
-        self.assertIn('"owner_uid": os.getuid()', config_body)
-        self.assertIn('"unsafe_recurse": False', config_body)
-        self.assertIn("expected_bind = WORKSPACE_MODULE._systemd_bind_path(workspace)", config_body)
-        self.assertNotIn(":/workspace", config_body)
-        self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                        main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
-        self.assertIn("/run/little-mester-vm-workspace-share", source)
+        self.assertFalse(hasattr(unit, "invoke_shared_acceptance"))
+        self.assertNotIn("--system-acceptance", source)
+        self.assertNotIn("invoke_shared_acceptance(", source)
 
-    def test_hosted_acceptance_requires_real_workspace_exec_start_post_success(self):
+    def test_retired_default_acceptance_does_not_configure_or_start_fixed_service(self):
         source = SCRIPT.read_text()
-        checker = source[source.index("def verify_workspace_startup_post"):
-                         source.index("def disposable_workspace_path")]
         main = source[source.index("def main()") :]
-        self.assertIn('"--property=ExecStartPost"', checker)
-        self.assertIn('r"^ExecStartPost=(.*)$"', checker)
-        self.assertIn("expected_post = shlex.split(matches[0])", checker)
-        self.assertNotIn("socket-permissions", checker)
-        self.assertIn('"code=exited"', checker)
-        self.assertIn('"production workspace ExecStartPost did not complete', checker)
-        production_unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
-        self.assertIn(
-            "ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/"
-            "system-vm-workspace.py default-ready", production_unit)
-        self.assertLess(main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"),
-                        main.index("verify_workspace_startup_post()"))
-        self.assertLess(main.index("verify_workspace_startup_post()"),
-                        main.index("verify_guest_cannot_read_escape()"))
+        self.assertNotIn("configure_disposable_workspace(", main)
+        self.assertNotIn("invoke_lab(", main)
+        self.assertNotIn("systemctl", main)
+
+    def test_fixed_workspace_exec_start_post_check_is_not_a_default_acceptance_route(self):
+        source = SCRIPT.read_text()
+        main = source[source.index("def main()") :]
+        self.assertNotIn("verify_workspace_startup_post()", main)
+        self.assertNotIn("invoke_shared_acceptance(", main)
 
     def test_workspace_service_preserves_home_isolation_while_allowing_explicit_bind(self):
         unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
@@ -2425,7 +2532,6 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn('outside = runtime / f"lm-vm-bind-control-', source)
         self.assertIn("stat.S_IMODE(info.st_mode) == 0o700", source)
         self.assertIn("workspace_effective_systemd=", source)
-        self.assertIn("workspace_production_prestart_paths=", source)
         bind_case = source[source.index("def _bind_repro_case"):
                            source.index("def run_workspace_bind_reproductions")]
         self.assertIn('"workspace-bind-reproduction"', bind_case)
@@ -2437,8 +2543,12 @@ class HostedSystemUnitTests(unittest.TestCase):
                                    source.index("def main()")]
         self.assertIn("run_workspace_bind_reproductions(workspace)", diagnostics_entry)
         self.assertNotIn("run_workspace_bind_reproductions", main)
-        self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                         main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        diagnostic_job = workflow_job(workflow, "systemd-namespace-diagnostics")
+        profile_job = workflow_job(workflow, "vm-profile-integration")
+        self.assertIn("--namespace-diagnostics", diagnostic_job)
+        self.assertIn("tests/ci-kvm-profile.py", profile_job)
+        self.assertNotIn("production-systemd-vm-acceptance", workflow)
         matrix = source[source.index("def run_workspace_bind_reproductions"):
                         source.index("def run_production_dependency_reproduction")]
         self.assertIn("run_production_dependency_reproduction(workspace)", matrix)
@@ -2919,10 +3029,12 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_dependency_exec_expectation_is_derived_from_generated_probe_command(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
-        generated, _dropin = unit.production_workspace_reproduction_config(
-            template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-            workspace=pathlib.Path("/tmp/ci-workspace"),
-            destination="/run/little-mester-vm-workspace-share")
+        with mock.patch.object(unit, "_system_unit_helper_path",
+                               return_value=pathlib.Path("/run/helper.py")):
+            generated, _dropin = unit.production_workspace_reproduction_config(
+                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                workspace=pathlib.Path("/tmp/ci-workspace"),
+                destination="/run/little-mester-vm-workspace-share")
         self.assertEqual(unit.unit_executable_from_text(generated, "ExecStart"),
                          "/usr/bin/python3")
         self.assertEqual(unit.unit_executable_from_text(generated, "ExecStartPost"),
@@ -3722,15 +3834,17 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_production_shaped_dependency_reproduction_uses_unit_dropin(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
-        unit_text, dropin_text = unit.production_workspace_reproduction_config(
-            template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-            workspace=pathlib.Path("/tmp/ci-workspace"),
-            destination="/run/little-mester-vm-workspace-share")
+        helper_path = pathlib.Path("/run/lm-ci-system-unit-probe.test.py")
+        with mock.patch.object(unit, "_system_unit_helper_path", return_value=helper_path):
+            unit_text, dropin_text = unit.production_workspace_reproduction_config(
+                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                workspace=pathlib.Path("/tmp/ci-workspace"),
+                destination="/run/little-mester-vm-workspace-share")
         match = re.search(r"^ExecStart=(.*)$", unit_text, re.MULTILINE)
         self.assertIsNotNone(match)
         argv = shlex.split(match.group(1))
         self.assertEqual(argv[:4], ["/usr/bin/python3", "-I",
-                                    str(unit._system_unit_helper_path()),
+                                    str(helper_path),
                                     "workspace-bind-probe"])
         self.assertNotIn("-c", argv)
         self.assertNotIn("BindPaths=", unit_text)
@@ -3746,10 +3860,12 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_hosted_workspace_matrix_compares_standalone_graph_and_bind_placement(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
-        base, dropin = unit.production_workspace_reproduction_config(
-            template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-            workspace=pathlib.Path("/tmp/ci-workspace"),
-            destination="/run/little-mester-vm-workspace-share")
+        with mock.patch.object(unit, "_system_unit_helper_path",
+                               return_value=pathlib.Path("/run/lm-ci-system-unit-probe.test.py")):
+            base, dropin = unit.production_workspace_reproduction_config(
+                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                workspace=pathlib.Path("/tmp/ci-workspace"),
+                destination="/run/little-mester-vm-workspace-share")
         directive = 'BindPaths=/tmp/ci-workspace:/run/little-mester-vm-workspace-share\n'
         fragment = unit.production_workspace_fragment_config(base, directive)
         self.assertEqual(dropin, unit.WORKSPACE_MODULE._systemd_bind_path(
@@ -3781,10 +3897,12 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_workspace_sandbox_variants_change_only_the_named_dropin_setting(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
-        base, bind_dropin = unit.production_workspace_reproduction_config(
-            template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-            workspace=pathlib.Path("/tmp/ci-workspace"),
-            destination="/run/little-mester-vm-workspace-share")
+        helper_path = pathlib.Path("/run/lm-ci-system-unit-probe.test.py")
+        with mock.patch.object(unit, "_system_unit_helper_path", return_value=helper_path):
+            base, bind_dropin = unit.production_workspace_reproduction_config(
+                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                workspace=pathlib.Path("/tmp/ci-workspace"),
+                destination="/run/little-mester-vm-workspace-share")
         variants = unit.production_workspace_diagnostic_variants()
         expected = {
             "no-exec-paths": "NoExecPaths", "exec-paths": "ExecPaths",
@@ -3802,14 +3920,16 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertNotIn("BindPaths=", fragment, label)
             # The variant is a separate drop-in layered onto the exact same unit and
             # production-shaped BindPaths drop-in, not an inline/template mutation.
-            self.assertEqual(base, unit.production_workspace_reproduction_config(
-                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-                workspace=pathlib.Path("/tmp/ci-workspace"),
-                destination="/run/little-mester-vm-workspace-share")[0])
-            self.assertEqual(bind_dropin, unit.production_workspace_reproduction_config(
-                template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
-                workspace=pathlib.Path("/tmp/ci-workspace"),
-                destination="/run/little-mester-vm-workspace-share")[1])
+            with mock.patch.object(unit, "_system_unit_helper_path",
+                                   return_value=helper_path):
+                self.assertEqual(base, unit.production_workspace_reproduction_config(
+                    template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                    workspace=pathlib.Path("/tmp/ci-workspace"),
+                    destination="/run/little-mester-vm-workspace-share")[0])
+                self.assertEqual(bind_dropin, unit.production_workspace_reproduction_config(
+                    template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
+                    workspace=pathlib.Path("/tmp/ci-workspace"),
+                    destination="/run/little-mester-vm-workspace-share")[1])
 
         source = SCRIPT.read_text()
         reproduction = source[source.index("def run_production_dependency_reproduction"):
@@ -3846,6 +3966,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = pathlib.Path(temporary) / "runtime"
             path.mkdir(mode=0o750)
+            path.chmod(0o750)
             info = os.lstat(path)
             identity = unit.runtime_directory_identity(
                 info, expected_uid=os.getuid(), expected_gid=os.getgid(), expected_mode=0o750)
@@ -3937,83 +4058,21 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("if primary_error is None:", section)
         self.assertIn('"remove-exact-harness-owned-control-source"', section)
 
-    def test_script_uses_production_fixed_operations_and_bounded_stop_cleanup(self):
+    def test_fixed_singleton_acceptance_and_cleanup_helpers_are_not_dispatched(self):
         source = SCRIPT.read_text()
-        bootstrap = source[source.index("def bootstrap_profile_control("):
-                           source.index("def verify_installed_files(")]
-        self.assertIn('argv = [str(REPO / "lab"), "vm", "bootstrap"]', bootstrap)
-        self.assertIn("pid, master = pty.fork()", bootstrap)
-        self.assertIn("if candidate != sha", bootstrap)
-        self.assertIn("STAGE_REPORTING.sanitize_output", bootstrap)
-        self.assertIn("verify_profile_control_assets(sha)", bootstrap)
-        main = source[source.index("def main("):]
-        self.assertIn('sys.argv[1:] == ["--bootstrap-profile-control"]', main)
-        self.assertIn("hosted_runner_guard()", main)
-        self.assertIn("fixed_name_preflight()", main)
-        candidate_stage = main[main.index('active_stage = "candidate_install"'):]
-        self.assertLess(candidate_stage.index("bootstrap_profile_control(sha)"),
-                        candidate_stage.index("install_pinned_candidate("))
-        shared = (ROOT / "lib/vm/system-acceptance.py").read_text()
-        tui = (ROOT / "lib/vm/tui-acceptance.py").read_text()
-        for required in (
-            '"--install", "--sha", sha',
-            '"--prefix", str(CI_INSTALL_PREFIX)',
-            'installed_root = CI_INSTALL_PARENT / sha',
-            'root = CI_INSTALL_PARENT / sha',
-            '"tools/vm-system-install"',
-            'f"{root}/lab-vm system {operation}"',
-            '"up", 16 * 60 + 45',
-            '"down", 45',
-            'same_disk=true',
-            '"/usr/bin/systemctl", "kill", "--signal=SIGSTOP"',
-            '"--kill-whom=main", UNIT',
-            'stopped.get("Result") == expected_result',
-            'system_qemu_pids()',
-            'fixed production disk identity changed during {scenario}',
-            '"reset-failed", UNIT',
-            'production_unit_forced_stop_recovery=PASS same_disk=true',
-            'poller.poll(1000)',
-            'TimeoutStopSec=25s',
-            'KillMode=control-group',
-            'SendSIGKILL=yes',
-            'production_unit_forced_stop=PASS',
-            'production_unit_stopped=PASS',
-            'installed = installed_asset_bytes(destination)',
-            '"--system-vm", "down"',
-            'invoke_verified_cleanup(sha)',
-        ):
-            self.assertIn(required, source)
-        for required in ('b"restrict=on"', 'f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22"',
-                         'guestfwd=tcp:10.0.2.100:3128-cmd:socat',
-                         'guestfwd=tcp:10.0.2.100:19532-cmd:socat',
-                         '1.1.1.1', 'same_disk_persistence:PASS',
-                         '_proxy_policy_checks()', '_is_allowed_public_destination'):
-            self.assertIn(required, shared)
-        self.assertIn("_TUI_ACCEPTANCE.qualify_tui(", shared)
-        for required in ('READINESS_MARKER = b"Ask anything"',
-                         'EXIT_DIALOG_MARKER = b"Close Little Mester?"',
-                         'select.select([fd]', 'os.read(fd, 4096)',
-                         'output.pre_interrupt', 'output.post_interrupt',
-                         '_drain_pre_interrupt_output(child, output)',
-                         'child.sendcontrol("c")',
-                         'child.send(b"q")'):
-            self.assertIn(required, tui)
-        self.assertNotIn("child.buffer", tui)
-        self.assertNotIn("child._before", tui)
-        for forbidden in ("systemctl enable", "systemctl disable", "shutil.rmtree", "rm -rf"):
-            self.assertNotIn(forbidden, source)
-        repro = source[source.index("def run_production_dependency_reproduction"):
-                       source.index("def remove_disposable_workspace")]
-        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
-        self.assertIn('_run_system_unit_helper("remove-units", payload, timeout=10)', repro)
-        self.assertIn("actual != expected", helper_source)
-        self.assertIn("os.unlink(path)", helper_source)
+        main = source[source.index("def main() -> int:"):]
+        for retired in (
+                "--system-acceptance", "--system-vm", "--guest-persistence-marker",
+                "invoke_shared_acceptance(", "invoke_verified_cleanup(",
+                "invoke_lab(", "force_systemd_fallback(",
+                "force_systemd_sigkill_recovery("):
+            self.assertNotIn(retired, main)
+        self.assertIn("fixed-singleton lifecycle qualification is retired", main)
+        self.assertIn("--namespace-diagnostics", main)
+        self.assertIn("--bootstrap-profile-control", main)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        production = workflow_job(workflow, "production-systemd-vm-acceptance")
-        host_dependencies = (ROOT / "tests/ci-kvm-host-dependencies.sh").read_text()
-        shared_dependencies = (ROOT / "lib/vm/host-dependencies.py").read_text()
-        self.assertIn("host-dependencies.py\" ci --list-packages apt", host_dependencies)
-        self.assertIn('("apt", "ncurses-bin")', shared_dependencies)
+        self.assertNotIn("production-systemd-vm-acceptance", workflow)
+        self.assertIn("vm-profile-integration:", workflow)
 
     def test_fixed_disk_identity_uses_privileged_stat_for_only_fixed_regular_disk(self):
         command = ["/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%F:%d:%i", "--",
@@ -4043,35 +4102,23 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("production_unit_stopped=PASS", output.getvalue())
         self.assertNotIn("production_unit_cleanup=PASS", output.getvalue())
 
-    def test_cleanup_does_not_report_overall_pass_if_later_evidence_removal_fails(self):
-        sha = "c" * 40
+    def test_retired_cleanup_cli_does_not_mutate_fixture_or_report_success(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp) / sha
+            root = pathlib.Path(temp) / ("c" * 40)
             root.mkdir()
-            for failing_cleanup in ("remove_escape_sentinel", "remove_disposable_workspace"):
-                with self.subTest(failing_cleanup=failing_cleanup):
-                    stdout, stderr = io.StringIO(), io.StringIO()
-                    with mock.patch.dict(os.environ, {"GITHUB_SHA": sha}), \
-                            mock.patch.object(unit, "CI_INSTALL_PARENT", pathlib.Path(temp)), \
-                            mock.patch.object(unit, "hosted_kvm_guard"), \
-                            mock.patch.object(unit, "has_valid_start_marker", return_value=True), \
-                            mock.patch.object(unit.os, "lstat", return_value=SimpleNamespace(
-                                st_mode=0o40755, st_uid=0)), \
-                            mock.patch.object(pathlib.Path, "exists", return_value=True), \
-                            mock.patch.object(pathlib.Path, "is_symlink", return_value=False), \
-                            mock.patch.object(unit, "verify_installed_files"), \
-                            mock.patch.object(unit, "service_state", return_value={
-                                "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"}), \
-                            mock.patch.object(unit, "invoke_verified_cleanup"), \
-                            mock.patch.object(unit, "assert_stopped") as stop, \
-                            mock.patch.object(unit, failing_cleanup,
-                                              side_effect=RuntimeError("synthetic removal failure")), \
-                            mock.patch.object(unit.sys, "argv", [str(SCRIPT), "--cleanup"]), \
-                            mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
-                        self.assertEqual(unit.main(), 1)
-                    stop.assert_called_once_with()
-                    self.assertNotIn("production_unit_cleanup=PASS", stdout.getvalue())
-                    self.assertIn("production_unit_cleanup=FAIL", stderr.getvalue())
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"GITHUB_SHA": "c" * 40}), \
+                    mock.patch.object(unit, "CI_INSTALL_PARENT", pathlib.Path(temp)), \
+                    mock.patch.object(unit, "invoke_verified_cleanup") as cleanup, \
+                    mock.patch.object(unit, "remove_disposable_workspace") as remove_workspace, \
+                    mock.patch.object(unit.sys, "argv", [str(SCRIPT), "--cleanup"]), \
+                    mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+                self.assertEqual(unit.main(), 2)
+            cleanup.assert_not_called()
+            remove_workspace.assert_not_called()
+            self.assertTrue(root.is_dir())
+            self.assertNotIn("production_unit_cleanup=PASS", stdout.getvalue())
+            self.assertNotIn("production_unit_cleanup=PASS", stderr.getvalue())
 
     def test_terminal_summary_marks_blocked_stages_and_unattempted_cleanup_not_run(self):
         output = io.StringIO()
@@ -4100,22 +4147,19 @@ class HostedSystemUnitTests(unittest.TestCase):
             stages["acceptance_checks"]["reason"],
             "prerequisite did not pass: workspace_setup (NOT RUN)")
 
-    def test_system_assets_are_installed_before_pinned_file_verification(self):
+    def test_fixed_singleton_system_install_dispatch_is_retired(self):
         source = SCRIPT.read_text()
         tree = ast.parse(source)
         main = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        calls = []
-        for node in ast.walk(main):
-            if not isinstance(node, ast.Call):
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id == "verify_installed_files":
-                calls.append((node.lineno, "verify"))
-            elif isinstance(node.func, ast.Name) and node.func.id == "run":
-                args = ast.get_source_segment(source, node)
-                if args and "tools/vm-system-install" in args:
-                    calls.append((node.lineno, "system-install"))
-        self.assertEqual([name for _, name in sorted(calls)], ["system-install", "verify"])
+        names = {
+            node.func.id for node in ast.walk(main)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        self.assertNotIn("verify_installed_files", names)
+        self.assertNotIn("install_pinned_candidate", names)
+        self.assertNotIn("invoke_lab", names)
+        self.assertNotIn("invoke_verified_cleanup", names)
 
     def test_startup_diagnostic_sanitizer_redacts_multiline_credentials_and_keys(self):
         diagnostic = "\n".join((

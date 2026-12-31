@@ -105,6 +105,46 @@ def _profile_runtime_files_from_source(source_bytes: bytes | None = None) -> dic
     return files
 
 
+def _profile_runtime_api_from_source(source_bytes: bytes) -> int:
+    """Read the exact pinned commit's runtime API without executing its source."""
+    try:
+        tree = ast.parse(source_bytes, filename="lib/vm/profile-control.py")
+    except (SyntaxError, UnicodeError) as error:
+        raise RuntimeError("pinned profile runtime API source is unavailable") from error
+    definitions = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            if any(isinstance(target, ast.Name)
+                   and target.id == "PROFILE_RUNTIME_API" for target in statement.targets):
+                definitions.append(statement.value)
+        elif (isinstance(statement, ast.AnnAssign)
+              and isinstance(statement.target, ast.Name)
+              and statement.target.id == "PROFILE_RUNTIME_API"):
+            definitions.append(statement.value)
+    if len(definitions) != 1:
+        raise RuntimeError("pinned profile runtime API is not a unique literal")
+    try:
+        runtime_api = ast.literal_eval(definitions[0])
+    except (ValueError, TypeError, SyntaxError) as error:
+        raise RuntimeError("pinned profile runtime API is malformed") from error
+    if type(runtime_api) is not int or runtime_api not in (2, 3):
+        raise RuntimeError("pinned profile runtime API is unsupported")
+    return runtime_api
+
+
+def _profile_runtime_api_from_git(repo: pathlib.Path, sha: str) -> int:
+    if not SHA_RE.fullmatch(sha):
+        raise GateError("BLOCKED", "runtime API verification requires a full commit SHA")
+    result = git(repo, "show", f"{sha}:lib/vm/profile-control.py",
+                 max_stdout_bytes=MAX_ARCHIVE_FILE)
+    if result.returncode:
+        raise GateError("BLOCKED", "pinned profile runtime API source is unavailable")
+    try:
+        return _profile_runtime_api_from_source(result.stdout)
+    except RuntimeError as error:
+        raise GateError("BLOCKED", "pinned profile runtime API is malformed") from error
+
+
 def _runtime_directories(files: dict[str, int]) -> set[str]:
     return {
         str(parent)
@@ -209,59 +249,6 @@ def clean_env(*, desktop_session: bool = False) -> dict[str, str]:
         env["TERM"] = term
         env["LM_VM_TERM_VALIDATED"] = "1"
     return env
-
-
-def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bool = False,
-                    progress=None, repository: pathlib.Path | None = None,
-                    workspace_dir: str | None = None, unsafe_recurse: bool = False,
-                    reassign: bool = False) -> int:
-    """Dispatch fixed VM operations and the shared installed acceptance command."""
-    if operation in ("verify", "accept", "workspace-accept"):
-        if operation in ("accept", "workspace-accept") and not approve_lifecycle:
-            if not sys.stdin.isatty():
-                raise GateError("BLOCKED", "lifecycle acceptance requires --approve-system-vm-lifecycle")
-            if operation == "workspace-accept":
-                print("Acceptance may start and stop only the fixed workspace service; it will not start the VM.")
-            else:
-                print("Acceptance may stop and restart the fixed production VM, including if it is already running; success leaves it running.")
-            if input("Type ACCEPT SYSTEM VM LIFECYCLE: ") != "ACCEPT SYSTEM VM LIFECYCLE":
-                raise GateError("BLOCKED", "owner declined system VM lifecycle acceptance")
-        module_path = root / "lib/vm/system-acceptance.py"
-        spec = importlib.util.spec_from_file_location("installed_system_acceptance", module_path)
-        if spec is None or spec.loader is None:
-            raise GateError("BLOCKED", "installed production system VM acceptance command is unavailable")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        if operation == "verify":
-            module.verify(root, progress=progress)
-            return 0
-        if operation == "workspace-accept":
-            return module.accept_workspace(root, progress=progress)
-        return module.accept(root, progress=progress)
-    if operation not in ("up", "down", "status", "ssh", "auth", "tui"):
-        raise GateError("BLOCKED", "unsupported fixed system VM operation")
-    if workspace_dir is not None:
-        if operation != "up" or repository is None:
-            raise GateError("BLOCKED", "workspace assignment is supported only with up and a pinned repository")
-        configure = subprocess.run(
-            [SUDO, "-n", PYTHON, "-I", "/usr/lib/little-mester-vm/system-vm-workspace.py", "configure"],
-            input=json.dumps({"dir": workspace_dir, "repository": str(repository),
-                "owner_uid": os.getuid(), "unsafe_recurse": unsafe_recurse,
-                "reassign": reassign}), text=True,
-            env=clean_env(), check=False)
-        if configure.returncode:
-            raise GateError("BLOCKED", "workspace assignment was refused; the VM was not started")
-    elif unsafe_recurse or reassign:
-        raise GateError("BLOCKED", "--unsafe-recurse and --reassign require --dir with up")
-    env = (clean_env(desktop_session=True) if operation == "auth" else clean_env())
-    term = os.environ.get("TERM", "")
-    if operation in ("ssh", "auth", "tui") and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
-        # lab-vm independently verifies this terminfo entry before preserving it.
-        env["TERM"] = term
-    result = subprocess.run([str(root / "lab-vm"), "system", operation],
-                            stdin=None if operation in ("ssh", "auth", "tui") else subprocess.DEVNULL,
-                            env=env, check=False)
-    return result.returncode
 
 
 PROFILE_CONTROL_ENTRY = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -733,14 +720,16 @@ def profile_verification_target(name: str) -> dict:
         raise GateError("BLOCKED", "protected profile disk identity is invalid")
     workspace = target["workspace"]
     if workspace is not None:
-        if (not isinstance(workspace, dict)
-                or set(workspace) != {"path", "device", "inode", "mount_id",
-                                      "owner_uid", "owner_gid"}
-                or not isinstance(workspace.get("path"), str)
-                or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
-                or any(type(workspace[key]) is not int or workspace[key] <= 0
-                       for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
-                or workspace["owner_uid"] != target["owner_uid"]):
+        if (type(workspace) is dict and workspace == {"kind": "guest-local"}):
+            pass
+        elif (not isinstance(workspace, dict)
+              or set(workspace) != {"path", "device", "inode", "mount_id",
+                                    "owner_uid", "owner_gid"}
+              or not isinstance(workspace.get("path"), str)
+              or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
+              or any(type(workspace[key]) is not int or workspace[key] <= 0
+                     for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
+              or workspace["owner_uid"] != target["owner_uid"]):
             raise GateError("BLOCKED", "protected profile workspace identity is invalid")
     return target
 
@@ -893,6 +882,7 @@ def cleanup_managed_component_artifacts(paths: list[pathlib.Path],
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
                   sha_explicit: bool = False,
+                  workspace_mode: str | None = None,
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
                   reassign: bool = False,
                   guest_command: list[str] | None = None,
@@ -906,6 +896,10 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                 "prepare-dependencies"}
     if name in reserved:
         raise GateError("BLOCKED", "profile name is reserved")
+    if (workspace_mode is not None
+            and (operation != "install"
+                 or workspace_mode not in ("host-assigned", "guest-local"))):
+        raise GateError("BLOCKED", "workspace mode is supported only for profile install")
     if operation == "verify":
         target = profile_verification_target(name)
         services = target["services"]
@@ -914,8 +908,14 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
         print(f"VM: {services['vm']['ActiveState']}; proxy: {services['proxy']['ActiveState']}; "
               f"workspace: {services['workspace']['ActiveState']}; "
               f"metrics: {services['metrics']['ActiveState']}")
-        print("Workspace assignment: "
-              + ("verified" if target["workspace"] is not None else "unassigned"))
+        workspace = target["workspace"]
+        if workspace is None:
+            workspace_status = "unassigned"
+        elif workspace.get("kind") == "guest-local":
+            workspace_status = "guest-local"
+        else:
+            workspace_status = "verified"
+        print(f"Workspace assignment: {workspace_status}")
         return 0
     if operation == "accept":
         return owner_profile_accept(name)
@@ -939,6 +939,8 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
         install_candidate(repository, sha)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
+        if workspace_mode is not None:
+            request["workspace_mode"] = workspace_mode
     elif operation == "update":
         if repository is None or sha is None or not sha_explicit:
             raise GateError("BLOCKED", "profile runtime update requires an explicit --sha")
@@ -1015,6 +1017,19 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
             raise GateError("BLOCKED", "profile workspace flags require --profile-dir")
     else:
         raise GateError("BLOCKED", "unsupported named profile operation")
+    cleanup_identity_json = os.environ.get("LM_CI_PROFILE_CLEANUP_IDENTITY")
+    if cleanup_identity_json is not None:
+        if operation not in ("down", "remove"):
+            raise GateError("BLOCKED", "cleanup identity is supported only for profile down/remove")
+        if len(cleanup_identity_json.encode("utf-8", errors="replace")) > 8 * 1024:
+            raise GateError("BLOCKED", "profile cleanup identity exceeds its fixed bound")
+        try:
+            cleanup_identity = json.loads(cleanup_identity_json)
+        except (TypeError, ValueError, UnicodeDecodeError) as error:
+            raise GateError("BLOCKED", "profile cleanup identity is malformed") from error
+        if not isinstance(cleanup_identity, dict):
+            raise GateError("BLOCKED", "profile cleanup identity is malformed")
+        request["expected_profile_identity"] = cleanup_identity
     payload = (json.dumps(request, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > OWNER_PROFILE_CONTROL_REQUEST_LIMIT:
@@ -1166,6 +1181,9 @@ def owner_profile_accept(name: str) -> int:
     target = profile_verification_target(name)
     if target["workspace"] is None:
         raise GateError("BLOCKED", "profile acceptance requires an assigned workspace; use --dir with up")
+    if target["workspace"] == {"kind": "guest-local"}:
+        raise GateError(
+            "BLOCKED", "owner acceptance currently requires a verified host-assigned workspace")
     runtime_sha = target["runtime"]["sha"]
     if not sys.stdin.isatty():
         raise GateError("BLOCKED", "profile lifecycle acceptance requires an interactive typed approval")
@@ -1510,10 +1528,9 @@ def runtime_archive_from_git(repo: pathlib.Path, sha: str) -> bytes:
         payloads[path] = (deployed_mode, blob.stdout)
 
     stream = io.BytesIO()
-    # The fixed helper's immutable tree verifier requires the full protected
-    # directory inventory even when an older supported runtime lacks a file in
-    # one of those directories. Empty directories are therefore explicit data.
-    directories = sorted(_runtime_directories(INSTALL_FILES),
+    # Historical inventories can contain directories no longer present in the
+    # current payload, so preserve the exact directory shape of this SHA.
+    directories = sorted(_runtime_directories(files),
                          key=lambda value: (len(pathlib.PurePosixPath(value).parts), value))
     try:
         with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
@@ -1839,7 +1856,10 @@ def verify_install(repo: pathlib.Path, sha: str,
                    prefix: pathlib.Path | None = None, *,
                    files: dict[str, int] | None = None) -> pathlib.Path:
     runtime_files = _profile_runtime_files_from_git(repo, sha) if files is None else files
-    directories = _runtime_directories(INSTALL_FILES) | _runtime_directories(runtime_files)
+    # The immutable runtime tree follows only the selected commit's inventory.
+    # Using this checkout's directories as well would reject valid historical
+    # API-2 trees after the current API-3 inventory retires those paths.
+    directories = _runtime_directories(runtime_files)
     root = install_path(sha, prefix)
     check_directory_chain(root, 0, 0o755)
     expected = set(runtime_files) | set(GENERATED_INSTALL_FILES) | directories
@@ -1922,6 +1942,7 @@ def verify_install(repo: pathlib.Path, sha: str,
         raise GateError("BLOCKED", "installation directory inventory differs: " + details)
     if observed != expected:
         raise GateError("BLOCKED", "installation file set differs from the pinned runtime inventory")
+    runtime_api = _profile_runtime_api_from_git(repo, sha)
     manifest_path = root / "manifest.json"
     try:
         manifest_bytes = manifest_path.read_bytes()
@@ -1931,7 +1952,7 @@ def verify_install(repo: pathlib.Path, sha: str,
     expected_manifest = {
         "schema_version": 1,
         "commit_sha": sha,
-        "profile_runtime_api": 2,
+        "profile_runtime_api": runtime_api,
         "control_helper_api_min": 3,
         "control_helper_api_max": 3,
         "files": sorted(manifest_rows, key=lambda row: row["path"]),
@@ -2664,26 +2685,6 @@ def _post_failure_parent_evidence(root: pathlib.Path) -> dict:
 
 
 def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
-    if mode in ("system_vm_verify", "system_vm_accept", "system_vm_workspace_accept"):
-        gates = ["candidate", "deployed_candidate_verification"]
-        if mode == "system_vm_accept":
-            gates += ["preflight", "proxy_private_target_policy", "guest_readiness_ssh",
-                      "network_boundaries", "host_metrics_transport", "direct_egress_blocked", "opencode_tui",
-                      "same_disk_persistence", "final_vm_state"]
-        elif mode == "system_vm_workspace_accept":
-            gates.append("workspace_unit_qualification")
-        return {
-            "version": 1,
-            "candidate_sha": sha,
-            "mode": mode,
-            "attempt_id": report_dir.name,
-            "status": "IN_PROGRESS",
-            "gates": {name: "NOT_RUN" for name in gates},
-            "evidence": {"report": str(report_dir / "report.json"),
-                          **({"restoration_outcome": "NOT_REQUIRED"}
-                             if mode == "system_vm_accept" else {})},
-            "notes": [],
-        }
     gates = [
         "candidate", "preflight", "install", "storage_proof", "run", "cleanup",
         "parent_identity", "guest_compatibility", "retirement", "fresh_provision",
@@ -3484,12 +3485,6 @@ def print_report(data: dict) -> None:
         reason = STAGE_REPORTING.sanitize_output(str(data["notes"][-1]), limit=512)
         if reason:
             print("install_failure_reason=" + reason)
-    if data["mode"] in ("system_vm_verify", "system_vm_accept",
-                         "system_vm_workspace_accept"):
-        diagnostic = data.get("evidence", {}).get("failure_diagnostic")
-        if isinstance(diagnostic, dict):
-            print("system_vm_failure_diagnostic=" + json.dumps(diagnostic, sort_keys=True,
-                                                                  separators=(",", ":")))
     print(f"OVERALL: {data['status']}")
     if data["mode"] == "parent_accept":
         print("M2_OWNER_ACCEPTANCE_PASS" if data["status"] == "PASS"
@@ -3537,14 +3532,13 @@ def run_smoke(root: pathlib.Path, workspace: str, model: str, state_before: set[
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     modes = p.add_mutually_exclusive_group()
-    for name in ("preflight", "install", "storage-proof", "run", "verify-cleanup", "all", "parent-accept"):
+    for name in ("preflight", "install", "storage-proof", "run", "verify-cleanup", "all"):
         modes.add_argument(f"--{name}", action="store_true", dest=name.replace("-", "_"))
-    modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
-                                                "up", "down", "status", "ssh", "auth", "tui"),
-                       help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
     p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "auth", "tui", "exec", "reset", "remove", "mcp"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
+    p.add_argument("--profile-workspace-mode", choices=("host-assigned", "guest-local"),
+                   help=argparse.SUPPRESS)
     p.add_argument("--profiles-operation", choices=("list", "show"),
                    help="read the protected named-profile catalog")
     p.add_argument("--runtime-operation", choices=("installations", "prune"),
@@ -3566,14 +3560,6 @@ def parser() -> argparse.ArgumentParser:
                                                         "profile-update", "acceptance",
                                                         "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
-    p.add_argument("--approve-system-vm-lifecycle", action="store_true",
-                   help="explicitly authorize system VM lifecycle acceptance")
-    p.add_argument("--dir", dest="workspace_dir", help="explicit host workspace directory for --system-vm up")
-    p.add_argument("--unsafe-recurse", action="store_true",
-                   help="explicitly allow sharing this Little Mester repository")
-    p.add_argument("--reassign", action="store_true",
-                   help="explicitly replace the stopped fixed VM workspace assignment")
-    p.add_argument("--milestone", choices=("M2",), help="owner acceptance milestone")
     p.add_argument("--sha", type=full_sha, help="full lowercase 40-character candidate commit SHA")
     p.add_argument("--sha-explicit", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--prefix", type=install_prefix,
@@ -3582,7 +3568,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--workspace", help="existing owner-provisioned bounded filesystem root")
     p.add_argument("--workspace-services-only", action="store_true",
                    help="for --install, preflight workspace services without requiring VM/KVM execution")
-    p.add_argument("--model", help="exact OpenAI model identifier (required for --parent-accept)")
+    p.add_argument("--model", help="exact OpenAI model identifier for --run or --all")
     p.add_argument("--run-id", help="exact fresh VM run id for read-only cleanup verification")
     p.add_argument("--debug", action="store_true", help="stream bounded, sanitized guest provisioning progress during --run/--all")
     return p
@@ -3621,15 +3607,13 @@ def main(argv: list[str] | None = None) -> int:
     # option-looking strings, whitespace and empty arguments, remains guest
     # argv instead of being interpreted by the helper's option parser.
     args.profile_command = profile_command if command_present else None
-    workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept")
+    workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all")
     if args.workspace_services_only and not args.install:
         parser().error("--workspace-services-only is valid only with --install")
     if args.profiles_operation or args.runtime_operation or args.dry_run:
-        if (args.profile_operation or args.profile_dir
+        if (args.profile_operation or args.profile_workspace_mode or args.profile_dir
                 or args.profile_unsafe_recurse or args.profile_reassign
-                or args.system_vm or args.approve_system_vm_lifecycle
-                or args.workspace_dir or args.unsafe_recurse or args.reassign
-                or args.milestone or args.workspace or args.model or args.run_id or args.debug
+                or args.workspace or args.model or args.run_id or args.debug
                 or args.sha or args.sha_explicit or args.repo or args.prefix is not None
                 or args.prepare_dependencies or any(getattr(args, name) for name in workflow_modes)):
             parser().error("profile catalog/runtime operation cannot be combined with another mode")
@@ -3654,14 +3638,13 @@ def main(argv: list[str] | None = None) -> int:
         except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
             print(f"BLOCKED: runtime operation was refused ({error})", file=sys.stderr)
             return 3
-    if (args.profile_operation or args.profile_name or args.profile_dir
+    if (args.profile_operation or args.profile_name or args.profile_workspace_mode
+            or args.profile_dir
             or args.profile_unsafe_recurse or args.profile_reassign
             or args.profile_command is not None or args.profile_command_timeout is not None
             or args.mcp_mode is not None or args.ticket_store is not None):
-        if (not args.profile_operation or not args.profile_name or args.system_vm
-                or args.approve_system_vm_lifecycle or args.workspace_dir
-                or args.unsafe_recurse or args.reassign
-                or args.milestone or args.workspace or args.model or args.run_id or args.debug
+        if (not args.profile_operation or not args.profile_name
+                or args.workspace or args.model or args.run_id or args.debug
                 or any(getattr(args, name) for name in workflow_modes)
                 or args.prepare_dependencies):
             parser().error("--profile-operation and --profile-name must be used together without another mode")
@@ -3669,6 +3652,8 @@ def main(argv: list[str] | None = None) -> int:
             if (not args.sha or not args.repo or args.profile_dir
                     or args.profile_unsafe_recurse or args.profile_reassign):
                 parser().error("profile runtime selection requires --sha and --repo")
+            if args.profile_operation == "update" and args.profile_workspace_mode is not None:
+                parser().error("profile workspace mode is supported only during install")
             if args.profile_operation == "update" and not args.sha_explicit:
                 parser().error("profile runtime update requires an explicit --sha")
             if args.prefix is not None:
@@ -3712,6 +3697,8 @@ def main(argv: list[str] | None = None) -> int:
                 "unsafe_recurse": args.profile_unsafe_recurse,
                 "reassign": args.profile_reassign,
             }
+            if args.profile_workspace_mode is not None:
+                profile_options["workspace_mode"] = args.profile_workspace_mode
             if args.sha_explicit:
                 profile_options["sha_explicit"] = True
             if args.profile_operation == "exec":
@@ -3730,8 +3717,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"BLOCKED: named profile owner command refused ({error})", file=sys.stderr)
             return 3
     if args.prepare_dependencies and (
-            args.system_vm or args.approve_system_vm_lifecycle or args.sha or args.repo
-            or args.workspace_dir or args.unsafe_recurse or args.reassign
+            args.sha or args.repo or args.profile_workspace_mode
             or any(getattr(args, name) for name in workflow_modes)):
         parser().error("--prepare-dependencies must be used on its own")
     if args.prepare_dependencies:
@@ -3746,106 +3732,10 @@ def main(argv: list[str] | None = None) -> int:
             return 3
     if not args.sha:
         parser().error("--sha is required for acceptance and VM operations")
-    if args.approve_system_vm_lifecycle and args.system_vm not in ("accept", "workspace-accept"):
-        parser().error("--approve-system-vm-lifecycle is valid only with an acceptance operation")
-    if (args.workspace_dir or args.unsafe_recurse or args.reassign) and args.system_vm != "up":
-        parser().error("--dir, --unsafe-recurse, and --reassign are valid only with --system-vm up")
-    if (args.unsafe_recurse or args.reassign) and not args.workspace_dir:
-        parser().error("--unsafe-recurse and --reassign require --dir")
-    if args.system_vm:
-        if not args.repo:
-            parser().error("--system-vm requires --repo PATH for the candidate source repository")
-        if args.system_vm not in ("verify", "accept", "workspace-accept"):
-            try:
-                if args.system_vm in ("up", "ssh", "auth", "tui"):
-                    load_host_dependencies().ensure("production")
-                repo = pathlib.Path(args.repo).resolve(strict=True)
-                candidate_commit(repo, args.sha)
-                root = verify_install(repo, args.sha, args.prefix)
-                return owner_system_vm(root, args.system_vm, repository=repo,
-                    workspace_dir=args.workspace_dir, unsafe_recurse=args.unsafe_recurse,
-                    reassign=args.reassign)
-            except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-                print(f"BLOCKED: system VM owner command refused ({error})", file=sys.stderr)
-                return 3
-        try:
-            repo = pathlib.Path(args.repo).resolve(strict=True)
-            report_dir = new_report_dir()
-            mode = {
-                "verify": "system_vm_verify",
-                "accept": "system_vm_accept",
-                "workspace-accept": "system_vm_workspace_accept",
-            }[args.system_vm]
-            data = report_template(args.sha, mode, report_dir)
-            save_report(report_dir, data)
-        except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-            print(f"BLOCKED: system VM report initialization failed ({type(error).__name__})", file=sys.stderr)
-            return 3
-
-        current_gate = "candidate"
-
-        def record_gate(name: str, **evidence) -> None:
-            nonlocal current_gate
-            data["evidence"].update(evidence)
-            if name in data["gates"]:
-                data["gates"][name] = "PASS"
-                names = list(data["gates"])
-                index = names.index(name)
-                current_gate = names[index + 1] if index + 1 < len(names) else name
-            _checkpoint(report_dir, data)
-
-        try:
-            candidate_commit(repo, args.sha)
-            if args.system_vm == "accept":
-                load_host_dependencies().ensure("acceptance")
-            record_gate("candidate")
-            current_gate = "deployed_candidate_verification"
-            root = verify_install(repo, args.sha, args.prefix)
-            owner_system_vm(root, args.system_vm,
-                            approve_lifecycle=args.approve_system_vm_lifecycle,
-                            progress=record_gate)
-        except KeyboardInterrupt:
-            status, message = "BLOCKED", "interrupted; initial lifecycle state was restored when possible"
-        except GateError as error:
-            status, message = error.status, error.message
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-            if getattr(error, "safe_report_message", False):
-                status, message = "FAIL", f"system VM acceptance failed: {error}"
-            else:
-                status, message = "FAIL", f"system VM acceptance failed ({type(error).__name__})"
-        except Exception as error:
-            status, message = "FAIL", f"system VM acceptance failed ({type(error).__name__})"
-        else:
-            data["status"] = "PASS"
-            _checkpoint(report_dir, data)
-            print_report(data)
-            return 0
-
-        data["status"] = status
-        if data["gates"].get(current_gate) == "NOT_RUN":
-            data["gates"][current_gate] = status
-        data["notes"].append(message)
-        print_report(data)
-        try:
-            _checkpoint(report_dir, data)
-        except OSError as error:
-            reason = error.strerror or type(error).__name__
-            print(f"FAIL: acceptance report persistence failed ({type(error).__name__}: {reason})",
-                  file=sys.stderr)
-            print(f"{status}: {message}", file=sys.stderr)
-            return 3 if status == "BLOCKED" else 1
-        print(f"{status}: {message}", file=sys.stderr)
-        return 3 if status == "BLOCKED" else 1
     modes = [name for name in (
-        "preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept",
+        "preflight", "install", "storage_proof", "run", "verify_cleanup", "all",
     ) if getattr(args, name)]
     mode = modes[0] if modes else "preflight"
-    if (mode == "parent_accept") != (args.milestone == "M2"):
-        parser().error("--parent-accept requires --milestone M2, and --milestone is only valid with --parent-accept")
-    if mode == "parent_accept" and not args.repo:
-        parser().error("--parent-accept requires --repo PATH")
-    if mode == "parent_accept" and not args.model:
-        parser().error("--parent-accept requires --model openai/<model-id>")
     if args.debug and mode not in ("run", "all"):
         parser().error("--debug is supported only with --run or --all")
     try:
@@ -3855,18 +3745,12 @@ def main(argv: list[str] | None = None) -> int:
         save_report(report_dir, data)
     except KeyboardInterrupt:
         print("BLOCKED: interrupted during runner initialization; no report directory was trusted", file=sys.stderr)
-        if mode == "parent_accept":
-            print("M2_OWNER_ACCEPTANCE_FAIL")
         return 3
     except GateError as error:
         print(f"{error.status}: {error.message}", file=sys.stderr)
-        if mode == "parent_accept":
-            print("M2_OWNER_ACCEPTANCE_FAIL")
         return 3 if error.status == "BLOCKED" else 1
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(f"FAIL: runner initialization failed ({type(error).__name__}); details omitted", file=sys.stderr)
-        if mode == "parent_accept":
-            print("M2_OWNER_ACCEPTANCE_FAIL")
         return 1
 
     result_code = 0
@@ -3896,14 +3780,6 @@ def main(argv: list[str] | None = None) -> int:
                 data["gates"]["preflight"] = "BLOCKED"
                 data["notes"].append("protected install absent; read-only preflight did not install or execute the mutable candidate")
                 raise GateError("BLOCKED", "candidate is verified in Git but not yet installed")
-        elif mode == "parent_accept":
-            current_gate = "preflight"
-            root = verify_install(repo, args.sha, args.prefix)
-            data["gates"]["install"] = "PASS"
-            installed_preflight(root, None)
-            data["gates"]["preflight"] = "PASS"
-            current_gate = "parent_acceptance"
-            run_parent_acceptance(root, args.model, data, report_dir, repo)
         elif mode in ("install", "all"):
             current_gate = "install"
             root = install_candidate(repo, args.sha, args.prefix)

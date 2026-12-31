@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the fixed production systemd VM unit only on disposable hosted KVM."""
+"""Hosted profile bootstrap and isolated systemd namespace diagnostics."""
 
 from __future__ import annotations
 
@@ -254,10 +254,34 @@ def _remove_system_unit_helper() -> None:
                        stderr=subprocess.DEVNULL, timeout=5, check=False)
 
 
-def _system_unit_helper_path() -> pathlib.Path:
+def _system_unit_helper_path(*, deadline: float | None = None) -> pathlib.Path:
     global _SYSTEM_UNIT_HELPER_INSTALLED
     if _SYSTEM_UNIT_HELPER_INSTALLED is not None:
         return _SYSTEM_UNIT_HELPER_INSTALLED
+
+    def bounded_timeout(maximum: float, action: str) -> float:
+        if deadline is None:
+            return maximum
+        remaining = deadline - time.monotonic()
+        # Keep one second available to remove a partially installed helper
+        # after a verification failure, within the caller's original budget.
+        available = remaining - 1.0
+        if available <= 0:
+            raise subprocess.TimeoutExpired(action, maximum)
+        return min(maximum, available)
+
+    def remove_failed_install(path: pathlib.Path) -> None:
+        remaining = 1.0 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            subprocess.run(
+                ["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=min(1.0, remaining), check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     source = _SYSTEM_UNIT_HELPER_SOURCE
     source_info = os.lstat(source)
     if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
@@ -273,25 +297,26 @@ def _system_unit_helper_path() -> pathlib.Path:
         raise RuntimeError("root-owned helper installation directory is not protected")
     destination = pathlib.Path(
         f"/run/lm-ci-system-unit-helper-{os.getpid()}-{secrets.token_hex(16)}.py")
-    installed = False
+    install_started = False
     try:
+        install_timeout = bounded_timeout(10, "system-unit helper install")
+        install_started = True
         install = subprocess.run(
             ["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
              "-m", "0555", "--", str(source), str(destination)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=10, check=False)
+            timeout=install_timeout, check=False)
         if install.returncode:
             raise RuntimeError("could not install the protected checked-in system-unit helper")
-        installed = True
         metadata = subprocess.run(
             ["/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%h:%F",
              "--", str(destination)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=5, check=False)
+            text=True, timeout=bounded_timeout(5, "system-unit helper metadata"), check=False)
         checksum = subprocess.run(
             ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", "--", str(destination)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=5, check=False)
+            text=True, timeout=bounded_timeout(5, "system-unit helper checksum"), check=False)
         if (metadata.returncode or metadata.stdout.strip() != "0:0:555:1:regular file"
                 or checksum.returncode or checksum.stdout.split(maxsplit=1)[0] != digest
                 or source.read_bytes() != source_bytes):
@@ -300,32 +325,38 @@ def _system_unit_helper_path() -> pathlib.Path:
         atexit.register(_remove_system_unit_helper)
         return destination
     except BaseException:
-        if installed:
-            subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(destination)],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+        if install_started:
+            remove_failed_install(destination)
         raise
 
 
 def _run_system_unit_helper(operation: str, request: dict[str, object] | None = None,
-                            *, timeout: int = 30) -> subprocess.CompletedProcess:
+                             *, timeout: int = 30) -> subprocess.CompletedProcess:
+    deadline = time.monotonic() + timeout
+    helper_path = _system_unit_helper_path(deadline=deadline)
     payload = b"" if request is None else json.dumps(
         request, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(payload) > 1024 * 1024:
         raise ValueError("system-unit helper data exceeds its fixed request bound")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("system-unit helper", timeout)
     command = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
-               str(_system_unit_helper_path()), operation]
+               str(helper_path), operation]
     if request is None:
         return subprocess.run(command, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=timeout, check=False)
+                              timeout=remaining, check=False)
     return subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout, check=False)
+                          timeout=remaining, check=False)
 
 
-def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
+def protected_path_lstat(path: pathlib.Path | str, *,
+                         timeout: float = 10) -> dict[str, int] | None:
     """Inspect protected path metadata; only a missing component is reported absent."""
-    result = _run_system_unit_helper("path-lstat", {"path": str(path)}, timeout=10)
+    require(type(timeout) in (int, float) and 0 < timeout <= 10,
+            "protected path timeout is outside its fixed bound")
+    result = _run_system_unit_helper("path-lstat", {"path": str(path)}, timeout=timeout)
     if result.returncode == 3:
         return None
     if result.returncode != 0:
@@ -344,6 +375,35 @@ def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
     return info
 
 
+def protected_paths_lstat(
+        paths: list[pathlib.Path | str], *, timeout: float = 10
+        ) -> dict[str, dict[str, int] | None]:
+    """Inspect a bounded set of protected paths in one privileged helper call."""
+    targets = [str(path) for path in paths]
+    require(1 <= len(targets) <= 64 and len(set(targets)) == len(targets),
+            "protected path batch is empty, oversized, or duplicated")
+    require(type(timeout) in (int, float) and 0 < timeout <= 10,
+            "protected path batch timeout is outside its fixed bound")
+    result = _run_system_unit_helper("paths-lstat", {"paths": targets}, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
+        raise RuntimeError(f"privileged path batch failed: {detail}")
+    try:
+        observed = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("protected path batch returned malformed metadata") from error
+    require(type(observed) is dict and set(observed) == set(targets),
+            "protected path batch returned an unsupported path set")
+    fields = {"mode", "uid", "gid", "nlink", "size", "device", "inode"}
+    for info in observed.values():
+        require(info is None or (
+            type(info) is dict and set(info) == fields
+            and all(type(value) is int for value in info.values())),
+            "protected path batch returned malformed path metadata")
+    return observed
+
+
 def _require_protected_paths_absent(paths, reason: str) -> None:
     """Require protected artifacts absent without mistaking denied traversal for absence."""
     remaining = [str(path) for path in paths if protected_path_lstat(path) is not None]
@@ -356,18 +416,54 @@ def _require_protected_paths_present(paths, reason: str) -> None:
     require(not missing, f"{reason}: {missing}" if missing else reason)
 
 
-def protected_file_bytes(path: pathlib.Path | str, *, limit: int) -> bytes:
+def protected_file_bytes(path: pathlib.Path | str, *, limit: int,
+                         timeout: float = 10) -> bytes:
     """Read one bounded protected regular file without following its final path."""
     require(type(limit) is int and 0 < limit <= 4 * 1024 * 1024,
             "protected file read limit is outside its fixed bound")
+    require(type(timeout) in (int, float) and 0 < timeout <= 10,
+            "protected file read timeout is outside its fixed bound")
     result = _run_system_unit_helper(
-        "protected-read", {"path": str(path), "limit": limit}, timeout=10)
+        "protected-read", {"path": str(path), "limit": limit}, timeout=timeout)
     if result.returncode:
         detail = (result.stderr.decode("utf-8", "replace")
                   if isinstance(result.stderr, bytes) else result.stderr or "").strip()
         raise RuntimeError(f"privileged bounded read failed for {pathlib.Path(path).name}: {detail}")
     require(len(result.stdout) <= limit, "privileged protected-file read exceeded its fixed bound")
     return result.stdout
+
+
+def protected_file_identities(
+        paths: list[pathlib.Path | str], *, limit: int = 1024 * 1024,
+        timeout: float = 10) -> dict[str, dict[str, int | str]]:
+    """Read, hash, and identify up to 64 protected files in one helper call."""
+    targets = [str(path) for path in paths]
+    require(1 <= len(targets) <= 64 and len(set(targets)) == len(targets),
+            "protected file identity batch is empty, oversized, or duplicated")
+    require(type(limit) is int and 0 < limit <= 1024 * 1024,
+            "protected file identity read limit is outside its fixed bound")
+    require(type(timeout) in (int, float) and 0 < timeout <= 10,
+            "protected file identity timeout is outside its fixed bound")
+    result = _run_system_unit_helper(
+        "protected-identities", {"paths": targets, "limit": limit}, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
+        raise RuntimeError(f"privileged file identity batch failed: {detail}")
+    try:
+        observed = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("protected file identity batch returned malformed metadata") from error
+    require(type(observed) is dict and set(observed) == set(targets),
+            "protected file identity batch returned an unsupported path set")
+    fields = {"device", "inode", "uid", "gid", "mode", "nlink", "size", "sha256"}
+    for identity in observed.values():
+        require(type(identity) is dict and set(identity) == fields
+                and all(type(identity[key]) is int for key in fields - {"sha256"})
+                and isinstance(identity["sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]) is not None,
+                "protected file identity batch returned malformed metadata")
+    return observed
 
 
 def _bounded_process_evidence(result: subprocess.CompletedProcess) -> dict[str, object]:
@@ -753,13 +849,17 @@ def _fixed_unit_progress(_elapsed: float) -> dict[str, object]:
 def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True,
                reporter=None, stage: Stage | None = None,
                progress=None) -> subprocess.CompletedProcess:
-    # The installer adds the runner to lm-vm-control. sg supplies that group to
-    # this fresh process; it does not alter the runner account's persisted groups.
+    if operation not in ("up", "down"):
+        raise RuntimeError("fixed-unit CI lifecycle operation is not allowlisted")
+    action = "start" if operation == "up" else "stop"
+    command = shlex.join(("/usr/bin/sudo", "-n", "/usr/bin/systemctl", action, UNIT))
+    # This disposable compatibility qualification is not an owner-facing VM
+    # route; it addresses only its exact generated unit through the CI group.
     return run(["/usr/bin/sg", "lm-vm-control", "-c",
-                f"{root}/lab-vm system {operation}"], timeout=timeout,
-               capture=False, check=check, reporter=reporter, stage=stage,
-               progress_interval=15 if reporter is not None else 0,
-               progress=_fixed_unit_progress if progress is None else progress)
+                command], timeout=timeout,
+                capture=False, check=check, reporter=reporter, stage=stage,
+                progress_interval=15 if reporter is not None else 0,
+                progress=_fixed_unit_progress if progress is None else progress)
 
 
 def invoke_sigkill_guest_marker(action: str, marker: str, expected: str) -> None:
@@ -774,23 +874,8 @@ def invoke_sigkill_guest_marker(action: str, marker: str, expected: str) -> None
 
 
 def invoke_verified_cleanup(sha: str) -> None:
-    args = [str(REPO / "tools/vm-owner-acceptance"), "--system-vm", "down",
-            "--sha", sha, "--repo", str(REPO), "--prefix", str(CI_INSTALL_PREFIX)]
-    command = " ".join(shlex.quote(value) for value in args)
-    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=90, capture=False)
-
-
-def invoke_shared_acceptance(sha: str, *, reporter=None) -> None:
-    """Run the exact installed owner-facing acceptance command."""
-    installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"
-    args = [str(installed), "--system-vm", "accept", "--approve-system-vm-lifecycle",
-            "--sha", sha, "--repo", str(REPO), "--prefix", str(CI_INSTALL_PREFIX)]
-    command = " ".join(shlex.quote(value) for value in args)
-    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60,
-        capture=False, reporter=reporter,
-        stage=Stage.ACCEPTANCE_CHECKS if reporter is not None else None,
-        progress_interval=15 if reporter is not None else 0,
-        progress=_fixed_unit_progress if reporter is not None else None)
+    root = CI_INSTALL_PARENT / sha
+    invoke_lab(root, "down", 90)
 
 
 def verify_workspace_startup_post() -> None:
@@ -3309,18 +3394,6 @@ def namespace_diagnostics_only() -> int:
     return 0
 
 
-def sigkill_guest_persistence_marker_only(action: str, marker: str, expected: str) -> int:
-    """Execute only the fixed dirfd-safe disk-marker API for the SG wrapper."""
-    require(action in ("create", "verify", "remove")
-            and re.fullmatch(r"\.lm-system-accept-sigkill-[a-f0-9]{32}", marker)
-            and re.fullmatch(r"sigkill-recovery-[a-f0-9]{64}", expected),
-            "SIGKILL recovery guest marker parameters are invalid")
-    SYSTEM_ACCEPTANCE._guest_ssh(
-        SYSTEM_ACCEPTANCE._guest_persistence_marker_command(action, marker, expected),
-        timeout=30, operation=f"SIGKILL recovery guest disk marker {action}")
-    return 0
-
-
 def main() -> int:
     if sys.argv[1:] == ["--bootstrap-profile-control"]:
         hosted_runner_guard()
@@ -3331,162 +3404,9 @@ def main() -> int:
         return 0
     if sys.argv[1:] == ["--namespace-diagnostics"]:
         return namespace_diagnostics_only()
-    if sys.argv[1:2] == ["--guest-persistence-marker"]:
-        require(len(sys.argv) == 5, "SIGKILL recovery guest marker arguments are malformed")
-        return sigkill_guest_persistence_marker_only(*sys.argv[2:])
-    if sys.argv[1:] == ["--guest-workspace-boundary"]:
-        hosted_kvm_guard()
-        root = CI_INSTALL_PARENT / os.environ["GITHUB_SHA"]
-        spec = __import__("importlib.util", fromlist=["spec_from_file_location"]).spec_from_file_location(
-            "ci_workspace_boundary_system_vm", root / "lib/vm/system-vm.py")
-        if spec is None or spec.loader is None:
-            raise RuntimeError("installed fixed system VM helper is unavailable")
-        module = __import__("importlib.util", fromlist=["module_from_spec"]).module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        result = module._guest_ssh("test ! -r /workspace/.lm-vm-outside-boundary", timeout=20)
-        require(result == 0, "guest read an out-of-boundary host sentinel through a symlink")
-        print("production_workspace_boundary=PASS sibling_sentinel=unreadable")
-        return 0
-    if sys.argv[1:] == ["--cleanup"]:
-        SYSTEM_UNIT_SUMMARY_STAGES.clear()
-        try:
-            result = cleanup_only()
-            record_system_unit_stage(
-                "cleanup", "PASS", reason="workflow-level cleanup gate completed")
-            emit_system_unit_terminal_summary()
-            return result
-        except BaseException as error:  # noqa: BLE001 - always report cleanup failure, including cancellation
-            record_system_unit_stage(
-                "cleanup", "FAIL", reason=f"{type(error).__name__}: {error}")
-            print(f"production_unit_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
-            emit_system_unit_terminal_summary()
-            return 1
-    require(not sys.argv[1:], "unsupported argument")
-    SYSTEM_UNIT_SUMMARY_STAGES.clear()
-    installed_root: pathlib.Path | None = None
-    workspace_path: pathlib.Path | None = None
-    escape_evidence = None
-    start_attempted = False
-    failure: BaseException | None = None
-    active_stage = "preflight"
-    try:
-        hosted_kvm_guard()
-        production_host_preflight()
-        fixed_name_preflight(install_parent=CI_INSTALL_PARENT)
-        sha = os.environ["GITHUB_SHA"]
-        source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", sha)
-        require(SHA_RE.fullmatch(source_sha) is not None,
-                "LM_CI_SOURCE_HEAD_SHA is not a full exact commit SHA")
-        event = os.environ.get("GITHUB_EVENT_NAME", "unknown")
-        merge_parent = os.environ.get("LM_CI_PR_MERGE_PARENT_SHA", "not-applicable")
-        if event == "pull_request":
-            require(SHA_RE.fullmatch(merge_parent) is not None and merge_parent == source_sha,
-                    "verified PR merge parent does not match source HEAD")
-        else:
-            require(merge_parent == "not-applicable",
-                    "unexpected PR merge-parent evidence for a non-PR event")
-        print(f"evidence_scope=production_systemd_unit candidate_sha={sha} "
-              f"workflow_sha={sha} source_head_sha={source_sha} "
-              f"pr_merge_commit_second_parent={merge_parent} event={event} runner=ubuntu-26.04-kvm")
-        # owner-acceptance's private report root requires the standard per-user
-        # runtime directory. Create only this ephemeral runner-owned directory
-        # when absent; reject any existing path that is not the exact safe form.
-        runtime = pathlib.Path(f"/run/user/{os.getuid()}")
-        if not runtime.exists():
-            run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-d", "-m", "0700",
-                 "-o", str(os.getuid()), "-g", str(os.getgid()), str(runtime)])
-        runtime_info = os.lstat(runtime)
-        require(stat.S_ISDIR(runtime_info.st_mode) and runtime_info.st_uid == os.getuid()
-                and stat.S_IMODE(runtime_info.st_mode) == 0o700,
-                "runner private runtime path is unsafe")
-        record_system_unit_stage(
-            "preflight", "PASS", reason="hosted runner, host policy, candidate identity, and runtime verified")
-        active_stage = "candidate_install"
-        with _timed_ci_stage(Stage.CANDIDATE_INSTALL) as stage_timer:
-            bootstrap_profile_control(sha)
-            install_pinned_candidate(
-                sha, command_runner=lambda argv, **options: run(
-                    argv, reporter=stage_timer, stage=Stage.CANDIDATE_INSTALL,
-                    progress_interval=15, stream=True, capture=False, **options))
-        record_system_unit_stage(
-            "candidate_install", "PASS", reason="exact candidate runtime installed and verified")
-        installed_root = CI_INSTALL_PARENT / sha
-        active_stage = "fresh_provisioning"
-        with _timed_ci_stage(Stage.FRESH_PROVISIONING) as stage_timer:
-            run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")],
-                timeout=300, capture=False, reporter=stage_timer,
-                stage=Stage.FRESH_PROVISIONING, progress_interval=15)
-        record_system_unit_stage(
-            "fresh_provisioning", "PASS", reason="fresh fixed-system assets provisioned")
-        active_stage = "unit_validation"
-        verify_installed_files()
-        require_fixed_units_loaded()
-        unit_identity_checks()
-        record_system_unit_stage(
-            "unit_validation", "PASS", reason="installed units and exact system assets verified")
-        active_stage = "workspace_setup"
-        workspace_path = disposable_workspace_path()
-        write_start_marker(sha)
-        start_attempted = True
-        configure_disposable_workspace(installed_root)
-        report_workspace_unit_configuration()
-        share_target = pathlib.Path("/run/little-mester-vm-workspace-share")
-        print("workspace_production_prestart_paths=" + json.dumps({
-            "approved_source": _host_path_evidence(workspace_path),
-            "runtime_directory_target": _host_path_evidence(share_target),
-            "target_creator": "systemd RuntimeDirectory before namespace setup",
-        }, sort_keys=True, separators=(",", ":")), flush=True)
-        escape_evidence = create_escape_sentinel(workspace_path)
-        record_system_unit_stage(
-            "workspace_setup", "PASS", reason="disposable workspace and escape sentinel prepared")
-        active_stage = "acceptance_checks"
-        with _timed_ci_stage(Stage.ACCEPTANCE_CHECKS) as stage_timer:
-            invoke_shared_acceptance(sha, reporter=stage_timer)
-        verify_workspace_startup_post()
-        verify_guest_cannot_read_escape()
-        record_system_unit_stage(
-            "acceptance_checks", "PASS", reason="shared VM lifecycle, workspace, and guest checks passed")
-        active_stage = "forced_stop_recovery"
-        with _timed_ci_stage(Stage.FORCED_STOP_RECOVERY) as stage_timer:
-            force_systemd_fallback(installed_root, reporter=stage_timer)
-            force_systemd_sigkill_recovery(installed_root, reporter=stage_timer)
-        record_system_unit_stage(
-            "forced_stop_recovery", "PASS", reason="forced-stop recovery and cleanup checks passed")
-    except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation
-        failure = error
-        record_system_unit_stage(
-            active_stage, "FAIL", reason=f"{type(error).__name__}: {error}")
-        print(f"production_unit_result=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
-        if start_attempted:
-            report_startup_diagnostics()
-    finally:
-        if start_attempted and installed_root is not None:
-            active_stage = "cleanup"
-            try:
-                with _timed_ci_stage(Stage.FINAL_CLEANUP) as stage_timer:
-                    invoke_lab(installed_root, "down", 45, reporter=stage_timer,
-                               stage=Stage.FINAL_CLEANUP)
-                    assert_stopped()
-                    remove_escape_sentinel(escape_evidence)
-                    remove_disposable_workspace()
-                    print("production_unit_cleanup=PASS")
-                record_system_unit_stage(
-                    "cleanup", "PASS", reason="all fixed units stopped and exact fixtures removed")
-            except BaseException as error:  # noqa: BLE001 - preserve both primary and cleanup failures
-                record_system_unit_stage(
-                    "cleanup", "FAIL", reason=f"{type(error).__name__}: {error}")
-                print(f"production_unit_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
-                report_startup_diagnostics()
-                failure = failure or error
-        else:
-            record_system_unit_stage(
-                "cleanup", "NOT RUN", reason="no production unit start was attempted")
-        emit_system_unit_terminal_summary()
-    if failure:
-        return 1
-    print("production_unit_result=PASS")
-    return 0
+    print("REFUSED: fixed-singleton lifecycle qualification is retired; "
+          "use the named-profile hosted KVM lane", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

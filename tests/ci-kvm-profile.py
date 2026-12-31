@@ -33,6 +33,7 @@ import sys
 import tarfile
 import tempfile
 import termios
+import textwrap
 import time
 import uuid
 import zlib
@@ -40,7 +41,9 @@ import zlib
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
 PROFILE_PEER_NAME = "ci-profile-peer"
-PROFILE_QUALIFICATION_NAMES = (PROFILE_NAME, PROFILE_PEER_NAME)
+PROFILE_GUEST_LOCAL_NAME = "ci-profile-local"
+PROFILE_QUALIFICATION_NAMES = (
+    PROFILE_NAME, PROFILE_PEER_NAME, PROFILE_GUEST_LOCAL_NAME)
 PROFILE_CONTROL_RECOVERY_BASE_SHA = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
 # Pin the native-MCP prerequisite squash merge at the consolidation branch base.
 # An intermediate commit from the deleted prerequisite branch is not guaranteed
@@ -50,7 +53,6 @@ PROFILE_MCP_UPDATE_BUNDLE_PATHS = (
     "lib/vm/little-mester-mcp.cjs",
     "lib/vm/mcp-profile-settings.py",
     "lib/vm/opencode-cli-config.py",
-    "lib/vm/parent-session-contract.py",
 )
 PROFILE_MCP_STORE_PREFIX = "/home/mester/.lm-profile-native-ci-"
 TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
@@ -62,6 +64,13 @@ PROFILE_PROBE_PARENT = pathlib.Path("/var/lib/little-mester-vm")
 PROFILE_PROBE_MARKER_ROOT = PROFILE_PROBE_PARENT / "acceptance-probe-accounts"
 PROFILE_PROBE_ACCOUNT_RE = re.compile(r"lm-policy-[0-9a-f]{16}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+PROFILE_CLEANUP_RECEIPT_SCHEMA = 4
+PROFILE_CLEANUP_TOTAL_BUDGET_SECONDS = 17 * 60
+PROFILE_CLEANUP_SINGLE_COMMAND_LIMIT_SECONDS = 180
+PROFILE_ENROLLED_PRESERVE_ENV = (
+    "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP",
+    "LM_CI_SOURCE_HEAD_SHA",
+)
 PROFILE_STARTED = False
 PROFILE_VERIFIED_SHUTDOWN_DURATION_MS: int | None = None
 PROFILE_QUALIFICATION_PHASE = "preflight"
@@ -88,6 +97,514 @@ PROFILE_LAST_COMMAND_SEQUENCE = 0
 PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE = 0
 PROFILE_QUALIFICATION_ATTEMPT_UNIT: str | None = None
 PROFILE_JOURNAL_CURSOR: str | None = None
+
+
+def _profile_cleanup_receipt_path(*, required: bool) -> pathlib.Path | None:
+    """Derive one run-attempt-scoped, owner-private receipt path under RUNNER_TEMP."""
+    runner_temp = os.environ.get("RUNNER_TEMP", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if not runner_temp or not run_id or not attempt:
+        if required:
+            raise RuntimeError("profile cleanup receipt requires the hosted run identity")
+        return None
+    if (not pathlib.Path(runner_temp).is_absolute()
+            or re.fullmatch(r"[0-9]{1,20}", run_id) is None
+            or re.fullmatch(r"[1-9][0-9]{0,5}", attempt) is None):
+        raise RuntimeError("profile cleanup receipt path identity is malformed")
+    parent = pathlib.Path(runner_temp)
+    try:
+        parent_info = os.lstat(parent)
+        resolved = parent.resolve(strict=True)
+    except OSError as error:
+        raise RuntimeError("profile cleanup receipt parent is unavailable") from error
+    if (resolved != parent or not stat.S_ISDIR(parent_info.st_mode)
+            or stat.S_ISLNK(parent_info.st_mode) or parent_info.st_uid != os.getuid()
+            or parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise RuntimeError("profile cleanup receipt parent has unsafe identity or permissions")
+    return parent / f"little-mester-profile-fixtures-{run_id}-{attempt}.json"
+
+
+def _read_profile_cleanup_receipt(*, required: bool = True) -> tuple[pathlib.Path, dict] | None:
+    path = _profile_cleanup_receipt_path(required=required)
+    if path is None:
+        return None
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        if required:
+            raise RuntimeError("this hosted run has no profile fixture ownership receipt")
+        return None
+    if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+            or before.st_uid != os.getuid() or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_nlink != 1 or not 0 < before.st_size <= 64 * 1024):
+        raise RuntimeError("profile fixture ownership receipt has unsafe metadata")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_nlink != 1):
+            raise RuntimeError("profile fixture ownership receipt changed while opening")
+        raw = bytearray()
+        while block := os.read(fd, min(8192, 64 * 1024 + 1 - len(raw))):
+            raw.extend(block)
+            if len(raw) > 64 * 1024:
+                raise RuntimeError("profile fixture ownership receipt exceeds its bound")
+        current = os.stat(path, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            raise RuntimeError("profile fixture ownership receipt changed while reading")
+    finally:
+        os.close(fd)
+    try:
+        receipt = json.loads(bytes(raw))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("profile fixture ownership receipt is malformed") from error
+    expected_keys = {"schema", "run_id", "attempt", "sha", "owner_uid", "profiles"}
+    if (type(receipt) is not dict or set(receipt) != expected_keys
+            or type(receipt["schema"]) is not int
+            or receipt["schema"] != PROFILE_CLEANUP_RECEIPT_SCHEMA
+            or receipt["run_id"] != os.environ["GITHUB_RUN_ID"]
+            or receipt["attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]
+            or not isinstance(receipt["sha"], str)
+            or SHA_RE.fullmatch(receipt["sha"]) is None
+            or type(receipt["owner_uid"]) is not int or receipt["owner_uid"] <= 0
+            or type(receipt["profiles"]) is not dict
+            or not set(receipt["profiles"]) <= set(PROFILE_QUALIFICATION_NAMES)):
+        raise RuntimeError("profile fixture ownership receipt has an unsupported identity")
+    for name, identity in receipt["profiles"].items():
+        if (type(identity) is not dict
+                or set(identity) != {
+                    "generation", "runtime_sha", "units", "disk", "catalog", "ports"}
+                or not isinstance(identity["generation"], str)
+                or re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                    identity["generation"]) is None
+                or not isinstance(identity["runtime_sha"], str)
+                or SHA_RE.fullmatch(identity["runtime_sha"]) is None
+                or type(identity["units"]) is not dict
+                or set(identity["units"]) != {"vm", "proxy", "workspace", "metrics"}
+                or type(identity["disk"]) is not dict
+                or set(identity["disk"]) != {"device", "inode"}
+                or any(type(identity["disk"][key]) is not int or identity["disk"][key] <= 0
+                       for key in ("device", "inode"))
+                or type(identity["catalog"]) is not dict
+                or set(identity["catalog"]) != {"device", "inode"}
+                or type(identity["catalog"]["device"]) is not int
+                or identity["catalog"]["device"] < 0
+                or type(identity["catalog"]["inode"]) is not int
+                or identity["catalog"]["inode"] <= 0
+                or type(identity["ports"]) is not dict
+                or set(identity["ports"]) != {"ssh", "proxy", "metrics"}
+                or any(type(identity["ports"][key]) is not int
+                       for key in ("ssh", "proxy", "metrics"))
+                or not 22223 <= identity["ports"]["ssh"] <= 23220
+                or (identity["ports"]["ssh"] - 22223) % 3 != 0
+                or identity["ports"]["proxy"] != identity["ports"]["ssh"] + 1
+                or identity["ports"]["metrics"] != identity["ports"]["ssh"] + 2):
+            raise RuntimeError("profile fixture ownership receipt has a malformed profile identity")
+        derived = CONTROL._instance(name, receipt["owner_uid"], receipt["sha"])
+        for role in ("vm", "proxy", "workspace", "metrics"):
+            row = identity["units"][role]
+            expected_unit = getattr(derived, f"{role}_unit")
+            if (type(row) is not dict or set(row) != {"name", "identity"}
+                    or row.get("name") != expected_unit):
+                raise RuntimeError("profile fixture ownership receipt unit binding is malformed")
+            unit_identity = row["identity"]
+            if (type(unit_identity) is not dict
+                    or set(unit_identity) != {"device", "inode", "sha256"}
+                    or any(type(unit_identity[key]) is not int or unit_identity[key] <= 0
+                           for key in ("device", "inode"))
+                    or not isinstance(unit_identity["sha256"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", unit_identity["sha256"]) is None):
+                raise RuntimeError("profile fixture ownership receipt unit metadata is malformed")
+    return path, receipt
+
+
+def _write_profile_cleanup_receipt(path: pathlib.Path, receipt: dict) -> None:
+    payload = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    if len(payload) > 64 * 1024:
+        raise RuntimeError("profile fixture ownership receipt exceeds its fixed bound")
+    fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp = pathlib.Path(raw_temp)
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(payload):
+            count = os.write(fd, payload[written:])
+            if count <= 0:
+                raise OSError("profile cleanup receipt write made no progress")
+            written += count
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(temp, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+
+
+def begin_profile_cleanup_receipt(owner_uid: int, sha: str) -> None:
+    """Record a fresh-run ownership boundary only after all fixture targets are absent."""
+    require(type(owner_uid) is int and owner_uid > 0
+            and isinstance(sha, str) and SHA_RE.fullmatch(sha) is not None,
+            "profile cleanup receipt has an invalid owner or candidate SHA")
+    path = _profile_cleanup_receipt_path(required=True)
+    assert path is not None
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError("preserving pre-existing profile cleanup receipt for this run")
+    receipt = {
+        "schema": PROFILE_CLEANUP_RECEIPT_SCHEMA,
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        "sha": sha,
+        "owner_uid": owner_uid,
+        "profiles": {},
+    }
+    _write_profile_cleanup_receipt(path, receipt)
+
+
+def _profile_cleanup_remaining(deadline: float | None, action: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(f"profile cleanup shared deadline expired before {action}")
+    return remaining
+
+
+def record_profile_cleanup_identity(name: str, owner_uid: int, run_sha: str, *,
+                                    runtime_sha: str | None = None,
+                                    fresh_install_output: str | None = None) -> None:
+    """Bind cleanup authority to a profile created after this run's absent preflight."""
+    runtime_sha = run_sha if runtime_sha is None else runtime_sha
+    require(SHA_RE.fullmatch(run_sha) is not None
+            and SHA_RE.fullmatch(runtime_sha) is not None,
+            "profile cleanup receipt requires exact runtime SHA identities")
+    loaded = _read_profile_cleanup_receipt()
+    assert loaded is not None
+    path, receipt = loaded
+    require(receipt["sha"] == run_sha and receipt["owner_uid"] == owner_uid,
+            "profile fixture ownership receipt does not match this candidate and owner")
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / name / "profile.json"
+    mapping_bytes = SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024)
+    catalog_info = SINGLETON_CI.protected_path_lstat(mapping_path.parent)
+    require(catalog_info is not None and stat.S_ISDIR(catalog_info["mode"])
+            and catalog_info["uid"] == 0 and catalog_info["gid"] == 0
+            and stat.S_IMODE(catalog_info["mode"]) == 0o700,
+            "new profile fixture catalog directory has unsafe cleanup identity")
+    core = CONTROL._core()
+    try:
+        mapping = json.loads(mapping_bytes)
+        mapping = core.validate_mapping(
+            mapping, expected_name=name, expected_owner_uid=owner_uid, require_ready=True)
+        instance = core.instance_from_mapping(
+            mapping, expected_name=name, expected_owner_uid=owner_uid, require_ready=True)
+    except (TypeError, ValueError, core.Refused) as error:
+        raise RuntimeError("new profile fixture mapping failed its ownership validation") from error
+    unit_root = pathlib.Path("/etc/systemd/system")
+    units = {}
+    roles = ("vm", "proxy", "workspace", "metrics")
+    unit_paths = [unit_root / getattr(instance, f"{role}_unit") for role in roles]
+    observed_unit_ids = SINGLETON_CI.protected_file_identities(unit_paths, limit=1024 * 1024)
+    for role, unit_path in zip(roles, unit_paths):
+        unit = getattr(instance, f"{role}_unit")
+        observed = observed_unit_ids[str(unit_path)]
+        require(observed["uid"] == 0 and observed["gid"] == 0
+                and observed["mode"] == 0o644 and observed["nlink"] == 1,
+                f"profile cleanup fixture unit has unsafe metadata: {unit}")
+        units[role] = {
+            "name": unit,
+            "identity": {
+                "device": observed["device"], "inode": observed["inode"],
+                "sha256": observed["sha256"],
+            },
+        }
+    disk = SINGLETON_CI.protected_path_lstat(instance.disk)
+    require(disk is not None and stat.S_ISREG(disk["mode"])
+            and disk["uid"] == instance.vm_uid and disk["gid"] == instance.vm_gid
+            and stat.S_IMODE(disk["mode"]) == 0o600 and disk["nlink"] == 1,
+            "new profile fixture disk has unsafe cleanup identity")
+    require(mapping["runtime"]["sha"] == runtime_sha,
+            "profile fixture runtime does not match the recorded cleanup SHA")
+    identity = {
+        "generation": mapping["provisioning"]["generation"],
+        "runtime_sha": runtime_sha,
+        "units": units,
+        "disk": {"device": disk["device"], "inode": disk["inode"]},
+        "catalog": {"device": catalog_info["device"], "inode": catalog_info["inode"]},
+        "ports": {
+            "ssh": instance.ssh_port,
+            "proxy": instance.proxy_port,
+            "metrics": instance.metrics_port,
+        },
+    }
+    previous = receipt["profiles"].get(name)
+    if previous is None:
+        install_line = re.compile(
+            rf"^Installed named VM profile {re.escape(name)} pinned to {runtime_sha} "
+            r"generation=([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-"
+            r"[89ab][0-9a-f]{3}-[0-9a-f]{12})\.$",
+            re.MULTILINE)
+        match = install_line.search(fresh_install_output or "")
+        require(match is not None and match.group(1) == identity["generation"],
+                "profile cleanup receipt lacks proof of this exact fresh install transaction")
+    if previous is not None and previous != identity:
+        same_profile = (
+            previous.get("generation") == identity["generation"]
+            and previous.get("disk") == identity["disk"]
+            and previous.get("units") == identity["units"]
+            and previous.get("catalog") == identity["catalog"]
+            and previous.get("ports") == identity["ports"])
+        if not same_profile:
+            raise RuntimeError("profile cleanup identity changed after this run recorded it")
+    receipt["profiles"][name] = identity
+    _write_profile_cleanup_receipt(path, receipt)
+
+
+def registered_profile_cleanup_identity(name: str, owner_uid: int, sha: str) -> dict:
+    loaded = _read_profile_cleanup_receipt()
+    assert loaded is not None
+    _path, receipt = loaded
+    require(receipt["owner_uid"] == owner_uid and receipt["sha"] == sha
+            and name in receipt["profiles"],
+            f"profile {name} has no current-run cleanup identity")
+    return receipt["profiles"][name]
+
+
+def profile_cleanup_identity_json(identity: dict) -> str:
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    if len(payload.encode("ascii")) > 8 * 1024:
+        raise RuntimeError("profile cleanup identity exceeds its fixed request bound")
+    return payload
+
+
+def profile_cleanup_env(
+        env: dict[str, str], name: str, owner_uid: int, run_sha: str) -> dict[str, str]:
+    """Attach the current hosted receipt identity to one profile down request."""
+    result = dict(env)
+    identity = registered_profile_cleanup_identity(name, owner_uid, run_sha)
+    result["LM_CI_PROFILE_CLEANUP_IDENTITY"] = profile_cleanup_identity_json(identity)
+    return result
+
+
+def guest_unmounted_path_check(path: str) -> str:
+    """Return a strict mountpoint probe that distinguishes false from errors."""
+    if not path.startswith("/") or "\0" in path:
+        raise ValueError("guest workspace probe path must be absolute")
+    quoted = shlex.quote(path)
+    return (
+        f"if /usr/bin/mountpoint -q -- {quoted}; then "
+        "echo 'guest workspace path unexpectedly mounted' >&2; exit 1; "
+        "else mountpoint_status=$?; test \"$mountpoint_status\" -eq 32; fi; "
+    )
+
+
+def _require_profile_cleanup_fully_removed(
+        name: str, owner_uid: int, sha: str, expected: dict,
+        mapping_path: pathlib.Path, *, deadline: float | None = None) -> None:
+    """Prove an absent mapping is not hiding a loaded unit or residual profile state."""
+    instance = CONTROL._instance(name, owner_uid, sha)
+    unit_root = pathlib.Path("/etc/systemd/system")
+    profile_paths = (
+        instance.state_root,
+        CONTROL.RUNTIME_ROOT / name,
+        instance.workspace_dropin,
+        instance.workspace_dropin.parent,
+        instance.workspace_socket,
+        pathlib.Path(str(instance.workspace_socket) + ".pid"),
+        instance.metrics_socket,
+        instance.qmp_socket,
+        instance.proxy_port_file,
+    )
+    unit_names = [row["name"] for row in expected["units"].values()]
+    unit_paths = [unit_root / unit for unit in unit_names]
+    observed_paths = SINGLETON_CI.protected_paths_lstat(
+        [mapping_path.parent, mapping_path, *unit_paths, *profile_paths],
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "final removed-profile path batch") or 10))
+    require(observed_paths[str(mapping_path.parent)] is None,
+            f"profile catalog directory remains after removal: {name}")
+    for path in (mapping_path, *unit_paths, *profile_paths):
+        require(observed_paths[str(path)] is None,
+                f"profile path remains after removal: {path.name}")
+
+    require(CONTROL._require_profile_shutdown_terminal(
+        instance, deadline=deadline,
+        expected_ports=tuple(expected["ports"][key]
+                             for key in ("ssh", "proxy", "metrics"))) == "absent",
+        "profile unit graph remains loaded after removal")
+    remaining = _profile_cleanup_remaining(deadline, "final pending-job check")
+    jobs = SINGLETON_CI.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        timeout=15 if remaining is None else min(15, remaining), check=False)
+    require(jobs.returncode == 0,
+            "systemd pending jobs could not be checked after profile removal")
+    pending = [
+        line for line in (jobs.stdout or "").splitlines()
+        if any(unit in line.split() for unit in unit_names)
+    ]
+    require(not pending, "profile has a pending systemd job after removal")
+    final_paths = SINGLETON_CI.protected_paths_lstat(
+        [mapping_path.parent, mapping_path, *unit_paths, *profile_paths],
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "final removed-profile path recheck") or 10))
+    require(final_paths[str(mapping_path.parent)] is None,
+            f"profile catalog directory reappeared during removal verification: {name}")
+    require(final_paths[str(mapping_path)] is None,
+            f"profile mapping reappeared during removal verification: {name}")
+    for path in (*unit_paths, *profile_paths):
+        require(final_paths[str(path)] is None,
+                f"profile path reappeared during removal verification: {path.name}")
+
+
+def _verify_profile_cleanup_identity(name: str, owner_uid: int, sha: str,
+                                     expected: dict, *,
+                                     deadline: float | None = None) -> str | None:
+    """Return ready/removing for a receipt-bound fixture, or None when fully removed."""
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / name / "profile.json"
+    unit_root = pathlib.Path("/etc/systemd/system")
+    expected_units = expected["units"]
+    unit_paths = {role: unit_root / row["name"]
+                  for role, row in expected_units.items()}
+    observed_paths = SINGLETON_CI.protected_paths_lstat(
+        [mapping_path.parent, mapping_path, *unit_paths.values()],
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "profile mapping and unit preflight") or 10))
+    catalog_info = observed_paths[str(mapping_path.parent)]
+    map_info = observed_paths[str(mapping_path)]
+    observed_units = {
+        role: observed_paths[str(path)] for role, path in unit_paths.items()
+    }
+    if map_info is None and all(info is None for info in observed_units.values()):
+        if catalog_info is not None:
+            require(stat.S_ISDIR(catalog_info["mode"])
+                    and catalog_info["uid"] == 0 and catalog_info["gid"] == 0
+                    and stat.S_IMODE(catalog_info["mode"]) == 0o700
+                    and (catalog_info["device"], catalog_info["inode"])
+                    == (expected["catalog"]["device"], expected["catalog"]["inode"]),
+                    f"preserving changed profile catalog identity: {name}")
+            # The mapping may have been unlinked immediately before a crash.
+            # Let the receipt-bound public removal route retire only this exact
+            # directory; production rechecks that it is empty and all services
+            # and persistent profile paths are absent while holding its locks.
+            return "final-unlink"
+        _require_profile_cleanup_fully_removed(
+            name, owner_uid, sha, expected, mapping_path, deadline=deadline)
+        return None
+    require(map_info is not None,
+            f"preserving partial or foreign profile cleanup fixture: {name}")
+    require(catalog_info is not None and stat.S_ISDIR(catalog_info["mode"])
+            and catalog_info["uid"] == 0 and catalog_info["gid"] == 0
+            and stat.S_IMODE(catalog_info["mode"]) == 0o700
+            and (catalog_info["device"], catalog_info["inode"])
+            == (expected["catalog"]["device"], expected["catalog"]["inode"]),
+            f"preserving changed profile catalog identity: {name}")
+    mapping_bytes = SINGLETON_CI.protected_file_bytes(
+        mapping_path, limit=1024 * 1024,
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "profile mapping read") or 10))
+    core = CONTROL._core()
+    try:
+        mapping = json.loads(mapping_bytes)
+        mapping = core.validate_mapping(
+            mapping, expected_name=name, expected_owner_uid=owner_uid, require_ready=False)
+        instance = core.instance_from_mapping(
+            mapping, expected_name=name, expected_owner_uid=owner_uid, require_ready=False)
+    except (TypeError, ValueError, core.Refused) as error:
+        raise RuntimeError(f"preserving changed or invalid profile mapping: {name}") from error
+    require(mapping["provisioning"]["generation"] == expected["generation"]
+            and mapping["runtime"]["sha"] == expected["runtime_sha"]
+            and mapping["owner_uid"] == owner_uid
+            and {
+                "ssh": instance.ssh_port,
+                "proxy": instance.proxy_port,
+                "metrics": instance.metrics_port,
+            } == expected["ports"],
+            f"preserving profile mapping with a different run fixture generation: {name}")
+    for role, row in expected_units.items():
+        require(getattr(instance, f"{role}_unit") == row["name"],
+                f"preserving changed profile unit binding: {name}/{role}")
+    if mapping["state"] == "ready":
+        require(all(info is not None for info in observed_units.values()),
+                f"preserving partial or foreign profile cleanup fixture: {name}")
+        disk = SINGLETON_CI.protected_path_lstat(
+            instance.disk,
+            timeout=min(10, _profile_cleanup_remaining(
+                deadline, "profile disk identity check") or 10))
+        require(disk is not None
+                and (disk["device"], disk["inode"])
+                == (expected["disk"]["device"], expected["disk"]["inode"]),
+                f"preserving changed profile fixture disk identity: {name}")
+        current_unit_paths = [unit_paths[role] for role in expected_units]
+        actual_units = SINGLETON_CI.protected_file_identities(
+            current_unit_paths, limit=1024 * 1024,
+            timeout=min(10, _profile_cleanup_remaining(
+                deadline, "profile unit identity batch") or 10))
+        for role, row in expected_units.items():
+            actual = actual_units[str(unit_paths[role])]
+            actual_identity = {
+                "device": actual["device"], "inode": actual["inode"],
+                "sha256": actual["sha256"],
+            }
+            require(actual["uid"] == 0 and actual["gid"] == 0
+                    and actual["mode"] == 0o644 and actual["nlink"] == 1
+                    and actual_identity == row["identity"]
+                    and observed_units[role] is not None
+                    and (actual["device"], actual["inode"])
+                    == (observed_units[role]["device"], observed_units[role]["inode"]),
+                    f"preserving changed profile unit fixture identity: {name}/{role}")
+        return "ready"
+    require(mapping["state"] == "removing"
+            and mapping.get("transaction", {}).get("operation") == "remove",
+            f"preserving profile cleanup journal in unexpected state: {name}")
+    provisioning = mapping.get("provisioning")
+    artifacts = provisioning.get("artifacts") if isinstance(provisioning, dict) else None
+    disk_record = artifacts.get("disk") if isinstance(artifacts, dict) else None
+    require(isinstance(disk_record, dict)
+            and (disk_record.get("device"), disk_record.get("inode"))
+            == (expected["disk"]["device"], expected["disk"]["inode"]),
+            f"preserving changed profile removal disk journal: {name}")
+    unit_journal = mapping["transaction"].get("unit_files")
+    require(isinstance(unit_journal, dict)
+            and all(unit_journal.get(role) == row["identity"]
+                    for role, row in expected_units.items()),
+            f"preserving changed profile removal unit journal: {name}")
+    present_units = [unit_paths[role] for role in expected_units
+                     if observed_units[role] is not None]
+    actual_units = (SINGLETON_CI.protected_file_identities(
+        present_units, limit=1024 * 1024,
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "partial profile unit identity batch") or 10))
+        if present_units else {})
+    for role, row in expected_units.items():
+        if observed_units[role] is None:
+            continue
+        actual = actual_units[str(unit_paths[role])]
+        actual_identity = {
+            "device": actual["device"], "inode": actual["inode"],
+            "sha256": actual["sha256"],
+        }
+        require(actual["uid"] == 0 and actual["gid"] == 0
+                and actual["mode"] == 0o644 and actual["nlink"] == 1
+                and actual_identity == row["identity"]
+                and (actual["device"], actual["inode"])
+                == (observed_units[role]["device"], observed_units[role]["inode"]),
+                f"preserving changed profile unit fixture identity: {name}/{role}")
+    return "removing"
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
 KERNEL_JOURNAL_LIMIT = 80
@@ -299,6 +816,8 @@ PROFILE_SUMMARY_STAGE_SPECS = {
     "profile_install": ("Primary profile install", "prerequisite", Stage.PROFILE_INSTALL),
     "workspace_unit": ("Workspace unit and socket checks", "functional",
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
+    "guest_local_first_boot": ("Guest-local workspace first boot", "functional",
+                               Stage.PROFILE_VM_START_READINESS),
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
     "public_profile_verify": ("Public read-only profile verification", "functional",
@@ -339,7 +858,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "profile_control_install": ("host_enrollment",),
     "profile_install": ("profile_control_install",),
     "workspace_unit": ("profile_install",),
-    "profile_vm_start": ("workspace_unit",),
+    "guest_local_first_boot": ("profile_install", "workspace_unit"),
     "public_profile_verify": ("profile_vm_start",),
     "native_mcp_store_prepare": ("profile_vm_start",),
     "noninteractive_guest_exec": ("profile_vm_start",),
@@ -350,12 +869,14 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_coherence": ("profile_vm_start",),
     "workspace_persistence": ("profile_vm_start",),
     "peer_profile_install": ("profile_vm_start",),
+    "profile_vm_start": ("workspace_unit", "guest_local_first_boot"),
     "peer_resource_check": ("peer_profile_install",),
     "populated_mcp_update": ("profile_vm_start", "native_mcp_store_prepare"),
     "workspace_services": ("workspace_unit",),
     "proc_security": ("workspace_unit",),
     "profile_functional": (
         "profile_vm_start", "public_profile_verify", "native_mcp_store_prepare",
+        "guest_local_first_boot",
         "noninteractive_guest_exec",
         "guest_timeout", "named_profile_development", "interactive_ssh",
         "interactive_tui", "workspace_coherence", "workspace_persistence",
@@ -574,6 +1095,7 @@ def _profile_summary_not_applicable() -> dict[str, str]:
         for key in ("profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
                     "guest_timeout", "interactive_tui", "workspace_coherence",
                     "workspace_persistence", "native_mcp_store_prepare",
+                    "guest_local_first_boot",
                     "named_profile_development", "peer_profile_install",
                     "peer_resource_check", "populated_mcp_update", "profile_functional"):
             not_applicable[key] = "workspace-services-only lane"
@@ -616,8 +1138,9 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
                 "profile_control_install", "profile_install", "workspace_unit", "workspace_services")
                if PROFILE_JOB_MODE == "workspace-services-only" else
                ("preflight", "profile_signature", "candidate_install", "host_enrollment",
-                "profile_control_install", "profile_install", "workspace_unit",
-                "profile_vm_start", "native_mcp_store_prepare",
+                 "profile_control_install", "profile_install", "workspace_unit",
+                 "guest_local_first_boot",
+                 "profile_vm_start", "native_mcp_store_prepare",
                 "noninteractive_guest_exec", "guest_timeout", "named_profile_development",
                 "interactive_ssh", "interactive_tui",
                 "workspace_coherence", "workspace_persistence", "peer_profile_install",
@@ -926,13 +1449,21 @@ def run_public_cli_approved(arguments: list[str], *, env: dict[str, str] | None 
                             timeout: int = 1800, check: bool = True,
                             required_confirmation: str | None = None,
                             stage_callback=None,
-                            lab_path: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+                            lab_path: pathlib.Path | None = None,
+                            profile_cleanup_identity: dict | None = None
+                            ) -> subprocess.CompletedProcess:
     """Drive only the public CLI's visible yes/no or exact profile-removal prompt."""
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
     argv = [str(REPO / "lab" if lab_path is None else lab_path), "vm", *arguments]
     child_env = os.environ.copy()
     if env is not None:
         child_env.update(env)
+    child_env.pop("LM_CI_PROFILE_CLEANUP_IDENTITY", None)
+    if profile_cleanup_identity is not None:
+        if len(arguments) < 2 or arguments[0] != "profile" or arguments[1] != "remove":
+            raise RuntimeError("profile cleanup identity is supported only for public remove")
+        child_env["LM_CI_PROFILE_CLEANUP_IDENTITY"] = profile_cleanup_identity_json(
+            profile_cleanup_identity)
     child_env.setdefault("TERM", "xterm-256color")
     started = time.monotonic()
     PROFILE_LAST_COMMAND = argv
@@ -989,25 +1520,23 @@ def run_public_cli_approved(arguments: list[str], *, env: dict[str, str] | None 
                         answers.add(confirmation)
                         os.write(master, f"remove {match.group(1)}\n".encode("ascii"))
                     if "password for " in text.casefold() or "password:" in text.casefold():
-                        os.kill(pid, signal.SIGTERM)
                         raise RuntimeError("hosted public CLI unexpectedly requested a sudo password")
                 else:
                     # Linux reports PTY closure as EIO, which is normal after
                     # the child exits. Keep polling its status rather than
                     # mistaking EOF for a timeout.
                     master_eof = True
-            if status is None:
+            if status is None and master_eof:
                 waited, child_status = os.waitpid(pid, os.WNOHANG)
                 if waited:
                     status = child_status
             if status is not None and master_eof:
                 break
         if status is None or not master_eof:
-            if status is None:
-                os.kill(pid, signal.SIGTERM)
-                _, status = os.waitpid(pid, 0)
             raise subprocess.TimeoutExpired(argv, timeout, output=bytes(output))
     finally:
+        if status is None:
+            _terminate_profile_interactive_ssh(pid)
         os.close(master)
     returncode = os.waitstatus_to_exitcode(status)
     result = subprocess.CompletedProcess(argv, returncode, bytes(output), b"")
@@ -1114,8 +1643,11 @@ def qualify_public_profile_control_teardown(
         sentinels[marker] = payload
 
     for name in profile_names:
+        identity = registered_profile_cleanup_identity(name, os.getuid(), sha)
         run_public_cli_approved(
-            ["profile", "remove", name], timeout=180, required_confirmation=f"profile-remove:{name}")
+            ["profile", "remove", name], timeout=180,
+            required_confirmation=f"profile-remove:{name}",
+            profile_cleanup_identity=identity)
         mapping_dir = pathlib.Path("/etc/little-mester-vm/profiles") / name
         require(SINGLETON_CI.protected_path_lstat(mapping_dir) is None,
                 f"public profile removal retained the protected mapping for {name}")
@@ -2577,7 +3109,7 @@ def profile_guest_exec(instance, command: str, *, phase: str,
 
 
 def profile_mcp_bundle_fingerprint(sha: str) -> str:
-    """Fingerprint only the protected native MCP/config inputs at one exact commit."""
+    """Fingerprint native MCP implementation/settings inputs at one exact commit."""
     if SHA_RE.fullmatch(sha) is None:
         raise RuntimeError("MCP bundle fingerprint requires a full commit SHA")
     digest = hashlib.sha256()
@@ -4344,7 +4876,8 @@ def profile_vm_disk_identity(instance) -> tuple[int, int, int, int, int]:
 def qualify_public_workspace_reassignment(
         instance, peer_instance, workspace_a: pathlib.Path, workspace_b: pathlib.Path,
         workspace_denied: pathlib.Path, workspace_a_token: str,
-        persistence_marker: str, persistence_value: str, env: dict[str, str]):
+        persistence_marker: str, persistence_value: str, env: dict[str, str],
+        run_sha: str):
     """Exercise stopped A→B reassignment and retained assignment through public CLI routes."""
     global PROFILE_QUALIFICATION_PHASE
     require(instance.workspace_path == workspace_a,
@@ -4445,7 +4978,8 @@ def qualify_public_workspace_reassignment(
 
     PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_down_for_reassignment"
     run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-        timeout=90, env=env, capture_diagnostics=True,
+        timeout=90, env=profile_cleanup_env(
+            env, PROFILE_NAME, instance.owner_uid, run_sha), capture_diagnostics=True,
         diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
     stopped = unit_signature(unchanged)
     require(all(active in ("inactive", "failed") and pid == "0"
@@ -4496,7 +5030,8 @@ def qualify_public_workspace_reassignment(
 
     PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassign_retained"
     run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-        timeout=90, env=env, capture_diagnostics=True,
+        timeout=90, env=profile_cleanup_env(
+            env, PROFILE_NAME, reassigned.owner_uid, run_sha), capture_diagnostics=True,
         diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
     stopped = unit_signature(reassigned)
     require(all(active in ("inactive", "failed") and pid == "0"
@@ -4586,6 +5121,134 @@ def load_qualification_instance(name: str, owner_uid: int, sha: str):
     require(mapping.get("runtime", {}).get("sha") == sha,
             "qualification profile mapping differs from the candidate runtime SHA")
     return mapping, instance
+
+
+def qualify_guest_local_profile_first_boot(owner_uid: int, sha: str,
+                                           env: dict[str, str]) -> None:
+    """Boot a disposable guest-local profile without any host workspace export."""
+    global PROFILE_STARTED
+    name = PROFILE_GUEST_LOCAL_NAME
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / name / "profile.json"
+    instance = CONTROL._instance(name, owner_uid, sha)
+    require(SINGLETON_CI.protected_path_lstat(mapping_path) is None,
+            "guest-local qualification profile already exists; preserving it")
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for unit in (instance.vm_unit, instance.proxy_unit,
+                 instance.workspace_unit, instance.metrics_unit):
+        require(SINGLETON_CI.protected_path_lstat(unit_root / unit) is None,
+                f"guest-local qualification unit already exists; preserving it: {unit}")
+
+    with profile_acceptance_stage(
+            "guest_local_first_boot",
+            reason=("guest-local profile completed first boot and guest workspace I/O "
+                    "without a host export")):
+        install_result = timed_run(
+            Stage.PROFILE_INSTALL,
+            [str(REPO / "lab"), "vm", "profile", "install", name,
+             "--workspace", "guest-local"],
+            timeout=600, env=env, capture_diagnostics=True)
+        mapping, instance = load_qualification_instance(name, owner_uid, sha)
+        record_profile_cleanup_identity(
+            name, owner_uid, sha, fresh_install_output=install_result.stdout or "")
+        require(mapping.get("workspace") == {"kind": "guest-local"}
+                and instance.workspace_mode == "guest-local",
+                "guest-local install did not preserve the fixed guest-local mode")
+        require(SINGLETON_CI.protected_path_lstat(instance.workspace_dropin) is None,
+                "guest-local install created a host workspace export drop-in")
+        require(SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+                and SINGLETON_CI.protected_path_lstat(
+                    pathlib.Path(str(instance.workspace_socket) + ".pid")) is None,
+                "guest-local install created host workspace service runtime state")
+
+        PROFILE_STARTED = True
+        timed_run(
+            Stage.PROFILE_VM_START_READINESS,
+            [str(REPO / "lab"), "vm", "profile", "up", name],
+            timeout=1050, env=env,
+            progress=_profile_startup_progress(instance),
+            capture_diagnostics=True)
+        mapping, instance = load_qualification_instance(name, owner_uid, sha)
+        require(mapping.get("workspace") == {"kind": "guest-local"}
+                and instance.workspace_mode == "guest-local",
+                "guest-local mode changed during first boot")
+        status = run(
+            [str(REPO / "lab"), "vm", "profile", "status", name],
+            timeout=30, env=env, capture_diagnostics=True)
+        require("Workspace: guest-local" in (status.stdout or ""),
+                "public profile status did not report guest-local workspace mode")
+        workspace_state = SINGLETON_CI.service_state(instance.workspace_unit)
+        require(workspace_state.get("ActiveState") in ("inactive", "failed")
+                and workspace_state.get("MainPID") == "0",
+                "guest-local first boot started a host workspace service")
+        require(SINGLETON_CI.protected_path_lstat(instance.workspace_dropin) is None
+                and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+                and SINGLETON_CI.protected_path_lstat(
+                    pathlib.Path(str(instance.workspace_socket) + ".pid")) is None,
+                "guest-local first boot created host workspace export state")
+
+        marker = ".lm-ci-guest-local-" + uuid.uuid4().hex
+        token = uuid.uuid4().hex
+        guest_workspace = "/home/mester/workspace"
+        guest_command = (
+            "set -eu; test -d /home/mester/workspace; "
+            "test ! -L /home/mester/workspace; "
+            + guest_unmounted_path_check(guest_workspace) +
+            f"marker={guest_workspace}/{marker}; "
+            f"printf '%s' {shlex.quote(token)} > \"$marker\"; "
+            f"test \"$(cat \"$marker\")\" = {shlex.quote(token)}; "
+            "printf 'guest-local-workspace-write=PASS\\n'")
+        output = profile_guest_exec(
+            instance, guest_command, phase="guest_local_first_boot_workspace_io", timeout=45)
+        require(output.strip() == b"guest-local-workspace-write=PASS",
+                "guest-local profile did not complete its guest-disk workspace probe")
+
+        run([str(REPO / "lab"), "vm", "profile", "down", name],
+            timeout=90, env=profile_cleanup_env(env, name, owner_uid, sha),
+            capture_diagnostics=True)
+        for unit in (instance.vm_unit, instance.proxy_unit,
+                     instance.workspace_unit, instance.metrics_unit):
+            state = SINGLETON_CI.service_state(unit)
+            require(state.get("ActiveState") in ("inactive", "failed")
+                    and state.get("MainPID") == "0",
+                    f"guest-local profile service remained active after shutdown: {unit}")
+        for path in (instance.workspace_socket,
+                     pathlib.Path(str(instance.workspace_socket) + ".pid"),
+                     instance.metrics_socket, instance.qmp_socket,
+                     instance.proxy_port_file):
+            require(SINGLETON_CI.protected_path_lstat(path) is None,
+                    f"guest-local profile runtime evidence remained after shutdown: {path.name}")
+        require(SINGLETON_CI.protected_path_lstat(instance.workspace_dropin) is None,
+                "guest-local shutdown left a host workspace export drop-in")
+
+        timed_run(
+            Stage.PROFILE_VM_START_READINESS,
+            [str(REPO / "lab"), "vm", "profile", "up", name],
+            timeout=1050, env=env, progress=_profile_startup_progress(instance),
+            capture_diagnostics=True)
+        persist_command = (
+            "set -eu; test -d /home/mester/workspace; "
+            "test ! -L /home/mester/workspace; "
+            + guest_unmounted_path_check(guest_workspace) +
+            f"test \"$(cat /home/mester/workspace/{marker})\" = {shlex.quote(token)}; "
+            f"rm -- /home/mester/workspace/{marker}; "
+            "printf 'guest-local-workspace-persist=PASS\\n'")
+        persisted = profile_guest_exec(
+            instance, persist_command,
+            phase="guest_local_restart_workspace_persistence", timeout=45)
+        require(persisted.strip() == b"guest-local-workspace-persist=PASS",
+                "guest-local workspace marker did not persist across profile restart")
+        run([str(REPO / "lab"), "vm", "profile", "down", name],
+            timeout=90, env=profile_cleanup_env(env, name, owner_uid, sha),
+            capture_diagnostics=True)
+        PROFILE_STARTED = False
+        for unit in (instance.vm_unit, instance.proxy_unit,
+                     instance.workspace_unit, instance.metrics_unit):
+            state = SINGLETON_CI.service_state(unit)
+            require(state.get("ActiveState") in ("inactive", "failed")
+                    and state.get("MainPID") == "0",
+                    f"guest-local profile service remained active after final shutdown: {unit}")
+    print("guest_local_profile_first_boot=PASS workspace=guest-disk "
+          "restart_persistence=true host_export=false workspace_service=inactive", flush=True)
 
 
 def verify_profile_runtime_checkpoint(stage: str, sha: str) -> pathlib.Path:
@@ -5076,12 +5739,47 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
 
 
 def cleanup_profile(owner_uid: int, sha: str, *, name: str = PROFILE_NAME, reporter=None,
-                    stage: Stage = Stage.PROFILE_FINAL_CLEANUP) -> None:
+                    stage: Stage = Stage.PROFILE_FINAL_CLEANUP,
+                    expected_identity: dict | None = None,
+                    deadline: float | None = None) -> None:
+    if expected_identity is None and os.environ.get("GITHUB_ACTIONS") == "true":
+        raise RuntimeError("hosted cleanup requires a current-run profile fixture receipt")
+    if expected_identity is not None:
+        fixture_state = _verify_profile_cleanup_identity(
+            name, owner_uid, sha, expected_identity, deadline=deadline)
+        if fixture_state is None:
+            print(f"profile_cleanup=PASS name={name} already_removed=true")
+            return
+        if fixture_state in ("removing", "final-unlink"):
+            remaining = _profile_cleanup_remaining(deadline, "receipt-bound profile removal")
+            result = run_public_cli_approved(
+                ["profile", "remove", name],
+                timeout=(PROFILE_CLEANUP_SINGLE_COMMAND_LIMIT_SECONDS
+                         if remaining is None else min(
+                             PROFILE_CLEANUP_SINGLE_COMMAND_LIMIT_SECONDS, remaining)),
+                check=False,
+                required_confirmation=(
+                    f"profile-remove:{name}" if fixture_state == "removing" else None),
+                profile_cleanup_identity=expected_identity)
+            require(result.returncode == 0,
+                    f"receipt-bound profile removal resume returned {result.returncode}")
+            require(_verify_profile_cleanup_identity(
+                name, owner_uid, sha, expected_identity, deadline=deadline) is None,
+                f"receipt-bound profile removal did not finish: {name}")
+            print(f"profile_cleanup=PASS name={name} partial_removal_resumed=true")
+            return
+        require(fixture_state == "ready",
+                f"unexpected receipt-bound profile state during cleanup: {name}")
     instance = CONTROL._instance(name, owner_uid, sha)
     unit_root = pathlib.Path("/etc/systemd/system")
-    unit_files = {unit_root / unit: SINGLETON_CI.protected_path_lstat(unit_root / unit)
-                  for unit in (instance.vm_unit, instance.proxy_unit,
-                               instance.workspace_unit, instance.metrics_unit)}
+    unit_paths = tuple(unit_root / unit for unit in (
+        instance.vm_unit, instance.proxy_unit,
+        instance.workspace_unit, instance.metrics_unit))
+    observed_units = SINGLETON_CI.protected_paths_lstat(
+        unit_paths,
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "profile unit preflight") or 10))
+    unit_files = {path: observed_units[str(path)] for path in unit_paths}
     for path, info in unit_files.items():
         if info is not None and (not stat.S_ISREG(info["mode"])
                 or info["uid"] != 0 or info["gid"] != 0
@@ -5092,31 +5790,97 @@ def cleanup_profile(owner_uid: int, sha: str, *, name: str = PROFILE_NAME, repor
                         instance.metrics_socket,
                         instance.qmp_socket, instance.proxy_port_file)
     if all(info is None for info in unit_files.values()):
+        runtime_info = SINGLETON_CI.protected_paths_lstat(
+            runtime_evidence,
+            timeout=min(10, _profile_cleanup_remaining(
+                deadline, "profile runtime preflight") or 10))
         for path in runtime_evidence:
-            require(SINGLETON_CI.protected_path_lstat(path) is None,
+            require(runtime_info[str(path)] is None,
                     f"profile runtime evidence remains without installed units: {path.name}")
+        if expected_identity is not None:
+            require(_verify_profile_cleanup_identity(
+                name, owner_uid, sha, expected_identity, deadline=deadline) is None,
+                f"receipt-bound profile removal is incomplete: {name}")
+            print(f"profile_cleanup=PASS name={name} already_removed=true")
+            return
         print("profile_cleanup=PASS no_profile_unit=true")
         return
     if any(info is not None for info in unit_files.values()):
         owner = pwd.getpwuid(owner_uid)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
+        if expected_identity is not None:
+            env["LM_CI_PROFILE_CLEANUP_IDENTITY"] = profile_cleanup_identity_json(
+                expected_identity)
+        remaining = _profile_cleanup_remaining(deadline, "profile down")
         result = run([str(REPO / "lab"), "vm", "profile", "down", name],
-            timeout=90, check=False, env=env, reporter=reporter, stage=stage,
+            timeout=90 if remaining is None else min(90, remaining),
+            check=False, env=env, reporter=reporter, stage=stage,
             progress_interval=15 if reporter is not None else 0,
             progress=_profile_shutdown_progress(instance) if reporter is not None else None)
         require(result.returncode == 0,
                 f"named profile down returned {result.returncode}; cleanup is not qualified")
-    for unit in (instance.vm_unit, instance.proxy_unit,
-                 instance.workspace_unit, instance.metrics_unit):
-        state = SINGLETON_CI.service_state(unit)
-        require(state.get("ActiveState") in ("inactive", "failed")
-                and state.get("MainPID") == "0",
-                f"named profile service remains active after hosted cleanup: {unit}")
+    terminal_kwargs = {}
+    if expected_identity is not None:
+        terminal_kwargs["expected_ports"] = tuple(
+            expected_identity["ports"][key] for key in ("ssh", "proxy", "metrics"))
+    CONTROL._require_profile_shutdown_terminal(
+        instance, deadline=deadline, **terminal_kwargs)
+    runtime_after = SINGLETON_CI.protected_paths_lstat(
+        runtime_evidence,
+        timeout=min(10, _profile_cleanup_remaining(
+            deadline, "profile runtime final check") or 10))
     for path in runtime_evidence:
-        require(SINGLETON_CI.protected_path_lstat(path) is None,
+        require(runtime_after[str(path)] is None,
                 f"named profile runtime evidence remains after hosted cleanup: {path.name}")
+    if expected_identity is not None:
+        require(_verify_profile_cleanup_identity(
+                    name, owner_uid, sha, expected_identity, deadline=deadline)
+                == "ready",
+                f"profile cleanup fixture identity changed during shutdown: {name}")
     print("profile_cleanup=PASS stopped=true persistent_profile_state=retained")
+
+
+def cleanup_registered_profiles(owner_uid: int, sha: str, *, reporter=None,
+                                deadline: float | None = None) -> None:
+    """Clean only profiles recorded after this hosted run proved their targets absent."""
+    if deadline is None:
+        deadline = time.monotonic() + PROFILE_CLEANUP_TOTAL_BUDGET_SECONDS
+    loaded = _read_profile_cleanup_receipt(required=False)
+    if loaded is None:
+        print("profile_cleanup=PASS no_current_run_receipt=true; preserving all profiles")
+        return
+    path, receipt = loaded
+    require(receipt["owner_uid"] == owner_uid and receipt["sha"] == sha,
+            "profile cleanup receipt belongs to a different owner or candidate")
+    failures = []
+    for name, identity in receipt["profiles"].items():
+        try:
+            _profile_cleanup_remaining(deadline, f"cleanup for {name}")
+            cleanup_profile(owner_uid, sha, name=name, reporter=reporter,
+                            expected_identity=identity, deadline=deadline)
+        except BaseException as error:  # noqa: BLE001 - continue only registered exact fixtures
+            failures.append((name, error))
+    if failures:
+        name, error = failures[0]
+        raise RuntimeError(
+            f"run-owned profile cleanup failed for {name} ({type(error).__name__}); "
+            "ownership receipt retained") from error
+    current = _read_profile_cleanup_receipt(required=True)
+    assert current is not None
+    current_path, current_receipt = current
+    require(current_path == path and current_receipt == receipt,
+            "profile cleanup receipt changed during cleanup")
+    _profile_cleanup_remaining(deadline, "receipt retirement")
+    try:
+        os.unlink(path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as error:
+        raise RuntimeError("profile cleanup receipt could not be retired safely") from error
 
 
 def _profile_startup_progress(instance):
@@ -7888,7 +8652,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                     suffix = " truncated=true" if truncated else ""
                     lines.append(f"--- {label} exit={return_code}{suffix} ---")
                     lines.append(output or "[no output]")
-                except (OSError, subprocess.SubprocessError, ValueError) as error:
+                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
                     lines.append(f"--- {label} unavailable ({type(error).__name__}) ---")
 
             lines.append("--- system-journal ---")
@@ -7969,9 +8733,12 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str,
     owner_uid = os.getuid()
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_peer_install"
     with profile_acceptance_stage("peer_profile_install", report_timing=False):
-        run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
-            timeout=600, env=env,
-            capture_diagnostics=True)
+        install_result = run(
+            [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
+            timeout=600, env=env, capture_diagnostics=True)
+        record_profile_cleanup_identity(
+            PROFILE_PEER_NAME, owner_uid, sha,
+            fresh_install_output=install_result.stdout or "")
         _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
     peer_workspace = pathlib.Path(tempfile.mkdtemp(
         prefix="lm-profile-peer-workspace-", dir=os.environ.get("RUNNER_TEMP")))
@@ -8042,7 +8809,10 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str,
             "restart or reassignment modified an old/peer host workspace")
     shutdown_started = time.monotonic()
     for instance, path in ((reassigned, replacement), (peer, peer_workspace)):
-        cleanup_profile(owner_uid, sha, name=instance.name)
+        cleanup_profile(
+            owner_uid, sha, name=instance.name,
+            expected_identity=registered_profile_cleanup_identity(
+                instance.name, owner_uid, sha))
         # Reuse the production restart barrier for strict inactive/MainPID0,
         # no-job and recursive-cgroup-empty postconditions after final down.
         prepare_profile_workspace_for_unit_only(instance, path, REPO)
@@ -8081,6 +8851,8 @@ def qualification(*, service_only: bool = False) -> None:
     candidate = CI_INSTALL_PARENT / sha
     instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
     peer_instance = CONTROL._instance(PROFILE_PEER_NAME, owner_uid, sha)
+    guest_local_instance = CONTROL._instance(
+        PROFILE_GUEST_LOCAL_NAME, owner_uid, sha, workspace_mode="guest-local")
 
     paths = (
         TRUST_KEY, OWNER_RECORD, CONTROL_HELPER, CONTROL_SUDOERS,
@@ -8089,6 +8861,9 @@ def qualification(*, service_only: bool = False) -> None:
         pathlib.Path("/etc/little-mester-vm/profiles"),
         pathlib.Path("/var/lib/little-mester-vm/profiles"),
         pathlib.Path("/run/little-mester-vm-profiles"),
+        pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME,
+        pathlib.Path("/var/lib/little-mester-vm/profiles") / PROFILE_NAME,
+        pathlib.Path("/run/little-mester-vm-profiles") / PROFILE_NAME,
         pathlib.Path("/etc/systemd/system") / instance.vm_unit,
         pathlib.Path("/etc/systemd/system") / instance.proxy_unit,
         pathlib.Path("/etc/systemd/system") / instance.workspace_unit,
@@ -8096,18 +8871,29 @@ def qualification(*, service_only: bool = False) -> None:
         instance.workspace_dropin,
         pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_PEER_NAME,
         pathlib.Path("/var/lib/little-mester-vm/profiles") / PROFILE_PEER_NAME,
+        pathlib.Path("/run/little-mester-vm-profiles") / PROFILE_PEER_NAME,
         pathlib.Path("/etc/systemd/system") / peer_instance.vm_unit,
         pathlib.Path("/etc/systemd/system") / peer_instance.proxy_unit,
         pathlib.Path("/etc/systemd/system") / peer_instance.workspace_unit,
         pathlib.Path("/etc/systemd/system") / peer_instance.metrics_unit,
         peer_instance.workspace_dropin,
+        pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_GUEST_LOCAL_NAME,
+        pathlib.Path("/var/lib/little-mester-vm/profiles") / PROFILE_GUEST_LOCAL_NAME,
+        pathlib.Path("/run/little-mester-vm-profiles") / PROFILE_GUEST_LOCAL_NAME,
+        pathlib.Path("/etc/systemd/system") / guest_local_instance.vm_unit,
+        pathlib.Path("/etc/systemd/system") / guest_local_instance.proxy_unit,
+        pathlib.Path("/etc/systemd/system") / guest_local_instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / guest_local_instance.metrics_unit,
+        guest_local_instance.workspace_dropin,
         pathlib.Path("/var/lib/little-mester-vm/bases") / "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d",
     )
     for path in paths:
         assert_absent(path)
     assert_absent(candidate)
     for username in (instance.vm_user, instance.proxy_user, instance.workspace_user,
-                      peer_instance.vm_user, peer_instance.proxy_user, peer_instance.workspace_user):
+                      peer_instance.vm_user, peer_instance.proxy_user, peer_instance.workspace_user,
+                      guest_local_instance.vm_user, guest_local_instance.proxy_user,
+                      guest_local_instance.workspace_user):
         try:
             pwd.getpwnam(username)
         except KeyError:
@@ -8121,6 +8907,7 @@ def qualification(*, service_only: bool = False) -> None:
         else:
             raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
 
+    begin_profile_cleanup_receipt(owner_uid, sha)
     record_profile_stage(
         "preflight", "PASS", reason="hosted runner, candidate identity, and disposable targets verified",
         duration_ms=max(0, round((time.monotonic() - preflight_started) * 1000)))
@@ -8211,7 +8998,7 @@ def qualification(*, service_only: bool = False) -> None:
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
     # that real owner credential context, not just individual owner commands.
-    preserve_environment = "GITHUB_SHA,RUNNER_TEMP,LM_CI_SOURCE_HEAD_SHA"
+    preserve_environment = ",".join(PROFILE_ENROLLED_PRESERVE_ENV)
     with tempfile.TemporaryDirectory(
             prefix="lm-profile-stage-report-", dir=os.environ.get("RUNNER_TEMP")) as raw_report_dir:
         stage_report_path = pathlib.Path(raw_report_dir) / "profile-stage-report.json"
@@ -8272,13 +9059,14 @@ def _enrolled_qualification_mode(
 
 def shutdown_profile_qualification(
         instance, peer_instance, workspace_marker: pathlib.Path, workspace_token: str,
-        mapping_path: pathlib.Path, env: dict[str, str]) -> None:
+        mapping_path: pathlib.Path, env: dict[str, str], run_sha: str) -> None:
     """Stop both exact fixtures and verify retained persistent state before reporting."""
     global PROFILE_STARTED, PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
     verified_shutdown_started = time.monotonic()
     timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
               [str(REPO / "lab"), "vm", "profile", "down", PROFILE_PEER_NAME],
-              timeout=90, env=env,
+              timeout=90, env=profile_cleanup_env(
+                  env, PROFILE_PEER_NAME, peer_instance.owner_uid, run_sha),
               progress=_profile_shutdown_progress(peer_instance))
     peer_states = [SINGLETON_CI.service_state(unit).get("ActiveState")
                    for unit in (peer_instance.vm_unit, peer_instance.proxy_unit,
@@ -8295,7 +9083,9 @@ def shutdown_profile_qualification(
 
     timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
               [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-              timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+              timeout=90, env=profile_cleanup_env(
+                  env, PROFILE_NAME, instance.owner_uid, run_sha),
+              progress=_profile_shutdown_progress(instance))
     states = [SINGLETON_CI.service_state(unit).get("ActiveState")
               for unit in (instance.vm_unit, instance.proxy_unit,
                            instance.workspace_unit, instance.metrics_unit)]
@@ -8425,11 +9215,14 @@ def qualify_public_historical_control_installation() -> None:
 
 def qualify_profile_control_recovery(
         instance, env: dict[str, str], workspace_marker: pathlib.Path | None,
-        workspace_token: str | None, *, mcp_ticket_store: str,
+        workspace_token: str | None, *, run_sha: str, mcp_ticket_store: str,
         mcp_marker: str) -> tuple[int, str]:
     """Reuse control-recovery boots to seed and validate the populated MCP store."""
     global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
     current_helper = (REPO / "lib/vm/profile-control.py").read_bytes()
+    trusted_helper_digest = hashlib.sha256(current_helper).hexdigest()
+    trusted_core_digest: str | None = None
+    trusted_instance_digest: str | None = None
     unit_names = CONTROL._profile_unit_names(instance)
     mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
     mapping_before = json.loads(
@@ -8441,19 +9234,278 @@ def qualify_profile_control_recovery(
     require(disk_before is not None and stat.S_ISREG(disk_before["mode"]),
             "recovery fixture has no protected profile disk")
 
+    def stop_with_receipt_under_profile_lock(
+            identity: dict, *, terminal_only: bool = False,
+            manifest_only: bool = False) -> dict | None:
+        """Use pinned installed code to stop, or verified source for read-only proof."""
+        script = textwrap.dedent("""\
+            import fcntl
+            import hashlib
+            import json
+            import os
+            import pathlib
+            import re
+            import stat
+            import subprocess
+            import sys
+            import tempfile
+            import time
+            import types
+
+            helper_path = pathlib.Path(sys.argv[1])
+            expected_digest = sys.argv[2]
+            mode = sys.argv[3]
+            name = sys.argv[4]
+            owner_uid = int(sys.argv[5])
+            identity = json.loads(sys.argv[6])
+            source_helper_path = pathlib.Path(sys.argv[7])
+            source_core_path = pathlib.Path(sys.argv[8])
+            source_instance_path = pathlib.Path(sys.argv[9])
+            expected_core_digest = sys.argv[10]
+            expected_instance_digest = sys.argv[11]
+            installed_core_path = pathlib.Path(sys.argv[12])
+            installed_instance_path = pathlib.Path(sys.argv[13])
+            if os.geteuid() != 0:
+                raise SystemExit("receipt-bound recovery proof must run as root")
+            if mode not in ("stop", "terminal", "manifest"):
+                raise SystemExit("receipt-bound recovery mode is invalid")
+
+            def take_maintenance_lock():
+                directory_flags = (
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                run_fd = os.open("/run", directory_flags)
+                control_fd = -1
+                maintenance_fd = -1
+                try:
+                    run_info = os.fstat(run_fd)
+                    if (not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != 0
+                            or stat.S_IMODE(run_info.st_mode) & 0o022):
+                        raise SystemExit("control lock parent has unsafe metadata")
+                    control_fd = os.open(
+                        "little-mester-vm-control", directory_flags, dir_fd=run_fd)
+                    control_info = os.fstat(control_fd)
+                    current_control = os.stat(
+                        "little-mester-vm-control", dir_fd=run_fd,
+                        follow_symlinks=False)
+                    if (not stat.S_ISDIR(control_info.st_mode)
+                            or control_info.st_uid != 0 or control_info.st_gid != 0
+                            or stat.S_IMODE(control_info.st_mode) != 0o755
+                            or (current_control.st_dev, current_control.st_ino)
+                            != (control_info.st_dev, control_info.st_ino)):
+                        raise SystemExit("control lock directory has unsafe metadata")
+                    maintenance_fd = os.open(
+                        "maintenance.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=control_fd)
+                    lock_info = os.fstat(maintenance_fd)
+                    current_lock = os.stat(
+                        "maintenance.lock", dir_fd=control_fd, follow_symlinks=False)
+                    if (not stat.S_ISREG(lock_info.st_mode)
+                            or lock_info.st_uid != 0 or lock_info.st_gid != 0
+                            or stat.S_IMODE(lock_info.st_mode) != 0o600
+                            or lock_info.st_nlink != 1 or lock_info.st_size != 0
+                            or (current_lock.st_dev, current_lock.st_ino)
+                            != (lock_info.st_dev, lock_info.st_ino)):
+                        raise SystemExit("control maintenance lock has unsafe metadata")
+                    result = maintenance_fd
+                    maintenance_fd = -1
+                finally:
+                    if maintenance_fd >= 0:
+                        os.close(maintenance_fd)
+                    if control_fd >= 0:
+                        os.close(control_fd)
+                    os.close(run_fd)
+                try:
+                    fcntl.flock(result, fcntl.LOCK_SH)
+                except BaseException:
+                    os.close(result)
+                    raise
+                return result
+
+            def read_verified_source(path, digest, *, installed_mode=None):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    before = os.fstat(fd)
+                    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                            or before.st_size > 4 * 1024 * 1024):
+                        raise SystemExit("recovery proof code has unsafe metadata")
+                    if (installed_mode is not None and
+                            (before.st_uid != 0 or before.st_gid != 0
+                             or stat.S_IMODE(before.st_mode) != installed_mode)):
+                        raise SystemExit("installed recovery asset has unsafe protected metadata")
+                    chunks = []
+                    remaining = 4 * 1024 * 1024 + 1
+                    while remaining:
+                        block = os.read(fd, min(65536, remaining))
+                        if not block:
+                            break
+                        chunks.append(block)
+                        remaining -= len(block)
+                    payload = b"".join(chunks)
+                    after = os.fstat(fd)
+                    current = os.stat(path, follow_symlinks=False)
+                    if ((after.st_dev, after.st_ino, after.st_size)
+                            != (before.st_dev, before.st_ino, before.st_size)
+                            or (current.st_dev, current.st_ino, current.st_size)
+                            != (before.st_dev, before.st_ino, before.st_size)):
+                        raise SystemExit("recovery proof code changed while opening")
+                    if hashlib.sha256(payload).hexdigest() != digest:
+                        raise SystemExit("recovery proof code digest differs from its verified identity")
+                    return payload
+                finally:
+                    os.close(fd)
+
+            maintenance_fd = take_maintenance_lock()
+            source_bundle = None
+            try:
+                if mode == "manifest":
+                    payload = read_verified_source(
+                        helper_path, expected_digest, installed_mode=0o755)
+                    payload_path = helper_path
+                else:
+                    if (not re.fullmatch(r"[0-9a-f]{64}", expected_core_digest)
+                            or not re.fullmatch(r"[0-9a-f]{64}", expected_instance_digest)):
+                        raise SystemExit("terminal proof dependency identities are unavailable")
+                    if mode == "stop":
+                        helper_payload = read_verified_source(
+                            helper_path, expected_digest, installed_mode=0o755)
+                        core_payload = read_verified_source(
+                            installed_core_path, expected_core_digest, installed_mode=0o644)
+                        instance_payload = read_verified_source(
+                            installed_instance_path, expected_instance_digest,
+                            installed_mode=0o644)
+                    else:
+                        helper_payload = read_verified_source(
+                            source_helper_path, expected_digest)
+                        core_payload = read_verified_source(
+                            source_core_path, expected_core_digest)
+                        instance_payload = read_verified_source(
+                            source_instance_path, expected_instance_digest)
+                    source_bundle = tempfile.TemporaryDirectory(
+                        prefix="lm-profile-terminal-proof-", dir="/run")
+                    bundle_root = pathlib.Path(source_bundle.name)
+
+                    def install_bundle_file(filename, content):
+                        target = bundle_root / filename
+                        fd = os.open(
+                            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                            | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                        try:
+                            view = memoryview(content)
+                            while view:
+                                count = os.write(fd, view)
+                                if count <= 0:
+                                    raise SystemExit("verified proof bundle write made no progress")
+                                view = view[count:]
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+
+                    install_bundle_file("profile-control.py", helper_payload)
+                    install_bundle_file("profile-control-core.py", core_payload)
+                    install_bundle_file("vm-instance.py", instance_payload)
+                    payload = helper_payload
+                    payload_path = bundle_root / "profile-control.py"
+                control = types.ModuleType("lm_ci_receipt_locked_profile_control")
+                control.__file__ = str(payload_path)
+                sys.modules[control.__name__] = control
+                exec(compile(payload, str(payload_path), "exec"), control.__dict__)
+                if mode == "manifest":
+                    verified_manifest = control._verify_control_manifest(required=True)
+                if mode == "manifest":
+                    print(json.dumps({
+                        "helper_sha256": verified_manifest["helper"]["sha256"],
+                        "core_sha256": verified_manifest["assets"][
+                            str(control.PROFILE_CONTROL_CORE)]["sha256"],
+                        "instance_sha256": verified_manifest["assets"][
+                            str(control.PROFILE_INSTANCE_POLICY)]["sha256"],
+                    }, sort_keys=True))
+                    raise SystemExit(0)
+                profile_lock_fd = control._take_profile_operation_lock(name)
+                try:
+                    core = control._core()
+                    mapping, instance = core.load_mapping(
+                        name, expected_owner_uid=owner_uid, require_ready=False)
+                    if mapping.get("state") != "ready":
+                        raise control.Refused("recovery proof requires a ready profile")
+                    deadline = time.monotonic() + 90.0
+                    if mode == "stop":
+                        result = control._stop_profile_systemd_units(
+                            instance, timeout=90.0, deadline=deadline, mapping=mapping,
+                            expected_profile_identity=identity)
+                        if result.returncode:
+                            raise SystemExit(result.returncode)
+                    else:
+                        control._require_profile_cleanup_identity(
+                            mapping, instance, identity, deadline=deadline)
+                        control._require_profile_cleanup_effective_units(
+                            instance, mapping, identity, deadline=deadline)
+                    control._require_profile_shutdown_terminal(
+                        instance, deadline=deadline)
+                finally:
+                    os.close(profile_lock_fd)
+            finally:
+                if source_bundle is not None:
+                    source_bundle.cleanup()
+                os.close(maintenance_fd)
+        """)
+        if sum((terminal_only, manifest_only)) > 1:
+            raise RuntimeError("recovery proof modes are mutually exclusive")
+        mode = "manifest" if manifest_only else "terminal" if terminal_only else "stop"
+        argv = [
+            "/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", "-c", script,
+            str(CONTROL_HELPER), trusted_helper_digest, mode, instance.name,
+            str(instance.owner_uid), profile_cleanup_identity_json(identity),
+            str(REPO / "lib/vm/profile-control.py"),
+            str(REPO / "lib/vm/profile-control-core.py"),
+            str(REPO / "lib/vm/vm-instance.py"),
+            trusted_core_digest or "", trusted_instance_digest or "",
+            str(CONTROL.PROFILE_CONTROL_CORE),
+            str(CONTROL.PROFILE_INSTANCE_POLICY),
+        ]
+        if manifest_only:
+            result = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=120, check=False)
+        else:
+            result = run(argv, timeout=120, check=False)
+        require(result.returncode == 0,
+                "receipt-bound recovery proof refused or failed under the profile lock")
+        if manifest_only:
+            try:
+                manifest_identity = json.loads(result.stdout)
+            except (TypeError, UnicodeError, json.JSONDecodeError) as error:
+                raise RuntimeError(
+                    "verified control manifest returned malformed recovery dependencies") from error
+            require(type(manifest_identity) is dict
+                    and set(manifest_identity) == {
+                        "helper_sha256", "core_sha256", "instance_sha256"}
+                    and all(re.fullmatch(r"[0-9a-f]{64}", manifest_identity[key])
+                            for key in (
+                                "helper_sha256", "core_sha256", "instance_sha256")),
+                    "verified control manifest returned malformed recovery dependencies")
+            return manifest_identity
+        return None
+
     def restore_candidate_control() -> None:
         """Leave the disposable runner on current signed control after any failure."""
-        states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
-        if any(state.get("ActiveState") in
-               ("active", "activating", "deactivating", "reloading") for state in states):
-            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", *unit_names],
-                timeout=90, check=False)
+        identity = registered_profile_cleanup_identity(
+            instance.name, instance.owner_uid, run_sha)
+        installed_helper = SINGLETON_CI.protected_file_bytes(
+            CONTROL_HELPER, limit=4 * 1024 * 1024)
+        # Even if no unit appears active, the receipt-bound production proof
+        # must reject mixed graphs, residual cgroups, pending jobs, or listeners
+        # before any helper replacement or cleanup can proceed.
+        if installed_helper == current_helper:
+            stop_with_receipt_under_profile_lock(identity)
+        else:
+            # Never use mismatched installed code for a mutating stop. The
+            # independently hash-checked source can prove the already-stopped
+            # graph while the signed update path restores the installed helper.
+            stop_with_receipt_under_profile_lock(identity, terminal_only=True)
         states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
         require(all(state.get("ActiveState") in ("inactive", "failed")
                     and state.get("MainPID") == "0" for state in states),
                 "recovery fixture could not be stopped by native systemd")
-        installed_helper = SINGLETON_CI.protected_file_bytes(
-            CONTROL_HELPER, limit=4 * 1024 * 1024)
         reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
         if installed_helper != current_helper or reporter_info is None:
             result = run_public_cli_approved(
@@ -8461,13 +9513,34 @@ def qualify_profile_control_recovery(
                 required_confirmation="update")
             require(result.returncode == 0,
                     "cleanup could not restore the current signed control candidate")
+            require(SINGLETON_CI.protected_file_bytes(
+                        CONTROL_HELPER, limit=4 * 1024 * 1024) == current_helper,
+                    "signed update did not restore the exact current profile helper")
+            stop_with_receipt_under_profile_lock(identity, terminal_only=True)
         result = run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-                     timeout=90, check=False, env=env, capture_diagnostics=True)
+                     timeout=90, check=False,
+                     env=profile_cleanup_env(env, instance.name, instance.owner_uid, run_sha),
+                     capture_diagnostics=True)
         require(result.returncode == 0,
                 "cleanup could not remove stopped profile runtime artifacts")
         PROFILE_STARTED = False
 
+    qualification_error: BaseException | None = None
     try:
+        verified_manifest = stop_with_receipt_under_profile_lock(
+            {}, manifest_only=True)
+        require(verified_manifest is not None,
+                "current control manifest did not return verified asset identities")
+        trusted_helper_digest = verified_manifest["helper_sha256"]
+        require(hashlib.sha256(current_helper).hexdigest() == trusted_helper_digest,
+                "current recovery helper does not match the verified signed manifest")
+        trusted_core_digest = verified_manifest["core_sha256"]
+        trusted_instance_digest = verified_manifest["instance_sha256"]
+        source_core = (REPO / "lib/vm/profile-control-core.py").read_bytes()
+        source_instance = (REPO / "lib/vm/vm-instance.py").read_bytes()
+        require(hashlib.sha256(source_core).hexdigest() == trusted_core_digest
+                and hashlib.sha256(source_instance).hexdigest() == trusted_instance_digest,
+                "current recovery dependencies differ from the verified signed manifest")
         PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_current_start"
         require(SINGLETON_CI.protected_file_bytes(CONTROL_HELPER, limit=4 * 1024 * 1024)
                 == current_helper,
@@ -8503,7 +9576,9 @@ def qualify_profile_control_recovery(
         PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_optional_reporter_down"
         corrected_down = run(
             [str(REPO / "lab"), "vm", "profile", "down", instance.name],
-            timeout=90, check=False, env=env, capture_diagnostics=True)
+            timeout=90, check=False,
+            env=profile_cleanup_env(env, instance.name, instance.owner_uid, run_sha),
+            capture_diagnostics=True)
         require(corrected_down.returncode == 0,
                 "corrected profile helper still depends on the optional reporter to stop")
         require(all(SINGLETON_CI.service_state(unit).get("ActiveState")
@@ -8556,7 +9631,9 @@ def qualify_profile_control_recovery(
         if workspace_marker is not None and workspace_token is not None:
             verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
         run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-            timeout=90, env=env, capture_diagnostics=True)
+            timeout=90,
+            env=profile_cleanup_env(env, instance.name, instance.owner_uid, run_sha),
+            capture_diagnostics=True)
         PROFILE_STARTED = False
 
         mapping_after = json.loads(
@@ -8569,42 +9646,37 @@ def qualify_profile_control_recovery(
                 and (disk_after["device"], disk_after["inode"])
                 == (disk_before["device"], disk_before["inode"]),
                 "control recovery changed the runtime pin, workspace assignment, or profile disk")
-        print("profile_control_recovery=PASS historical_receipt_transition=true "
-              "optional_reporter_down=true signed_update=true "
-              "runtime_workspace_disk_preserved=true "
-              "disk_marker_verified=true "
-              f"workspace_marker_verified={str(workspace_marker is not None).lower()} "
-              "mcp_ticket_preserved=true",
-              flush=True)
+    except BaseException as error:  # noqa: BLE001 - preserve failure through cleanup
+        qualification_error = error
+        raise
     finally:
         if recovery_disk_marker is not None:
             primary_phase = PROFILE_QUALIFICATION_PHASE
-            try:
-                states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
-                if not all(state.get("ActiveState") == "active" for state in states):
-                    start_result = run(
-                        [str(REPO / "lab"), "vm", "profile", "up", instance.name],
-                        timeout=1050, check=False, env=env, capture_diagnostics=True)
-                    require(start_result.returncode == 0,
-                            "cleanup could not restart the exact profile for marker removal")
-                    PROFILE_STARTED = True
-                marker, value = recovery_disk_marker
-                cleanup_profile_disk_persistence_marker(instance, marker, value)
-                recovery_disk_marker = None
-            except BaseException as error:  # noqa: BLE001 - preserve exact teardown attempt
-                PROFILE_QUALIFICATION_PHASE = primary_phase
-                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                print("profile_control_recovery_marker_cleanup=FAIL "
-                      f"primary_phase={primary_phase} "
-                      f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
+            marker, _value = recovery_disk_marker
+            detail = SINGLETON_CI.sanitize_diagnostic_output(marker)[:120]
+            print("profile_control_recovery_marker_cleanup=SKIPPED "
+                  f"primary_phase={primary_phase} marker={detail} "
+                  "reason=no_unreceipted_profile_restart",
+                  file=sys.stderr, flush=True)
         try:
             restore_candidate_control()
         except BaseException as error:  # noqa: BLE001 - report cleanup without hiding qualification failure
             detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
             print(f"profile_control_recovery_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
+            if qualification_error is None:
+                raise RuntimeError(
+                    "profile-control recovery cleanup failed after successful qualification") \
+                    from error
     require(ticket_number is not None and store_digest_before is not None,
             "control recovery did not return its populated MCP ticket evidence")
+    print("profile_control_recovery=PASS historical_receipt_transition=true "
+          "optional_reporter_down=true signed_update=true "
+          "runtime_workspace_disk_preserved=true "
+          "disk_marker_verified=true "
+          f"workspace_marker_verified={str(workspace_marker is not None).lower()} "
+          "mcp_ticket_preserved=true",
+          flush=True)
     return ticket_number, store_digest_before
 
 
@@ -8712,7 +9784,7 @@ def qualify_populated_mcp_store_update(
 
         ticket_number, store_digest_before = qualify_profile_control_recovery(
             instance, env, recovery_workspace_marker, recovery_workspace_token,
-            mcp_ticket_store=ticket_store, mcp_marker=marker)
+            run_sha=source_sha, mcp_ticket_store=ticket_store, mcp_marker=marker)
         profile_units_stopped(instance, "populated MCP fixture did not stop before runtime update")
 
         mapping_before_update = json.loads(
@@ -8746,6 +9818,8 @@ def qualify_populated_mcp_store_update(
                 and disk_before_update == disk_after_update
                 and workspace_identity_before == workspace_identity_after,
                 "stopped runtime update changed protected workspace/profile identity or disk")
+        record_profile_cleanup_identity(
+            instance.name, instance.owner_uid, source_sha, runtime_sha=target_sha)
 
         PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_runtime_update_readback"
         PROFILE_STARTED = True
@@ -8774,7 +9848,9 @@ def qualify_populated_mcp_store_update(
         require(workspace_output.strip() == b"assigned-workspace-identity=verified",
                 "guest workspace identity did not survive the stopped-profile update")
         run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-            timeout=90, env=env, progress=_profile_shutdown_progress(target_instance))
+            timeout=90,
+            env=profile_cleanup_env(env, instance.name, instance.owner_uid, source_sha),
+            progress=_profile_shutdown_progress(target_instance))
         profile_units_stopped(
             target_instance, "updated MCP profile did not stop cleanly after readback")
         PROFILE_STARTED = False
@@ -8798,7 +9874,8 @@ def qualify_populated_mcp_store_update(
                 PROFILE_QUALIFICATION_PHASE = "profile_populated_mcp_update_cleanup"
                 try:
                     run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
-                        timeout=90, check=False, env=env,
+                        timeout=90, check=False,
+                        env=profile_cleanup_env(env, instance.name, instance.owner_uid, source_sha),
                         progress=_profile_shutdown_progress(instance))
                     profile_units_stopped(
                         instance, "MCP update cleanup could not stop the disposable profile")
@@ -8838,7 +9915,8 @@ def finish_profile_functional_acceptance(profile_functional_started: float) -> N
                            + failure[1])
     record_profile_stage(
         "profile_functional", "PASS",
-        reason="install, guest development, native MCP update, persistence, isolation, and shutdown passed",
+        reason=("install, guest-local first boot, assigned-workspace development, native MCP "
+                "update, persistence, isolation, and shutdown passed"),
         duration_ms=max(0, round((time.monotonic() - profile_functional_started) * 1000)))
     finalize_proc_security("named-profile")
     print("named_profile_functional_acceptance=PASS security_observer="
@@ -8848,7 +9926,8 @@ def finish_profile_functional_acceptance(profile_functional_started: float) -> N
               "functional_acceptance=PASS security_acceptance=FAIL",
               file=sys.stderr, flush=True)
         raise RuntimeError("required workspace proc security observer did not pass")
-    print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
+    print("named_profile_kvm_qualification=PASS path=signed-install/guest-local-first-boot/"
+          "workspace/network/metrics/"
           "ssh/tui/native-mcp-update/development/forced-stop-restart/down kvm=real")
 
 
@@ -8891,10 +9970,13 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             "hosted workspace fixture has unsafe ownership or mode")
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
     with profile_acceptance_stage("profile_install", report_timing=False):
-        timed_run(Stage.PROFILE_INSTALL,
-                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME],
-                  timeout=600, env=env,
-                  capture_diagnostics=True)
+        install_result = timed_run(
+            Stage.PROFILE_INSTALL,
+            [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME],
+            timeout=600, env=env, capture_diagnostics=True)
+        record_profile_cleanup_identity(
+            PROFILE_NAME, owner_uid, sha,
+            fresh_install_output=install_result.stdout or "")
     mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
     mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
     require(mapping.get("state") == "ready" and mapping.get("transaction") is None
@@ -8998,7 +10080,8 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             "workspace-only qualification unexpectedly started named profile QEMU")
     timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_DOWN,
               [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-              timeout=90, env=env, capture_diagnostics=True)
+              timeout=90, env=profile_cleanup_env(
+                  env, PROFILE_NAME, owner_uid, sha), capture_diagnostics=True)
     require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState")
             in ("inactive", "failed")
             and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
@@ -9007,6 +10090,8 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             "workspace-only qualification did not stop and clean its socket")
     print("profile_workspace_unit_only=PASS installed_unit=true qemu_started=false "
           "namespace=true nr_open=true descriptor_limit=true", flush=True)
+
+    qualify_guest_local_profile_first_boot(owner_uid, sha, env)
 
     # Now exercise the normal owner command, which starts workspace first,
     # verifies the live daemon, and only then starts QEMU.
@@ -9200,7 +10285,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
     down_result = timed_run(
         Stage.PROFILE_FORCED_STOP_RECOVERY_CLEANUP,
         [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-        timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+        timeout=90, env=profile_cleanup_env(
+            env, PROFILE_NAME, owner_uid, sha),
+        progress=_profile_shutdown_progress(instance))
     print(f"profile_forced_stop_down=PASS status={down_result.returncode}", flush=True)
     stale_artifacts = {
         "qmp_socket": instance.qmp_socket,
@@ -9308,10 +10395,13 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             "peer workspace fixture has unsafe ownership or mode")
     PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_install"
     with profile_acceptance_stage("peer_profile_install", report_timing=False):
-        timed_run(Stage.PROFILE_INSTALL,
-                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
-                  timeout=600, env=env,
-                  capture_diagnostics=True)
+        install_result = timed_run(
+            Stage.PROFILE_INSTALL,
+            [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
+            timeout=600, env=env, capture_diagnostics=True)
+        record_profile_cleanup_identity(
+            PROFILE_PEER_NAME, owner_uid, sha,
+            fresh_install_output=install_result.stdout or "")
         _peer_mapping, peer_instance = load_qualification_instance(
             PROFILE_PEER_NAME, owner_uid, sha)
         require(_peer_mapping.get("state") == "ready"
@@ -9355,7 +10445,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
     if workspace_coherence_failure is None:
         instance = qualify_public_workspace_reassignment(
             instance, peer_instance, workspace, reassigned_workspace, denied_workspace,
-            workspace_token, persistence_marker, persistence_value, env)
+            workspace_token, persistence_marker, persistence_value, env, sha)
         workspace = reassigned_workspace
         workspace_marker = workspace / ".profile-guest-fixture"
         workspace_token = "workspace-b-token"
@@ -9390,7 +10480,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 f"{len(marker_cleanup_errors)} exact fixture(s)") from marker_cleanup_errors[0]
 
     shutdown_profile_qualification(
-        instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
+        instance, peer_instance, workspace_marker, workspace_token, mapping_path, env, sha)
     with profile_acceptance_stage(
             "populated_mcp_update",
             reason=("protected settings, ticket bytes, disk, and workspace persisted across "
@@ -9408,7 +10498,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
     finish_profile_functional_acceptance(profile_functional_started)
     qualify_public_profile_control_teardown(
-        sha=sha, profile_names=(PROFILE_NAME, PROFILE_PEER_NAME),
+        sha=sha, profile_names=PROFILE_QUALIFICATION_NAMES,
         workspace_paths=[original_workspace, workspace, peer_workspace, reassigned_workspace])
 
 
@@ -9443,13 +10533,12 @@ def main() -> int:
         try:
             cleanup_timer = STAGE_REPORTING.StageTimer()
             with gha_group("Disposable profile cleanup"):
-                for name in PROFILE_QUALIFICATION_NAMES:
-                    try:
-                        with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                            cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
-                    except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
-                        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                        failures.append(f"{name}:{type(error).__name__}:{detail}")
+                try:
+                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                        cleanup_registered_profiles(os.getuid(), sha, reporter=cleanup_timer)
+                except BaseException as error:  # noqa: BLE001 - retain the ownership receipt
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    failures.append(f"registered:{type(error).__name__}:{detail}")
             if failures:
                 raise RuntimeError("; ".join(failures))
             record_profile_stage(
@@ -9568,15 +10657,15 @@ def main() -> int:
             cleanup_failed = False
             cleanup_timer = STAGE_REPORTING.StageTimer()
             with gha_group("Disposable profile cleanup"):
-                for name in PROFILE_QUALIFICATION_NAMES:
-                    try:
-                        with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                            cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
-                    except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
-                        cleanup_failed = True
-                        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                        print(f"profile_cleanup=FAIL name={name} error={type(error).__name__}: {detail}",
-                              file=sys.stderr, flush=True)
+                try:
+                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                        cleanup_registered_profiles(
+                            os.getuid(), sha, reporter=cleanup_timer)
+                except BaseException as error:  # noqa: BLE001 - retain ownership receipt
+                    cleanup_failed = True
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
+                          file=sys.stderr, flush=True)
             record_profile_stage(
                 "cleanup", "FAIL" if cleanup_failed else "PASS",
                 reason=("one or more cleanup operations failed" if cleanup_failed

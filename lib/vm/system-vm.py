@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed systemd-owned VM runtime and owner command implementation.
+"""Shared systemd-owned VM runtime helpers.
 
 The privileged fixed-service launcher holds a shared update lock, drops to the
 unit's fixed identity, and execs the candidate-built service command. QEMU
@@ -595,9 +595,9 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
     _validate_runtime_directory(instance.qmp_runtime, service_uid=service.pw_uid)
     if instance.kind == "singleton":
         _verify_workspace_share(instance)
-    else:
-        if instance.workspace_path is None:
-            raise Refused("named profile has no protected host workspace assignment")
+    elif getattr(instance, "workspace_mode", "host-assigned") != "guest-local":
+        if getattr(instance, "workspace_path", None) is None:
+            raise Refused("host-assigned profile workspace is not assigned")
         _verify_workspace_share(instance)
     try:
         if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
@@ -642,7 +642,9 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
             ssh_port=instance.ssh_port, proxy_port=proxy,
             qmp_socket=str(instance.qmp_socket), vm_name=instance.name,
             virtiofs_socket=(str(instance.workspace_socket)
-                             if instance.kind == "singleton" or instance.workspace_path is not None
+                             if instance.kind == "singleton"
+                             or getattr(instance, "workspace_mode", "host-assigned") != "guest-local"
+                             and instance.workspace_path is not None
                              else None),
             cpus=instance.cpus, memory_mib=instance.memory_mib,
             metrics_port=instance.metrics_port,
@@ -1523,6 +1525,7 @@ def _ensure_guest_ready(*, qemu_pid: int | None = None,
                         expected_qemu_uid: int | None = None,
                         guest_ssh_options: dict | None = None,
                         workspace_path: str | None = None,
+                        include_metrics_plugin: bool | None = None,
                         verify_workspace_mount: bool = False,
                         timeout_seconds: float | None = None) -> None:
     import importlib.util
@@ -1574,7 +1577,10 @@ def _ensure_guest_ready(*, qemu_pid: int | None = None,
                                        workspace_path=workspace_path,
                                        guest_ssh_options=guest_ssh_options,
                                        timeout=min(20.0, remaining))
-            command = contract.readiness_checks(workspace_path=workspace_path)
+            readiness_options = {"workspace_path": workspace_path}
+            if include_metrics_plugin is not None:
+                readiness_options["include_metrics_plugin"] = include_metrics_plugin
+            command = contract.readiness_checks(**readiness_options)
             while time.monotonic() < deadline:
                 check_qemu()
                 remaining = deadline - time.monotonic()
@@ -1691,172 +1697,11 @@ def _guest_workspace_mount(*, guest_ssh_options: dict | None = None,
         raise Refused("guest did not mount the approved host directory at /workspace")
 
 
-def _read_probe(path: pathlib.Path, uid: int) -> tuple[os.stat_result, bytes]:
-    info = os.lstat(path)
-    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-        raise Refused("workspace read/write probe has unsafe file metadata")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        opened = os.fstat(fd)
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            raise Refused("workspace probe changed while opening")
-        value = os.read(fd, 257)
-    finally:
-        os.close(fd)
-    return info, value
-
-
-def _remove_probe(path: pathlib.Path, identity: tuple[int, int], uid: int, expected: bytes) -> None:
-    try:
-        info, value = _read_probe(path, uid)
-    except FileNotFoundError:
-        return
-    if ((info.st_dev, info.st_ino) != identity or value != expected):
-        raise Refused("workspace probe changed; preserving unexpected evidence")
-    os.unlink(path)
-
-
-def _probe_workspace() -> None:
-    policy = _workspace_policy()
-    workspace = policy.read_assignment(policy.ASSIGNMENT, uid=os.getuid())
-    policy.verify_identity(workspace)
-    nonce = secrets.token_hex(16)
-    host_path = workspace.path / f".lm-vm-probe-{nonce}"
-    guest_path = workspace.path / f".lm-vm-probe-{nonce}.guest"
-    payload = (nonce + "\n").encode("ascii")
-    fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(fd, payload)
-        os.fsync(fd)
-        host_info = os.fstat(fd)
-    finally:
-        os.close(fd)
-    guest_info = None
-    try:
-        command = (f"test \"$(cat /workspace/.lm-vm-probe-{nonce})\" = {nonce} && "
-                   f"umask 077 && printf '%s\\n' {nonce} > /workspace/.lm-vm-probe-{nonce}.guest")
-        if _guest_ssh(command, timeout=20) != 0:
-            raise Refused("workspace host-to-guest read or guest-to-host write probe failed")
-        if _read_probe(host_path, workspace.uid)[1] != payload:
-            raise Refused("guest read of host workspace probe did not match its nonce")
-        guest_info, guest_payload = _read_probe(guest_path, workspace.uid)
-        if guest_payload != payload:
-            raise Refused("guest write to host workspace did not preserve its nonce")
-    finally:
-        _remove_probe(host_path, (host_info.st_dev, host_info.st_ino), workspace.uid, payload)
-        if guest_info is not None:
-            _remove_probe(guest_path, (guest_info.st_dev, guest_info.st_ino), workspace.uid, payload)
-
-
 def _qemu_guest_ready(qemu_pid: int | None = None) -> None:
     _proxy_ready()
     vm_uid = pwd.getpwnam(SERVICE_USER).pw_uid
     _ensure_guest_ready(qemu_pid=qemu_pid, expected_qemu_uid=vm_uid,
                         workspace_path="/workspace", verify_workspace_mount=True)
-
-
-def _system_unit_active() -> bool:
-    result = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState",
-                             "--value", "little-mester-vm.service"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, check=False)
-    return result.returncode == 0 and result.stdout.strip() == "active"
-
-
-def stop_systemd_units(instance, *, privileged: bool = False,
-                       timeout: float = 60) -> int:
-    """Fixed-route adapter to the shared canonical systemd stop policy."""
-    try:
-        return INSTANCE_POLICY.stop_instance_services(
-            instance, privileged=privileged, timeout=timeout)
-    except INSTANCE_POLICY.InvalidInstance as error:
-        raise Refused(f"fixed VM systemd shutdown was refused: {error}") from error
-
-
-def _fixed_exec_locked(action: str) -> int:
-    commands = {
-        "up": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "little-mester-vm.service"],
-        "status": ["/usr/bin/systemctl", "show", "--property=ActiveState", "--property=MainPID",
-                   "--value", "little-mester-vm.service"],
-        "ssh": None,
-        "auth": None,
-        "tui": None,
-    }
-    if action not in commands:
-        if action == "down":
-            with StageTimer(stream=sys.stderr).timed_stage(Stage.CLEAN_VM_SHUTDOWN):
-                return stop_systemd_units(INSTANCE, privileged=True)
-        raise Refused("unsupported fixed VM operation")
-    if action == "ssh":
-        if not _system_unit_active():
-            raise Refused("fixed VM service is not active after compatibility-gated startup")
-        return _guest_ssh("/bin/bash -l", tty=True, timeout=24 * 3600)
-    if action == "auth":
-        if not _system_unit_active():
-            raise Refused("fixed VM service is not active after compatibility-gated startup")
-        return _browser_auth()
-    if action == "tui":
-        if not _system_unit_active():
-            raise Refused("fixed VM service is not active after compatibility-gated startup")
-        return _guest_ssh("/usr/local/bin/lm-opencode", tty=True, timeout=24 * 3600)
-    if action == "up":
-        policy = _workspace_policy()
-        try:
-            policy.verify_host_assignment(os.getuid())
-        except policy.Refused as error:
-            raise Refused(f"host workspace preflight failed before VM lifecycle: {error}; "
-                          "configure it with ./lab vm up --dir PATH") from error
-    if action == "status":
-        result = subprocess.run(commands[action], stdin=subprocess.DEVNULL, check=False)
-        if result.returncode == 0:
-            policy = _workspace_policy()
-            try:
-                workspace = policy.read_assignment(policy.ASSIGNMENT, uid=os.getuid())
-                print(f"Workspace: {workspace.path} -> /workspace")
-            except policy.Refused:
-                print("Workspace: not assigned")
-        return result.returncode
-    result = subprocess.run(commands[action], stdin=subprocess.DEVNULL, check=False)
-    if action == "up" and result.returncode == 0:
-        # ExecStartPost verifies the guest mount inside QEMU's sandbox. The
-        # host-side probe runs as the owner, not as the isolated QEMU identity.
-        _probe_workspace()
-    return result.returncode
-
-
-def _fixed_exec(action: str) -> int:
-    """Serialize supported owner routes with protected code update/rollback."""
-    if action == "status":
-        # Host-only status remains available while maintenance blocks use.
-        return _fixed_exec_locked(action)
-    _require_fixed_file(CODE_UPDATE_LOCK, uid=0, mode=0o660, group=CONTROL_GROUP)
-    try:
-        marker_info = os.lstat(CODE_UPDATE_MARKER)
-    except FileNotFoundError:
-        marker_info = None
-    if marker_info is not None:
-        raise Refused("protected code update/rollback is incomplete; fixed VM routes are blocked")
-    fd = os.open(CODE_UPDATE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0
-                or stat.S_IMODE(info.st_mode) != 0o660
-                or info.st_gid != grp.getgrnam(CONTROL_GROUP).gr_gid):
-            raise Refused("fixed code-update lock identity is unsafe")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise Refused("fixed VM operation is blocked by an active code update/rollback") from error
-        # Recheck after lock acquisition so a marker cannot be raced by a route.
-        if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
-            raise Refused("protected code update/rollback is incomplete; fixed VM routes are blocked")
-        return _fixed_exec_locked(action)
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _provision() -> None:
@@ -2043,8 +1888,6 @@ def main() -> int:
     locked = sub.add_parser("locked-service")
     locked.add_argument("role", choices=("qemu", "proxy", "workspace", "metrics"))
     locked.add_argument("--owner")
-    owner = sub.add_parser("owner")
-    owner.add_argument("operation", choices=("up", "down", "status", "ssh", "auth", "tui"))
     args = parser.parse_args()
     try:
         if args.action == "qmp-stop":
@@ -2070,8 +1913,6 @@ def main() -> int:
         if args.action == "locked-service":
             _locked_service_exec(args.role, args.owner)
             return 0 if args.role == "workspace" else 2
-        if args.action == "owner":
-            return _fixed_exec(args.operation)
     except (OSError, Refused, subprocess.SubprocessError, ValueError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 2

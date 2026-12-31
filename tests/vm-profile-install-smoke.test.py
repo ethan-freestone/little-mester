@@ -805,6 +805,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         loaded_paths = []
         original_spec_from_file_location = importlib.util.spec_from_file_location
         maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+        catalog_fd = os.open(os.devnull, os.O_RDONLY)
         operation_fd = os.open(os.devnull, os.O_RDONLY)
         stop_calls = []
 
@@ -835,14 +836,17 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 mock.patch.object(helper, "_require_owner"),
                 mock.patch.object(helper, "_take_maintenance_lock",
                                   return_value=maintenance_fd),
-                mock.patch.object(helper, "_take_profile_operation_lock",
-                                  return_value=operation_fd),
+                 mock.patch.object(helper, "_take_existing_profile_catalog_lock",
+                                   return_value=catalog_fd),
+                 mock.patch.object(helper, "_take_existing_profile_operation_lock",
+                                   return_value=operation_fd),
                 mock.patch.object(helper, "_load_profile",
                                   return_value=(core, mapping, instance)),
                 mock.patch.object(helper, "_optional_stage_reporting",
                                   return_value=(None, None)),
-                mock.patch.object(helper, "_cleanup_stopped_profile_artifacts"),
-                mock.patch.object(helper, "_require_empty_cgroup_tree"),
+                 mock.patch.object(helper, "_cleanup_stopped_profile_artifacts"),
+                 mock.patch.object(helper, "_require_empty_cgroup_tree"),
+                 mock.patch.object(helper, "_require_profile_units_stopped"),
                 mock.patch.object(helper, "_runtime_root", return_value=candidate_root),
                 mock.patch.object(helper, "_system_vm",
                                   side_effect=AssertionError("candidate runtime was loaded")),
@@ -854,7 +858,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             ):
                 self.assertEqual(helper.main([]), 0)
         finally:
-            for fd in (maintenance_fd, operation_fd):
+            for fd in (maintenance_fd, catalog_fd, operation_fd):
                 try:
                     os.close(fd)
                 except OSError:
@@ -865,7 +869,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertFalse(any(path.is_relative_to(candidate_root) for path in loaded_paths))
         self.assertEqual(len(stop_calls), 1)
 
-    def test_installed_fixed_owner_down_uses_fixed_policy_and_sudo(self):
+    def test_installed_fixed_owner_down_route_is_retired(self):
         fixed_policy_path = self.fixed_lib / "vm-instance.py"
         fixed_runtime_path = self.fixed_lib / "system-vm.py"
         for relative, destination in (
@@ -876,43 +880,28 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
 
         loaded_paths = []
         original_spec_from_file_location = importlib.util.spec_from_file_location
-        stop_calls = []
-
         def record_module_path(name, location, *args, **kwargs):
             loaded_paths.append(pathlib.Path(location).resolve())
             return original_spec_from_file_location(name, location, *args, **kwargs)
-
-        def systemctl(argv, **_kwargs):
-            if "list-jobs" in argv:
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            if "show" in argv:
-                unit = argv[-1]
-                output = (f"LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
-                          f"ControlGroup=/system.slice/{unit}\n")
-                return subprocess.CompletedProcess(argv, 0, output, "")
-            self.assertEqual(
-                argv, ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop",
-                       *fixed.SYSTEM_UNITS])
-            stop_calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0)
 
         with mock.patch.object(importlib.util, "spec_from_file_location",
                                side_effect=record_module_path):
             fixed = load_extensionless(
                 f"profile_smoke_installed_fixed_down_{id(self)}", fixed_runtime_path)
 
-        # The installed owner-down handler is the route under test; its
-        # external fixed update lock is unrelated to the shared stop policy.
-        with (
-            mock.patch.object(fixed, "_fixed_exec",
-                              side_effect=fixed._fixed_exec_locked),
-            mock.patch.object(fixed.sys, "argv", [str(fixed_runtime_path), "owner", "down"]),
-            mock.patch.object(fixed.subprocess, "run", side_effect=systemctl),
-        ):
-            self.assertEqual(fixed.main(), 0)
+        with (mock.patch.object(importlib.util, "spec_from_file_location",
+                                side_effect=record_module_path),
+              mock.patch.object(fixed.sys, "argv", [
+                  str(fixed_runtime_path), "owner", "down"]),
+              mock.patch.object(fixed.subprocess, "run") as run,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            with self.assertRaises(SystemExit) as error:
+                fixed.main()
 
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("invalid choice", stderr.getvalue())
         self.assertIn(fixed_policy_path.resolve(), loaded_paths)
-        self.assertEqual(len(stop_calls), 1)
+        run.assert_not_called()
 
     def test_copied_helper_payload_loads_only_the_selected_runtime_provisioner(self):
         """Exercise module selection in a synthetic tree, not signed installation.

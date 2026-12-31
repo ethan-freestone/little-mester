@@ -1,5 +1,11 @@
 # VM v3 Phase 1 smoke and later cutover
 
+> **Historical implementation/runbook notes.** The public `lab-vm parent`
+> lifecycle route and its owner-acceptance dispatch have been retired. Commands
+> below describe earlier behavior and must not be used for current owner-state
+> operations. Shared guest/session contracts may still serve named-profile or
+> disposable qualification code; no legacy parent state is adopted or changed.
+
 ## Phase 1 owner smoke
 
 **Status:** NOT_RUN for the specific final Phase 1 owner-smoke procedure below. This status does not mean no earlier production VM evidence exists: the owner separately reports manual Ariadne observations for merged PR #20, recorded with provenance and limits in [`vm-v3-pr20-owner-acceptance.md`](vm-v3-pr20-owner-acceptance.md). Those observations do not constitute this smoke, a final Phase 1 acceptance, or an automated owner report. Do not execute the procedure below until the final Phase 1 candidate has clean tests, independent security review, passing owner-pushed GitHub Actions checks, and explicit owner authorization. This agent is UID 1000 with `CapEff=0`; no privileged install, hard-filesystem proof, owner browser login, or VM acceptance is claimed by this agent. This source tree is not an executable trust boundary.
