@@ -8,7 +8,7 @@
   "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
   "objective": "Establish named profiles as the canonical persistent-VM lifecycle where behavior and security parity are demonstrated; retain the existing deferred first-boot network wait and assign deterministic first-boot resolution to Child 5 as a pre-Phase-1-merge gate; preserve old state/routes until Child 4 owner migration and cutover.",
   "created_at": "2026-12-30T20:30:11.130Z",
-  "updated_at": "2026-12-31T00:40:28Z",
+  "updated_at": "2026-12-31T00:49:09Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -67,7 +67,7 @@
       "Follow-up parser regression in tests/ci-kvm-profile-diagnostics.test.py rejects /bin/true carrying copied routable flags and rejects an ExecStart entry whose own code/status is unsuccessful.",
       "Historical ledger clarification: the earlier three-failure ci-kvm-profile-diagnostics count is a prior run, not the final result; A5 records the latest and repeated run counts.",
       "Typed systemd D-Bus ExecStart parser regression rejects same-rendered but differently grouped argv0, /bin/true, multiple records, signature and record-shape drift, duplicate JSON keys alongside an otherwise-valid record, and failed code/status.",
-      "Sol approved the narrowed fixed/profile systemd stop design against clean base 48032270b8a12342b84cd7b893c056b359f4fc8e before implementation. Current focused results are vm-instance 12/12, SystemdPolicyTests 59/59, vm-profile-install-smoke 10/10, targeted profile shutdown 11/11, and workspace-assignment revocation 14/14. Full profile-control: 360 tests (1 failure, 2 errors, 6 skips), with mount-boundary/runtime-root fixture errors and a cascading collision expectation. Full vm-systemd: 187 tests (4 failures, 2 skips), due unavailable OpenSSH/sudo and a mode-fixture assumption. Compilation, JSON validation, and diff checks pass. Against previous candidate 48032270, current diff is production +335/-172 (+163 net), tests +710/-150 (+560), docs +22/-3 (+19), ticket/audit +20/-4 (+16), configuration/workflows 0. Cumulative against Child 3 base 88afc00962920ebbaae17f958679e89d77a7ab6b: production +559/-549 (+10), tests +1049/-168 (+881), docs +178, ticket/audit +236/-1 (+235), configuration/workflows 0; total net +1304 changed lines. These are diff-line counts, not final file inventory counts. No hosted result was independently verified."
+      "Sol approved the narrowed fixed/profile systemd stop design against clean base 48032270b8a12342b84cd7b893c056b359f4fc8e before implementation. Current focused results are vm-instance 12/12, SystemdPolicyTests 59/59, vm-profile-install-smoke 10/10, targeted shutdown/deadline boundaries 12/12, and workspace-assignment revocation 15/15. Full profile-control: 361 tests (1 failure, 2 errors, 6 skips), with mount-boundary/runtime-root fixture errors and a cascading collision expectation. Full vm-systemd: 187 tests (4 failures, 2 skips), due unavailable OpenSSH/sudo and a mode-fixture assumption. Compilation, JSON validation, and diff checks pass. Against previous candidate 48032270, current diff is production +337/-172 (+165 net), tests +733/-151 (+582), docs +22/-3 (+19), ticket/audit +20/-4 (+16), configuration/workflows 0. Cumulative against Child 3 base 88afc00962920ebbaae17f958679e89d77a7ab6b: production +561/-549 (+12), tests +1072/-169 (+903), docs +178, ticket/audit +236/-1 (+235), configuration/workflows 0; total net +1328 changed lines. These are diff-line counts, not final file inventory counts. No hosted result was independently verified."
     ],
     "cases": [
       "No persistent VM, owner workspace, or credential store was inspected or operated; no migration or cutover is authorized.",
@@ -137,9 +137,9 @@
       "body": "Compatibility pass: workspace assignment retains its exact-SHA runtime lease but now invokes the fixed signed stop policy with the validated instance, avoiding any change to historical pinned-runtime APIs. Full current-source profile-control rerun passes all touched shutdown/workspace tests; remaining 1 failure and 2 errors are mount/runtime-root environment fixture issues."
     },
     {
-      "timestamp": "2026-12-31T00:40:28Z",
+      "timestamp": "2026-12-31T00:49:09Z",
       "author": "cli",
-      "body": "Sol's reviews found and bounded the convergence gaps: 8b71b7010dc0263aa62e4b1e269c6b61fb219cbd refused an empty post-stop ControlGroup; 29680e3f8da99c9305848842e7182cd22ba21e3c did not carry the stop deadline past its final state read and cgroup proof, and workspace assignment did not consume it. Independent Luna caller and test audits confirmed those API/test gaps. The current candidate carries one absolute deadline through profile-down and workspace revocation, checks cgroup walks cooperatively between filesystem operations, rechecks it before cleanup/publication, preserves typed absence plus repeated profile job/cgroup barriers, and tests final-read, in-walk, inter-proof, and cleanup boundaries. Exact-SHA Sol re-review is pending."
+      "body": "Sol's reviews found and bounded the convergence gaps: 8b71b7010dc0263aa62e4b1e269c6b61fb219cbd refused an empty post-stop ControlGroup; 29680e3f8da99c9305848842e7182cd22ba21e3c missed deadline checks after final state/cgroup proofs; and exact-SHA review of 7a13a8f41d9fb185ed05b9f0d305a5d1b181a77f found expiry windows after workspace-overlap validation and cleanup-stage entry. Independent Luna caller and test audits confirmed earlier API/test gaps. This follow-up rechecks immediately before workspace publication and inside the cleanup stage, while carrying one absolute deadline through profile-down/workspace revocation and checking cgroup walks cooperatively between filesystem operations. Regressions cover final-read, in-walk, inter-proof, overlap-validation, and cleanup-stage boundaries. Exact-SHA Sol re-review is pending."
     }
   ]
 }

@@ -546,7 +546,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(
             CONTROL, "_verify_profile_workspace_record",
             side_effect=lambda *_args: self.events.append("verify")))
-        stack.enter_context(mock.patch.object(
+        self.overlap = stack.enter_context(mock.patch.object(
             CONTROL, "_check_profile_workspace_overlap",
             side_effect=lambda *_args: self.events.append("overlap")))
         self.query = stack.enter_context(mock.patch.object(
@@ -690,6 +690,16 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
             self.commit()
         self.assertEqual(self.empty.call_count, 1)
         self.jobs.assert_not_called()
+        self.assert_unpublished()
+
+    def test_workspace_deadline_is_rechecked_after_overlap_before_publication(self):
+        self.stop_active.return_value = self.policy.ActiveStopResult(0, {}, 100.0)
+        clock = [99.0]
+        self.overlap.side_effect = lambda *_args: clock.__setitem__(0, 100.0)
+        with (mock.patch.object(CONTROL.time, "monotonic", side_effect=lambda: clock[0]),
+              self.assertRaisesRegex(CONTROL.Refused, "deadline")):
+            self.commit()
+        self.overlap.assert_called_once()
         self.assert_unpublished()
 
     def test_live_process_or_pending_job_preserves_old_assignment(self):
@@ -4757,16 +4767,28 @@ server.close()
         owner = pwd.getpwuid(os.getuid())
         instance = CONTROL._instance("dev", 1000, "a" * 40)
         mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        clock = [99.0]
+
+        @contextlib.contextmanager
+        def timed_stage(stage):
+            if stage == "cleanup":
+                clock[0] = 100.0
+            yield
+
+        reporting = SimpleNamespace(
+            Stage=SimpleNamespace(PROFILE_GRACEFUL_SHUTDOWN="shutdown",
+                                  PROFILE_FINAL_CLEANUP="cleanup"),
+            StageTimer=lambda **_kwargs: SimpleNamespace(timed_stage=timed_stage))
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
               mock.patch.object(CONTROL, "_load_profile",
                                 return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_optional_stage_reporting",
-                                return_value=(None, None)),
+                                return_value=(reporting, reporting.StageTimer())),
               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
                                 return_value=CONTROL._ProfileStopResult(0, 100.0)),
-              mock.patch.object(CONTROL.time, "monotonic", return_value=100.0),
+              mock.patch.object(CONTROL.time, "monotonic", side_effect=lambda: clock[0]),
               mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts") as cleanup,
               self.assertRaisesRegex(CONTROL.Refused, "deadline")):
             CONTROL._owner_operation("down", "dev", None, owner.pw_uid)

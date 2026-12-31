@@ -4153,6 +4153,8 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
     expected = _expected_workspace_dropin(next_instance)
     previous = (None if mapping["workspace"] is None
                 else _expected_workspace_dropin(instance))
+    _stop_deadline_remaining(
+        deadline, action="workspace assignment before publication")
     _publish_profile_dropin(instance.workspace_dropin, expected, previous)
     if updated != mapping:
         mapping_path = MAPPING_ROOT / instance.name / "profile.json"
@@ -8454,11 +8456,11 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             stop_result = _stop_profile_systemd_units(instance)
             if stop_result.returncode:
                 raise Refused("named profile graceful stop failed; evidence was retained")
-            _stop_deadline_remaining(
-                stop_result.deadline, action="profile down before artifact cleanup")
         with _best_effort_timed_stage(
                 timer, reporting.Stage.PROFILE_FINAL_CLEANUP
                 if reporting is not None else None):
+            _stop_deadline_remaining(
+                stop_result.deadline, action="profile down before artifact cleanup")
             _cleanup_stopped_profile_artifacts(instance, allow_missing_runtime=True)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0
