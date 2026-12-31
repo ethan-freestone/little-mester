@@ -541,16 +541,17 @@ def _require_no_systemd_unit_jobs(units: tuple[str, ...]) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class ActiveStopResult:
-    """Status and deadline-checked state proof for a loaded service graph."""
+    """Status, deadline-checked state proof, and shared stop deadline."""
 
     returncode: int
     states: dict[str, dict[str, str]]
+    deadline: float
 
 
 def _stop_instance_services(
         instance: object, *, privileged: bool, timeout: float,
         allow_confirmed_absence: bool,
-) -> tuple[int, dict[str, dict[str, str]]]:
+) -> tuple[int, dict[str, dict[str, str]], float | None]:
     """Run under the caller's existing lock; this policy acquires no locks."""
     units = systemd_unit_names(instance)
     if (type(privileged) is not bool or type(timeout) not in (int, float)
@@ -577,7 +578,7 @@ def _stop_instance_services(
                    for state in repeated.values()):
             raise InvalidInstance("VM service appeared during confirmed-absence shutdown")
         _require_no_systemd_unit_jobs(units)
-        return 0, repeated
+        return 0, repeated, None
     if any(absent):
         raise InvalidInstance("VM shutdown found a partial or changing unit graph")
 
@@ -605,19 +606,22 @@ def _stop_instance_services(
             raise InvalidInstance(
                 "systemd shutdown postconditions exceeded the fixed stop deadline")
         state = _systemd_unit_shutdown_state(unit, timeout=min(5, remaining))
+        if time.monotonic() >= deadline:
+            raise InvalidInstance(
+                "systemd shutdown postconditions exceeded the fixed stop deadline")
         if (state["LoadState"] != "loaded"
                 or state["ActiveState"] not in ("inactive", "failed")
                 or state["MainPID"] != "0"):
             raise InvalidInstance(
                 f"systemd stop transaction did not stop all VM services: {unit}")
         stopped[unit] = state
-    return result.returncode, stopped
+    return result.returncode, stopped, deadline
 
 
 def stop_instance_services(instance: object, *, privileged: bool = False,
                            timeout: float = 60) -> int:
     """Idempotently stop a canonical fixed or profile service graph."""
-    returncode, _states = _stop_instance_services(
+    returncode, _states, _deadline = _stop_instance_services(
         instance, privileged=privileged, timeout=timeout,
         allow_confirmed_absence=True)
     return returncode
@@ -625,7 +629,9 @@ def stop_instance_services(instance: object, *, privileged: bool = False,
 
 def stop_active_instance_services(instance: object, *, timeout: float = 60) -> ActiveStopResult:
     """Stop only a completely loaded profile graph after caller-specific preflight."""
-    returncode, states = _stop_instance_services(
+    returncode, states, deadline = _stop_instance_services(
         instance, privileged=False, timeout=timeout,
         allow_confirmed_absence=False)
-    return ActiveStopResult(returncode, states)
+    if deadline is None:
+        raise InvalidInstance("active VM stop did not produce a transaction deadline")
+    return ActiveStopResult(returncode, states, deadline)

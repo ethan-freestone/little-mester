@@ -542,7 +542,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         stack = self.enterContext(contextlib.ExitStack())
         self.stop_active = stack.enter_context(mock.patch.object(
             self.policy, "stop_active_instance_services",
-            return_value=self.policy.ActiveStopResult(0, {})))
+            return_value=self.policy.ActiveStopResult(0, {}, float("inf"))))
         stack.enter_context(mock.patch.object(
             CONTROL, "_verify_profile_workspace_record",
             side_effect=lambda *_args: self.events.append("verify")))
@@ -550,7 +550,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
             CONTROL, "_check_profile_workspace_overlap",
             side_effect=lambda *_args: self.events.append("overlap")))
         self.query = stack.enter_context(mock.patch.object(
-            CONTROL, "_query_systemd_unit", side_effect=lambda unit: {
+            CONTROL, "_query_systemd_unit", side_effect=lambda unit, **_kwargs: {
                 "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
                 "ControlGroup": f"/system.slice/{unit}"}))
         self.system_vm = stack.enter_context(mock.patch.object(
@@ -558,12 +558,13 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
             side_effect=lambda *_args: use_lifecycle(self.lifecycle)))
         self.stopped = stack.enter_context(mock.patch.object(
             CONTROL, "_require_profile_units_stopped",
-            side_effect=lambda _: self.events.append("stopped")))
+            side_effect=lambda _, **_kwargs: self.events.append("stopped")))
         self.empty = stack.enter_context(mock.patch.object(
             CONTROL, "_require_empty_cgroup_tree",
             side_effect=lambda *a, **kw: self.events.append("empty")))
         self.jobs = stack.enter_context(mock.patch.object(
-            CONTROL, "_check_profile_jobs", side_effect=lambda _: self.events.append("jobs")))
+            CONTROL, "_check_profile_jobs",
+            side_effect=lambda _, **_kwargs: self.events.append("jobs")))
         stack.enter_context(mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value="bind"))
         self.publish = stack.enter_context(mock.patch.object(
             CONTROL, "_publish_profile_dropin",
@@ -594,23 +595,25 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.assertEqual(self.events, ["stopped", "empty", "empty", "empty", "empty",
                                        "jobs", "verify", "overlap", "publish"])
         self.assertEqual(self.empty.call_args_list, [
-            mock.call(f"/system.slice/{unit}", unit=unit)
+            mock.call(f"/system.slice/{unit}", unit=unit, deadline=float("inf"))
             for unit in CONTROL._profile_unit_names(self.instance)])
         self.core.atomic_write_mapping.assert_called_once()
 
     def test_first_assignment_also_proves_no_consumers(self):
         self.mapping["workspace"] = None
         self.commit()
-        self.stopped.assert_called_once_with(self.instance)
+        self.stopped.assert_called_once_with(self.instance, deadline=float("inf"))
 
     def test_pre_stop_cgroups_survive_a_cleared_control_group_property(self):
-        self.query.side_effect = lambda unit: {
+        self.query.side_effect = lambda unit, **_kwargs: {
             "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0",
             "ControlGroup": f"/old.slice/{unit}"}
         self.commit()
         for unit in CONTROL._profile_unit_names(self.instance):
-            self.empty.assert_any_call(f"/old.slice/{unit}", unit=unit)
-            self.empty.assert_any_call(f"/system.slice/{unit}", unit=unit)
+            self.empty.assert_any_call(
+                f"/old.slice/{unit}", unit=unit, deadline=float("inf"))
+            self.empty.assert_any_call(
+                f"/system.slice/{unit}", unit=unit, deadline=float("inf"))
         self.assertEqual(self.empty.call_count, 8)
 
     def test_unknown_consumer_unit_cannot_publish_or_stop_other_units(self):
@@ -622,7 +625,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.assert_unpublished()
 
     def test_failed_restart_clears_failure_only_after_empty_cgroups_and_jobs(self):
-        self.query.side_effect = lambda unit: {
+        self.query.side_effect = lambda unit, **_kwargs: {
             "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
         self.commit(self.old)
         self.assertEqual(self.run.call_args_list[0].args[0],
@@ -631,7 +634,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
                          + ["jobs", "stopped", "jobs", "verify", "overlap", "publish"])
 
     def test_failed_unit_with_old_holders_cannot_hide_its_failure_evidence(self):
-        self.query.side_effect = lambda unit: {
+        self.query.side_effect = lambda unit, **_kwargs: {
             "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
         self.empty.side_effect = CONTROL.Refused("old holder remains")
         with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
@@ -639,7 +642,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.assert_unpublished()
 
     def test_failed_reset_error_prevents_assignment_publication(self):
-        self.query.side_effect = lambda unit: {
+        self.query.side_effect = lambda unit, **_kwargs: {
             "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
         self.run.return_value.returncode = 1
         with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
@@ -651,13 +654,13 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
     def test_unchanged_assignment_proves_revocation_before_restart(self):
         self.commit(self.old)
         self.stop_active.assert_called_once_with(self.instance)
-        self.stopped.assert_called_once_with(self.instance)
+        self.stopped.assert_called_once_with(self.instance, deadline=float("inf"))
         self.assertEqual(self.empty.call_count, 4)
         self.jobs.assert_called_once()
         self.core.atomic_write_mapping.assert_not_called()
 
     def test_stop_failure_preserves_old_assignment(self):
-        self.stop_active.return_value = self.policy.ActiveStopResult(1, {})
+        self.stop_active.return_value = self.policy.ActiveStopResult(1, {}, float("inf"))
         with self.assertRaisesRegex(CONTROL.Refused, "could not stop"):
             self.commit()
         self.assert_unpublished()
@@ -666,6 +669,27 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.stop_active.side_effect = self.policy.InvalidInstance("stop refused")
         with self.assertRaisesRegex(CONTROL.Refused, "could not stop"):
             self.commit()
+        self.assert_unpublished()
+
+    def test_expired_stop_deadline_blocks_workspace_publication(self):
+        self.stop_active.return_value = self.policy.ActiveStopResult(0, {}, 100.0)
+        with (mock.patch.object(CONTROL.time, "monotonic", return_value=100.0),
+              self.assertRaisesRegex(CONTROL.Refused, "all old consumers")):
+            self.commit()
+        self.assertEqual(self.query.call_count, len(CONTROL._profile_unit_names(self.instance)))
+        self.empty.assert_not_called()
+        self.jobs.assert_not_called()
+        self.assert_unpublished()
+
+    def test_workspace_deadline_is_rechecked_between_cgroup_proofs(self):
+        self.stop_active.return_value = self.policy.ActiveStopResult(0, {}, 100.0)
+        clock = [99.0]
+        self.empty.side_effect = lambda *_args, **_kwargs: clock.__setitem__(0, 100.0)
+        with (mock.patch.object(CONTROL.time, "monotonic", side_effect=lambda: clock[0]),
+              self.assertRaisesRegex(CONTROL.Refused, "all old consumers")):
+            self.commit()
+        self.assertEqual(self.empty.call_count, 1)
+        self.jobs.assert_not_called()
         self.assert_unpublished()
 
     def test_live_process_or_pending_job_preserves_old_assignment(self):
@@ -2935,7 +2959,7 @@ server.close()
                 f"ControlGroup=/system.slice/{unit}\n")
 
         with mock.patch.object(CONTROL.subprocess, "run", side_effect=run):
-            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance).returncode, 0)
         units = CONTROL._profile_unit_names(instance)
         self.assertIn(["/usr/bin/systemctl", "stop", *units], calls)
         self.assertEqual(sum(1 for call in calls if "show" in call), 2 * len(units))
@@ -2962,7 +2986,7 @@ server.close()
               mock.patch.object(CONTROL, "_check_unit_jobs") as jobs,
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty,
               mock.patch.object(CONTROL.subprocess, "run") as run):
-            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance).returncode, 0)
         self.assertEqual(query.call_count, len(units))
         self.assertEqual(jobs.call_count, 2)
         self.assertEqual(empty.call_count, len(units) * 2)
@@ -3087,7 +3111,7 @@ server.close()
 
         with (mock.patch.object(CONTROL.subprocess, "run", side_effect=successful_run),
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty):
-            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance).returncode, 0)
         self.assertEqual(
             [call.args[0] for call in empty.call_args_list],
             [f"/system.slice/{unit}" for unit in units])
@@ -3130,6 +3154,89 @@ server.close()
             CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
         empty.assert_not_called()
         cleanup.assert_not_called()
+
+    def test_profile_down_rejects_deadline_expiry_after_final_read_and_during_cgroup_proof(self):
+        owner = pwd.getpwuid(os.getuid())
+        policy = CONTROL._core()._instance_policy()
+
+        for expiry_phase in ("final_state_read", "cgroup_proof"):
+            with self.subTest(expiry_phase=expiry_phase):
+                instance = CONTROL._instance("dev", 1000, "a" * 40)
+                units = CONTROL._profile_unit_names(instance)
+                mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+                clock = [100.0]
+                show_count = [0]
+
+                def systemctl(argv, **_kwargs):
+                    if "list-jobs" in argv:
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if "show" in argv:
+                        show_count[0] += 1
+                        if (expiry_phase == "final_state_read"
+                                and show_count[0] == 2 * len(units)):
+                            clock[0] = 161.0
+                        unit = argv[-1]
+                        state = {
+                            "LoadState": "loaded",
+                            "ActiveState": "inactive",
+                            "MainPID": "0",
+                            "ControlGroup": f"/system.slice/{unit}",
+                        }
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            "".join(f"{key}={value}\n" for key, value in state.items()), "")
+                    self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+                    return subprocess.CompletedProcess(argv, 0)
+
+                def check_cgroup(_path, **_kwargs):
+                    if expiry_phase == "cgroup_proof":
+                        clock[0] = 161.0
+
+                with (mock.patch.object(CONTROL, "_require_owner"),
+                      mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                        side_effect=lambda _name: os.open(
+                                            os.devnull, os.O_RDONLY)),
+                      mock.patch.object(CONTROL, "_load_profile",
+                                        return_value=(None, mapping, instance)),
+                      mock.patch.object(CONTROL, "_optional_stage_reporting",
+                                        return_value=(None, None)),
+                      mock.patch.object(CONTROL.subprocess, "run", side_effect=systemctl),
+                      mock.patch.object(policy.time, "monotonic", side_effect=lambda: clock[0]),
+                      mock.patch.object(CONTROL, "_require_empty_cgroup_tree",
+                                        side_effect=check_cgroup) as empty,
+                      mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts") as cleanup,
+                      self.assertRaisesRegex(CONTROL.Refused, "deadline")):
+                    CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
+                self.assertEqual(empty.call_count,
+                                 1 if expiry_phase == "cgroup_proof" else 0)
+                cleanup.assert_not_called()
+
+    def test_cgroup_walk_honors_stop_deadline_between_filesystem_operations(self):
+        clock = [100.0]
+        opened_fds = []
+
+        def fake_open(_path, _flags, *args, **_kwargs):
+            fd = 100 + len(opened_fds)
+            opened_fds.append(fd)
+            return fd
+
+        def expire_during_read(_fd, _size):
+            clock[0] = 101.0
+            return b""
+
+        with (mock.patch.object(CONTROL.time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(CONTROL.os, "open", side_effect=fake_open),
+              mock.patch.object(CONTROL.os, "read", side_effect=expire_during_read),
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.object(CONTROL.os, "listdir") as listdir,
+              self.assertRaisesRegex(CONTROL.Refused, "deadline")):
+            CONTROL._require_empty_cgroup_tree(
+                "/system.slice/example.service",
+                unit="example.service",
+                deadline=100.5)
+        listdir.assert_not_called()
+        self.assertEqual([call.args[0] for call in close.call_args_list],
+                         [103, 102, 101, 100])
 
     def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
         compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
@@ -3669,7 +3776,7 @@ server.close()
             stop_calls.append(target)
             if stop_error is not None:
                 raise CONTROL.Refused(stop_error)
-            return 0
+            return CONTROL._ProfileStopResult(0, None)
 
         def cleanup_metrics(target):
             events.append("metrics-cleanup")
@@ -4477,8 +4584,9 @@ server.close()
                                 side_effect=AssertionError("fixed down imported candidate runtime")),
               mock.patch.object(CONTROL, "_runtime_manifest",
                                 side_effect=AssertionError("down touched the runtime tree")),
-              mock.patch.object(CONTROL, "_stop_profile_systemd_units",
-                                 side_effect=lambda _instance: events.append("stop") or 0) as stop,
+               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
+                                  side_effect=lambda _instance:
+                                  events.append("stop") or CONTROL._ProfileStopResult(0, None)) as stop,
               mock.patch.object(CONTROL, "_stopped_profile_runtime_directory_absent",
                                 return_value=False),
               mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
@@ -4576,7 +4684,7 @@ server.close()
                 workspace_path=pathlib.Path("/srv/assigned-workspace"))
             mapping = {"runtime": {"sha": "a" * 40},
                        "workspace": {"path": "/srv/assigned-workspace"}}
-            stop = mock.Mock(return_value=0)
+            stop = mock.Mock(return_value=CONTROL._ProfileStopResult(0, None))
             with (mock.patch.object(CONTROL, "RUNTIME_ROOT", runtime_root),
                   mock.patch.object(CONTROL, "_require_owner"),
                   mock.patch.object(CONTROL, "_take_profile_operation_lock",
@@ -4637,12 +4745,32 @@ server.close()
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_systemd_state",
                                 side_effect=["inactive", "inactive", "inactive", "inactive"]),
-              mock.patch.object(CONTROL, "_stop_profile_systemd_units", return_value=1),
+               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
+                                 return_value=CONTROL._ProfileStopResult(1, None)),
               mock.patch.object(CONTROL, "_cleanup_metrics_socket") as cleanup_metrics,
               mock.patch.object(CONTROL, "_stage_reporting", return_value=reporting),
-              self.assertRaisesRegex(CONTROL.Refused, "graceful stop failed")):
+             self.assertRaisesRegex(CONTROL.Refused, "graceful stop failed")):
             CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
         cleanup_metrics.assert_not_called()
+
+    def test_profile_down_rechecks_stop_deadline_before_artifact_cleanup(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_optional_stage_reporting",
+                                return_value=(None, None)),
+              mock.patch.object(CONTROL, "_stop_profile_systemd_units",
+                                return_value=CONTROL._ProfileStopResult(0, 100.0)),
+              mock.patch.object(CONTROL.time, "monotonic", return_value=100.0),
+              mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts") as cleanup,
+              self.assertRaisesRegex(CONTROL.Refused, "deadline")):
+            CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
+        cleanup.assert_not_called()
 
     def test_profile_down_continues_when_shared_reporter_is_absent(self):
         owner = pwd.getpwuid(os.getuid())
@@ -4660,8 +4788,9 @@ server.close()
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_systemd_state",
                                 side_effect=["inactive", "inactive", "inactive", "inactive"]),
-              mock.patch.object(CONTROL, "_stop_profile_systemd_units",
-                                side_effect=lambda _instance: events.append("stop") or 0),
+               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
+                                 side_effect=lambda _instance:
+                                 events.append("stop") or CONTROL._ProfileStopResult(0, None)),
               mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts",
                                  side_effect=lambda _instance, **_kwargs:
                                  events.append("cleanup")),

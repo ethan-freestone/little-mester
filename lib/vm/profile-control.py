@@ -4093,13 +4093,21 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
     if returncode:
         raise Refused("workspace assignment could not stop old consumers")
     try:
-        stopped_states = {unit: _query_systemd_unit(unit) for unit in units}
+        deadline = stop_result.deadline
+        stopped_states = {}
+        for unit in units:
+            _stop_deadline_remaining(
+                deadline, action="workspace stopped-unit verification")
+            state = _query_systemd_unit(unit, deadline=deadline)
+            _stop_deadline_remaining(
+                deadline, action="workspace stopped-unit verification")
+            stopped_states[unit] = state
         if any(state["LoadState"] != "loaded" or state["ActiveState"] not in ("inactive", "failed")
                or state["MainPID"] != "0" for state in stopped_states.values()):
             raise Refused("workspace consumers remain active or ambiguous after stop")
         failed = [unit for unit, state in stopped_states.items() if state["ActiveState"] == "failed"]
         if not failed:
-            _require_profile_units_stopped(instance)
+            _require_profile_units_stopped(instance, deadline=deadline)
         # systemd may clear ControlGroup once inactive. Inspect the captured
         # pre-stop path as well as the current renderer's fixed slice fallback.
         # Do not assume an older effective unit could never use another slice.
@@ -4107,21 +4115,31 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
             paths = {f"/system.slice/{unit}", previous_cgroups[unit],
                      stopped_states[unit]["ControlGroup"]} - {""}
             for path in sorted(paths):
-                _require_empty_cgroup_tree(path, unit=unit)
-        _check_profile_jobs(units)
+                _stop_deadline_remaining(
+                    deadline, action="workspace cgroup revocation proof")
+                _require_empty_cgroup_tree(path, unit=unit, deadline=deadline)
+                _stop_deadline_remaining(
+                    deadline, action="workspace cgroup revocation proof")
+        _check_profile_jobs(units, deadline=deadline)
         if failed:
             # A stop can leave a failed unit failed. Clear that state only
             # after all old holders/jobs/ports have been proved gone, then
             # independently require the same inactive postcondition as a
             # normal stopped start. Never mask live failed-unit evidence.
-            _assert_profile_ports_unbound(instance)
+            _assert_profile_ports_unbound(instance, deadline=deadline)
+            remaining = _stop_deadline_remaining(
+                deadline, action="workspace failure-state reset")
             reset = subprocess.run(["/usr/bin/systemctl", "reset-failed", *failed],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=10, check=False)
+                                   stderr=subprocess.DEVNULL,
+                                   timeout=min(10, remaining), check=False)
+            _stop_deadline_remaining(
+                deadline, action="workspace failure-state reset")
             if reset.returncode:
                 raise Refused("workspace consumer failure state could not be reset")
-            _require_profile_units_stopped(instance)
-            _check_profile_jobs(units)
+            _require_profile_units_stopped(instance, deadline=deadline)
+            _check_profile_jobs(units, deadline=deadline)
+        _stop_deadline_remaining(deadline, action="workspace revocation proof")
     except Refused as error:
         raise Refused("workspace assignment requires all old consumers to be gone") from error
     updated = json.loads(json.dumps(mapping))
@@ -5702,7 +5720,13 @@ def _profile_unit_names(instance) -> tuple[str, ...]:
     return tuple(getattr(instance, f"{role}_unit") for role in PROFILE_UNIT_ROLES)
 
 
-def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
+@dataclasses.dataclass(frozen=True)
+class _ProfileStopResult:
+    returncode: int
+    deadline: float | None
+
+
+def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> _ProfileStopResult:
     """Stop the derived profile unit graph without importing runtime code."""
     if type(timeout) not in (int, float) or not 0 < timeout <= 120:
         raise Refused("profile systemd shutdown bounds are invalid")
@@ -5740,11 +5764,13 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
         _check_unit_jobs(units, action="profile shutdown absence recheck")
         for unit in units:
             _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
-        return 0
+        return _ProfileStopResult(0, None)
     except policy.InvalidInstance as error:
         raise Refused(f"profile systemd shutdown was refused: {error}") from error
 
     for unit in units:
+        _stop_deadline_remaining(
+            stop_result.deadline, action="profile shutdown cgroup verification")
         state = stop_result.states[unit]
         if (state["LoadState"] != "loaded"
                 or state["ActiveState"] not in ("inactive", "failed")
@@ -5754,19 +5780,26 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
         cgroup = state["ControlGroup"] or expected_cgroup
         if cgroup != expected_cgroup:
             raise Refused(f"profile service cgroup changed during shutdown ({unit})")
-        _require_empty_cgroup_tree(cgroup, unit=unit)
-    return stop_result.returncode
+        _require_empty_cgroup_tree(
+            cgroup, unit=unit, deadline=stop_result.deadline)
+        _stop_deadline_remaining(
+            stop_result.deadline, action="profile shutdown cgroup verification")
+    return _ProfileStopResult(stop_result.returncode, stop_result.deadline)
 
 
-def _require_profile_units_stopped(instance) -> None:
+def _require_profile_units_stopped(instance, *,
+                                   deadline: float | None = None) -> None:
     units = _profile_unit_names(instance)
     for unit in units:
+        _stop_deadline_remaining(deadline, action="profile stopped-unit verification")
         try:
-            _systemd_removal_state(unit, missing_authorized=False)
+            _systemd_removal_state(
+                unit, missing_authorized=False, deadline=deadline)
         except Refused as error:
             raise Refused(f"profile reset requires known inactive, unmasked units ({unit})") from error
-    _check_profile_jobs(units)
-    _assert_profile_ports_unbound(instance)
+    _check_profile_jobs(units, deadline=deadline)
+    _assert_profile_ports_unbound(instance, deadline=deadline)
+    _stop_deadline_remaining(deadline, action="profile stopped-unit verification")
 
 
 PROFILE_RESET_ARTIFACT_MODES = {
@@ -6552,15 +6585,28 @@ def _remove_workspace_dropin(instance, mapping: dict, *, identity: dict | None,
         _fsync_directory(path.parent.parent)
 
 
-def _check_profile_jobs(units: tuple[str, ...]) -> None:
-    _check_unit_jobs(units, action="profile removal")
+def _stop_deadline_remaining(deadline: float | None, *, action: str) -> float | None:
+    """Return remaining shutdown budget, refusing every post-deadline action."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused(f"{action} exceeded the systemd stop deadline")
+    return remaining
 
 
-def _check_unit_jobs(units: tuple[str, ...], *, action: str) -> None:
+def _check_profile_jobs(units: tuple[str, ...], *, deadline: float | None = None) -> None:
+    _check_unit_jobs(units, action="profile removal", deadline=deadline)
+
+
+def _check_unit_jobs(units: tuple[str, ...], *, action: str,
+                     deadline: float | None = None) -> None:
+    remaining = _stop_deadline_remaining(deadline, action=action)
     jobs = subprocess.run(
         ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=10, check=False)
+        text=True, timeout=10 if remaining is None else min(10, remaining), check=False)
+    _stop_deadline_remaining(deadline, action=action)
     if jobs.returncode:
         raise Refused(f"cannot verify systemd jobs during {action}")
     busy = sorted({unit for unit in units
@@ -6593,28 +6639,33 @@ def _wait_profile_start_handoff(unit: str) -> tuple[str, bool]:
         time.sleep(0.05)
 
 
-def _systemd_removal_state(unit: str, *, missing_authorized: bool) -> None:
-    values = _query_systemd_unit(unit)
+def _systemd_removal_state(unit: str, *, missing_authorized: bool,
+                           deadline: float | None = None) -> None:
+    values = _query_systemd_unit(unit, deadline=deadline)
     load_state = values.get("LoadState")
     if load_state == "not-found":
         if not missing_authorized:
             raise Refused(f"profile unit was absent before its durable removal intent ({unit})")
-        _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+        _require_empty_cgroup_tree(
+            f"/system.slice/{unit}", unit=unit, deadline=deadline)
         return
     if (load_state != "loaded" or values.get("ActiveState") != "inactive"
             or values.get("MainPID") != "0"):
         raise Refused(f"profile unit remains active, transitioning, or ambiguous ({unit})")
     cgroup = values.get("ControlGroup", "")
     if cgroup:
-        _require_empty_cgroup_tree(cgroup, unit=unit)
+        _require_empty_cgroup_tree(cgroup, unit=unit, deadline=deadline)
 
 
-def _query_systemd_unit(unit: str) -> dict[str, str]:
+def _query_systemd_unit(unit: str, *, deadline: float | None = None) -> dict[str, str]:
+    remaining = _stop_deadline_remaining(
+        deadline, action=f"profile systemd state proof ({unit})")
     result = subprocess.run(
         ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
          "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=10, check=False)
+        text=True, timeout=10 if remaining is None else min(10, remaining), check=False)
+    _stop_deadline_remaining(deadline, action=f"profile systemd state proof ({unit})")
     if result.returncode:
         raise Refused(f"could not verify profile unit state ({unit})")
     values: dict[str, str] = {}
@@ -6867,11 +6918,14 @@ def _admit_profile_start(core, requested_mapping: dict, requested_instance) -> N
             f"{mem_available}; active profiles: {names}")
 
 
-def _require_empty_cgroup_tree(cgroup: str, *, unit: str) -> None:
+def _require_empty_cgroup_tree(cgroup: str, *, unit: str,
+                               deadline: float | None = None) -> None:
     parsed = pathlib.PurePosixPath(cgroup)
     if (not parsed.is_absolute() or ".." in parsed.parts
             or any(part in ("", ".") for part in parsed.parts[1:])):
         raise Refused(f"profile unit has an invalid cgroup ({unit})")
+    action = f"profile unit cgroup proof ({unit})"
+    _stop_deadline_remaining(deadline, action=action)
     try:
         root_fd = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY
                           | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -6880,22 +6934,28 @@ def _require_empty_cgroup_tree(cgroup: str, *, unit: str) -> None:
     current_fd = root_fd
     opened: list[int] = []
     try:
+        _stop_deadline_remaining(deadline, action=action)
         for component in parsed.parts[1:]:
+            _stop_deadline_remaining(deadline, action=action)
             try:
                 current_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
                                      | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
             except FileNotFoundError:
+                _stop_deadline_remaining(deadline, action=action)
                 return
             except OSError as error:
                 raise Refused(f"profile unit cgroup has an unsafe path ({unit})") from error
             opened.append(current_fd)
+            _stop_deadline_remaining(deadline, action=action)
         pending = [current_fd]
         visited = 0
         while pending:
+            _stop_deadline_remaining(deadline, action=action)
             directory_fd = pending.pop()
             visited += 1
             if visited > 4096:
                 raise Refused(f"profile unit cgroup tree exceeds its fixed bound ({unit})")
+            _stop_deadline_remaining(deadline, action=action)
             try:
                 procs_fd = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW
                                    | os.O_CLOEXEC, dir_fd=directory_fd)
@@ -6904,29 +6964,36 @@ def _require_empty_cgroup_tree(cgroup: str, *, unit: str) -> None:
             except OSError as error:
                 raise Refused(f"profile unit cgroup process list is unsafe ({unit})") from error
             try:
+                _stop_deadline_remaining(deadline, action=action)
                 pids = os.read(procs_fd, 1024 * 1024 + 1)
             finally:
                 os.close(procs_fd)
+            _stop_deadline_remaining(deadline, action=action)
             if len(pids) > 1024 * 1024 or pids.strip():
                 raise Refused(f"profile unit cgroup still has processes ({unit})")
             try:
                 names = os.listdir(directory_fd)
             except OSError as error:
                 raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+            _stop_deadline_remaining(deadline, action=action)
             for name in names:
+                _stop_deadline_remaining(deadline, action=action)
                 try:
                     info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                 except OSError as error:
                     raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+                _stop_deadline_remaining(deadline, action=action)
                 if stat.S_ISLNK(info.st_mode):
                     raise Refused(f"profile unit cgroup contains a symbolic link ({unit})")
                 if stat.S_ISDIR(info.st_mode):
+                    _stop_deadline_remaining(deadline, action=action)
                     try:
                         child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
                                            | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
                     except OSError as error:
                         raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
                     opened.append(child_fd)
+                    _stop_deadline_remaining(deadline, action=action)
                     pending.append(child_fd)
     finally:
         for fd in reversed(opened):
@@ -6948,14 +7015,16 @@ def _require_removal_units_stopped(mapping: dict, instance, order: list[str]) ->
     _assert_profile_ports_unbound(instance)
 
 
-def _assert_profile_ports_unbound(instance) -> None:
+def _assert_profile_ports_unbound(instance, *, deadline: float | None = None) -> None:
     expected_ports = {instance.ssh_port, instance.proxy_port, instance.metrics_port}
     observed: set[int] = set()
     for table in (pathlib.Path("/proc/net/tcp"), pathlib.Path("/proc/net/tcp6")):
+        _stop_deadline_remaining(deadline, action="profile endpoint proof")
         try:
             lines = table.read_text(encoding="ascii").splitlines()
         except OSError as error:
             raise Refused("cannot verify profile TCP endpoint listeners") from error
+        _stop_deadline_remaining(deadline, action="profile endpoint proof")
         if not lines or not lines[0].lstrip().startswith("sl"):
             raise Refused("profile TCP endpoint table is malformed")
         for line in lines[1:]:
@@ -8051,8 +8120,10 @@ def _rollback_failed_profile_start(instance, mapping: dict, startup_error: BaseE
 
     try:
         stop_result = _stop_profile_systemd_units(instance)
-        if stop_result:
+        if stop_result.returncode:
             raise Refused("fixed profile stop graph returned a nonzero status")
+        _stop_deadline_remaining(
+            stop_result.deadline, action="profile rollback before artifact cleanup")
         _cleanup_stopped_profile_artifacts(instance)
         _remove_readiness_credentials(
             _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
@@ -8380,9 +8451,11 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         with _best_effort_timed_stage(
                 timer, reporting.Stage.PROFILE_GRACEFUL_SHUTDOWN
                 if reporting is not None else None):
-            returncode = _stop_profile_systemd_units(instance)
-            if returncode:
+            stop_result = _stop_profile_systemd_units(instance)
+            if stop_result.returncode:
                 raise Refused("named profile graceful stop failed; evidence was retained")
+            _stop_deadline_remaining(
+                stop_result.deadline, action="profile down before artifact cleanup")
         with _best_effort_timed_stage(
                 timer, reporting.Stage.PROFILE_FINAL_CLEANUP
                 if reporting is not None else None):
