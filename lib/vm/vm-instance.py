@@ -34,6 +34,14 @@ class InvalidInstance(ValueError):
     """A protected instance record cannot safely describe a VM instance."""
 
 
+class SystemdGraphAbsent(InvalidInstance):
+    """An active-only stop found a complete absent graph before side effects."""
+
+    def __init__(self, states: dict[str, dict[str, str]]):
+        super().__init__("VM shutdown graph is completely absent")
+        self.states = states
+
+
 def _socket_metadata(info, *, uid: int, gid: int,
                      modes: tuple[int, ...] = (0o600, 0o700)):
     """Validate one captured private QMP socket stat result without following links."""
@@ -531,8 +539,18 @@ def _require_no_systemd_unit_jobs(units: tuple[str, ...]) -> None:
         raise InvalidInstance("VM shutdown is blocked by a pending systemd job")
 
 
-def _stop_instance_services(instance: object, *, privileged: bool, timeout: float,
-                            allow_confirmed_absence: bool) -> int:
+@dataclasses.dataclass(frozen=True)
+class ActiveStopResult:
+    """Status and deadline-checked state proof for a loaded service graph."""
+
+    returncode: int
+    states: dict[str, dict[str, str]]
+
+
+def _stop_instance_services(
+        instance: object, *, privileged: bool, timeout: float,
+        allow_confirmed_absence: bool,
+) -> tuple[int, dict[str, dict[str, str]]]:
     """Run under the caller's existing lock; this policy acquires no locks."""
     units = systemd_unit_names(instance)
     if (type(privileged) is not bool or type(timeout) not in (int, float)
@@ -549,7 +567,7 @@ def _stop_instance_services(instance: object, *, privileged: bool, timeout: floa
     ]
     if all(absent):
         if not allow_confirmed_absence:
-            raise InvalidInstance("VM shutdown graph is no longer completely loaded")
+            raise SystemdGraphAbsent(initial)
         _require_no_systemd_unit_jobs(units)
         repeated = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
         if not all(state["LoadState"] == "not-found"
@@ -559,7 +577,7 @@ def _stop_instance_services(instance: object, *, privileged: bool, timeout: floa
                    for state in repeated.values()):
             raise InvalidInstance("VM service appeared during confirmed-absence shutdown")
         _require_no_systemd_unit_jobs(units)
-        return 0
+        return 0, repeated
     if any(absent):
         raise InvalidInstance("VM shutdown found a partial or changing unit graph")
 
@@ -580,6 +598,7 @@ def _stop_instance_services(instance: object, *, privileged: bool, timeout: floa
     except subprocess.TimeoutExpired as error:
         raise InvalidInstance("systemd did not complete the full VM stop transaction") from error
 
+    stopped: dict[str, dict[str, str]] = {}
     for unit in units:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -591,19 +610,22 @@ def _stop_instance_services(instance: object, *, privileged: bool, timeout: floa
                 or state["MainPID"] != "0"):
             raise InvalidInstance(
                 f"systemd stop transaction did not stop all VM services: {unit}")
-    return result.returncode
+        stopped[unit] = state
+    return result.returncode, stopped
 
 
 def stop_instance_services(instance: object, *, privileged: bool = False,
                            timeout: float = 60) -> int:
     """Idempotently stop a canonical fixed or profile service graph."""
-    return _stop_instance_services(
+    returncode, _states = _stop_instance_services(
         instance, privileged=privileged, timeout=timeout,
         allow_confirmed_absence=True)
+    return returncode
 
 
-def stop_active_instance_services(instance: object, *, timeout: float = 60) -> int:
+def stop_active_instance_services(instance: object, *, timeout: float = 60) -> ActiveStopResult:
     """Stop only a completely loaded profile graph after caller-specific preflight."""
-    return _stop_instance_services(
+    returncode, states = _stop_instance_services(
         instance, privileged=False, timeout=timeout,
         allow_confirmed_absence=False)
+    return ActiveStopResult(returncode, states)

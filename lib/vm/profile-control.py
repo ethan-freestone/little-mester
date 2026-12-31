@@ -4086,9 +4086,10 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
     with _system_vm_lease(instance, mapping):
         policy = core._instance_policy()
         try:
-            returncode = policy.stop_active_instance_services(instance)
+            stop_result = policy.stop_active_instance_services(instance)
         except policy.InvalidInstance as error:
             raise Refused("workspace assignment could not stop old consumers") from error
+        returncode = stop_result.returncode
     if returncode:
         raise Refused("workspace assignment could not stop old consumers")
     try:
@@ -5713,15 +5714,20 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
     if getattr(instance, "kind", None) != "profile":
         raise Refused("profile systemd shutdown requires a named profile instance")
 
-    initial = {unit: _query_systemd_unit(unit) for unit in units}
-    absent = [state["LoadState"] == "not-found"
-              and state["ActiveState"] == "inactive"
-              and state["MainPID"] == "0" and state["ControlGroup"] == ""
-              for state in initial.values()]
-    if all(absent):
+    try:
+        stop_result = policy.stop_active_instance_services(instance, timeout=timeout)
+    except policy.SystemdGraphAbsent as error:
         # A no-op is allowed only when systemd confirms the complete fixed
         # graph is absent, no matching job is pending, and no process remains
-        # in any stale unit cgroup. Repeat the proof to catch load/job races.
+        # in any stale unit cgroup. The shared policy's first complete-absence
+        # state proof replaces a profile-only preflight; repeat after the first
+        # cgroup traversal to catch load/job races.
+        initial = error.states
+        if not all(state["LoadState"] == "not-found"
+                   and state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
+                   for state in initial.values()):
+            raise Refused("profile unit absence proof was incomplete")
         _check_unit_jobs(units, action="profile shutdown absence check")
         for unit in units:
             _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
@@ -5735,25 +5741,21 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
         for unit in units:
             _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
         return 0
-    if any(state["LoadState"] == "not-found" for state in initial.values()):
-        raise Refused("profile shutdown found a partial or changing unit graph")
-
-    try:
-        returncode = policy.stop_active_instance_services(instance, timeout=timeout)
     except policy.InvalidInstance as error:
         raise Refused(f"profile systemd shutdown was refused: {error}") from error
 
     for unit in units:
-        state = _query_systemd_unit(unit)
+        state = stop_result.states[unit]
         if (state["LoadState"] != "loaded"
                 or state["ActiveState"] not in ("inactive", "failed")
                 or state["MainPID"] != "0"):
             raise Refused(f"systemd stop transaction did not stop all profile services: {unit}")
-        cgroup = f"/system.slice/{unit}"
-        if state["ControlGroup"] != cgroup:
+        expected_cgroup = f"/system.slice/{unit}"
+        cgroup = state["ControlGroup"] or expected_cgroup
+        if cgroup != expected_cgroup:
             raise Refused(f"profile service cgroup changed during shutdown ({unit})")
         _require_empty_cgroup_tree(cgroup, unit=unit)
-    return returncode
+    return stop_result.returncode
 
 
 def _require_profile_units_stopped(instance) -> None:

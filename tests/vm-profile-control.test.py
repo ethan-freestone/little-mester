@@ -541,7 +541,8 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.events = []
         stack = self.enterContext(contextlib.ExitStack())
         self.stop_active = stack.enter_context(mock.patch.object(
-            self.policy, "stop_active_instance_services", return_value=0))
+            self.policy, "stop_active_instance_services",
+            return_value=self.policy.ActiveStopResult(0, {})))
         stack.enter_context(mock.patch.object(
             CONTROL, "_verify_profile_workspace_record",
             side_effect=lambda *_args: self.events.append("verify")))
@@ -656,7 +657,7 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.core.atomic_write_mapping.assert_not_called()
 
     def test_stop_failure_preserves_old_assignment(self):
-        self.stop_active.return_value = 1
+        self.stop_active.return_value = self.policy.ActiveStopResult(1, {})
         with self.assertRaisesRegex(CONTROL.Refused, "could not stop"):
             self.commit()
         self.assert_unpublished()
@@ -2937,7 +2938,7 @@ server.close()
             self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
         units = CONTROL._profile_unit_names(instance)
         self.assertIn(["/usr/bin/systemctl", "stop", *units], calls)
-        self.assertEqual(sum(1 for call in calls if "show" in call), 4 * len(units))
+        self.assertEqual(sum(1 for call in calls if "show" in call), 2 * len(units))
 
         foreign = dataclasses.replace(instance, vm_unit="not-a-profile.service")
         with mock.patch.object(CONTROL.subprocess, "run") as run:
@@ -2950,27 +2951,38 @@ server.close()
         units = CONTROL._profile_unit_names(instance)
         absent = {"LoadState": "not-found", "ActiveState": "inactive",
                   "MainPID": "0", "ControlGroup": ""}
-        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent) as query,
+        core = CONTROL._core()
+        policy = core._instance_policy()
+        absent_graph = policy.SystemdGraphAbsent({unit: absent for unit in units})
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(core, "_instance_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent) as query,
+              mock.patch.object(policy, "stop_active_instance_services",
+                                side_effect=absent_graph),
               mock.patch.object(CONTROL, "_check_unit_jobs") as jobs,
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty,
               mock.patch.object(CONTROL.subprocess, "run") as run):
             self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
-        self.assertEqual(query.call_count, len(units) * 2)
+        self.assertEqual(query.call_count, len(units))
         self.assertEqual(jobs.call_count, 2)
         self.assertEqual(empty.call_count, len(units) * 2)
         run.assert_not_called()
 
-        mixed = {unit: absent for unit in units}
-        mixed[units[0]] = {"LoadState": "loaded", "ActiveState": "inactive",
-                           "MainPID": "0", "ControlGroup": f"/system.slice/{units[0]}"}
-        with (mock.patch.object(CONTROL, "_query_systemd_unit",
-                                side_effect=lambda unit: mixed[unit]),
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(core, "_instance_policy", return_value=policy),
+              mock.patch.object(policy, "stop_active_instance_services",
+                                side_effect=policy.InvalidInstance(
+                                    "VM shutdown found a partial or changing unit graph")),
               mock.patch.object(CONTROL, "_check_unit_jobs") as jobs,
               self.assertRaisesRegex(CONTROL.Refused, "partial or changing unit graph")):
             CONTROL._stop_profile_systemd_units(instance)
         jobs.assert_not_called()
 
-        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent),
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(core, "_instance_policy", return_value=policy),
+              mock.patch.object(policy, "stop_active_instance_services",
+                                side_effect=absent_graph),
+              mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent),
               mock.patch.object(CONTROL, "_check_unit_jobs"),
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree",
                                 side_effect=CONTROL.Refused("unsafe cgroup")),
@@ -2988,11 +3000,17 @@ server.close()
             for unit in units
         }
 
-        states = ([absent] * len(units)
-                  + [loaded[units[0]]]
-                  + [absent] * (len(units) - 1))
-        with (mock.patch.object(CONTROL, "_query_systemd_unit",
-                                side_effect=lambda _unit: states.pop(0)),
+        core = CONTROL._core()
+        policy = core._instance_policy()
+        absent_graph = policy.SystemdGraphAbsent({unit: absent for unit in units})
+        repeated_states = iter(
+            [loaded[units[0]]] + [absent] * (len(units) - 1))
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(core, "_instance_policy", return_value=policy),
+              mock.patch.object(policy, "stop_active_instance_services",
+                                side_effect=absent_graph),
+              mock.patch.object(CONTROL, "_query_systemd_unit",
+                                side_effect=lambda _unit: next(repeated_states)),
               mock.patch.object(CONTROL, "_check_unit_jobs"),
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree"),
               mock.patch.object(CONTROL.subprocess, "run") as run,
@@ -3000,8 +3018,8 @@ server.close()
             CONTROL._stop_profile_systemd_units(instance)
         run.assert_not_called()
 
-        # The profile preflight sees a complete loaded graph, then a unit goes
-        # missing before the shared transaction's own state read.
+        # The common transaction itself refuses a graph that becomes partial
+        # before its first policy state proof.
         calls = []
 
         def raced_run(argv, **_kwargs):
@@ -3014,40 +3032,104 @@ server.close()
                 return subprocess.CompletedProcess(argv, 0, output, "")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        initial_reads = iter([loaded[unit] for unit in units])
-        with (mock.patch.object(CONTROL, "_query_systemd_unit",
-                                side_effect=lambda unit: next(initial_reads)),
-              mock.patch.object(CONTROL.subprocess, "run", side_effect=raced_run),
+        with (mock.patch.object(CONTROL.subprocess, "run", side_effect=raced_run),
               self.assertRaisesRegex(CONTROL.Refused, "partial")):
             CONTROL._stop_profile_systemd_units(instance)
         self.assertFalse(any("stop" in argv for argv in calls))
 
-        # A successful systemctl result is not enough: profile ControlGroup
-        # identity remains an exact postcondition before cgroup cleanup.
-        final_reads = iter(
-            [loaded[unit] for unit in units]
-            + [loaded[unit] for unit in units[:-1]]
-            + [{**loaded[units[-1]], "ControlGroup": "/system.slice/foreign.service"}])
-
+        # A successful systemctl result is not enough: the state returned by
+        # the deadline-bounded shared stop must still prove the exact profile
+        # cgroup before the recursive process proof.
+        show_count = {unit: 0 for unit in units}
         def successful_run(argv, **_kwargs):
             if "list-jobs" in argv:
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if "show" in argv:
-                state = loaded[argv[-1]]
+                unit = argv[-1]
+                show_count[unit] += 1
+                state = loaded[unit]
+                if unit == units[-1] and show_count[unit] == 2:
+                    state = {**state, "ControlGroup": "/system.slice/foreign.service"}
                 return subprocess.CompletedProcess(
                     argv, 0, "".join(f"{key}={value}\n" for key, value in state.items()), "")
             self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
             return subprocess.CompletedProcess(argv, 0)
 
-        with (mock.patch.object(CONTROL, "_query_systemd_unit",
-                                side_effect=lambda unit: next(final_reads)),
-              mock.patch.object(CONTROL.subprocess, "run", side_effect=successful_run),
+        with (mock.patch.object(CONTROL.subprocess, "run", side_effect=successful_run),
               mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty,
               self.assertRaisesRegex(CONTROL.Refused, "cgroup changed")):
             CONTROL._stop_profile_systemd_units(instance)
         self.assertEqual(
             [call.args[0] for call in empty.call_args_list],
             [f"/system.slice/{unit}" for unit in units[:-1]])
+
+    def test_profile_stop_uses_canonical_cgroup_when_systemd_clears_property(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        units = CONTROL._profile_unit_names(instance)
+        show_count = {unit: 0 for unit in units}
+
+        def successful_run(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                unit = argv[-1]
+                show_count[unit] += 1
+                state = {
+                    "LoadState": "loaded",
+                    "ActiveState": "inactive",
+                    "MainPID": "0",
+                    "ControlGroup": "" if show_count[unit] == 2 else f"/system.slice/{unit}",
+                }
+                return subprocess.CompletedProcess(
+                    argv, 0, "".join(f"{key}={value}\n" for key, value in state.items()), "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (mock.patch.object(CONTROL.subprocess, "run", side_effect=successful_run),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty):
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+        self.assertEqual(
+            [call.args[0] for call in empty.call_args_list],
+            [f"/system.slice/{unit}" for unit in units])
+
+    def test_profile_stop_deadline_exhaustion_prevents_cgroup_proof(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        units = CONTROL._profile_unit_names(instance)
+        owner = pwd.getpwuid(os.getuid())
+        mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+
+        def slow_stop(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                unit = argv[-1]
+                state = {
+                    "LoadState": "loaded",
+                    "ActiveState": "inactive",
+                    "MainPID": "0",
+                    "ControlGroup": f"/system.slice/{unit}",
+                }
+                return subprocess.CompletedProcess(
+                    argv, 0, "".join(f"{key}={value}\n" for key, value in state.items()), "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            return subprocess.CompletedProcess(argv, 0)
+
+        policy = CONTROL._core()._instance_policy()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_optional_stage_reporting",
+                                return_value=(None, None)),
+              mock.patch.object(CONTROL.subprocess, "run", side_effect=slow_stop),
+              mock.patch.object(policy.time, "monotonic", side_effect=(100.0, 161.0)),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty,
+              mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts") as cleanup,
+              self.assertRaisesRegex(CONTROL.Refused, "deadline")):
+            CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
+        empty.assert_not_called()
+        cleanup.assert_not_called()
 
     def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
         compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
@@ -4408,6 +4490,67 @@ server.close()
         stop.assert_called_once_with(instance)
         cleanup.assert_called_once_with(instance)
         self.assertLess(events.index("stop"), events.index("metrics-cleanup"))
+
+    def test_profile_down_accepts_cleared_cgroup_but_refuses_foreign_cgroup_before_cleanup(self):
+        def run_down(final_cgroup, *, expect_success):
+            instance = CONTROL._instance("dev", 1000, "a" * 40)
+            units = CONTROL._profile_unit_names(instance)
+            mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+            show_count = {unit: 0 for unit in units}
+            checked_cgroups = []
+
+            def systemctl(argv, **_kwargs):
+                if "list-jobs" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if "show" in argv:
+                    unit = argv[-1]
+                    show_count[unit] += 1
+                    cgroup = f"/system.slice/{unit}"
+                    if show_count[unit] == 2 and unit == units[-1]:
+                        cgroup = final_cgroup
+                    state = {
+                        "LoadState": "loaded",
+                        "ActiveState": "inactive",
+                        "MainPID": "0",
+                        "ControlGroup": cgroup,
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, "".join(f"{key}={value}\n" for key, value in state.items()), "")
+                self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+                return subprocess.CompletedProcess(argv, 0)
+
+            owner = pwd.getpwuid(os.getuid())
+            with (mock.patch.object(CONTROL, "_require_owner"),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                    side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+                  mock.patch.object(CONTROL, "_load_profile",
+                                    return_value=(None, mapping, instance)),
+                  mock.patch.object(CONTROL, "_optional_stage_reporting",
+                                    return_value=(None, None)),
+                  mock.patch.object(CONTROL.subprocess, "run", side_effect=systemctl),
+                  mock.patch.object(CONTROL, "_require_empty_cgroup_tree",
+                                    side_effect=lambda path, **_kwargs:
+                                    checked_cgroups.append(path)),
+                  mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts") as cleanup):
+                if expect_success:
+                    self.assertEqual(
+                        CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
+                else:
+                    with self.assertRaisesRegex(CONTROL.Refused, "cgroup changed"):
+                        CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
+            if expect_success:
+                cleanup.assert_called_once_with(instance, allow_missing_runtime=True)
+                self.assertEqual(
+                    checked_cgroups, [f"/system.slice/{unit}" for unit in units])
+            else:
+                cleanup.assert_not_called()
+                self.assertEqual(
+                    checked_cgroups, [f"/system.slice/{unit}" for unit in units[:-1]])
+
+        with self.subTest(control_group="cleared"):
+            run_down("", expect_success=True)
+        with self.subTest(control_group="foreign"):
+            run_down("/system.slice/foreign.service", expect_success=False)
 
     def test_assigned_stopped_profile_down_is_idempotent_before_runtime_recreation(self):
         owner = pwd.getpwuid(os.getuid())

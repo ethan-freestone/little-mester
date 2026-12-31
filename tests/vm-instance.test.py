@@ -213,7 +213,8 @@ class InstanceDescriptorTests(unittest.TestCase):
 
         with mock.patch.object(instance_module.subprocess, "run", side_effect=systemctl):
             self.assertEqual(
-                instance_module.stop_active_instance_services(instance, timeout=20), 7)
+                instance_module.stop_active_instance_services(
+                    instance, timeout=20).returncode, 7)
         stop_index = next(index for index, argv in enumerate(events) if "stop" in argv)
         self.assertGreater(stop_index, 0)
         self.assertEqual(events[stop_index - 1][1], "list-jobs")
@@ -279,6 +280,25 @@ class InstanceDescriptorTests(unittest.TestCase):
         with (mock.patch.object(instance_module.subprocess, "run", side_effect=pending),
               self.assertRaisesRegex(instance_module.InvalidInstance, "pending systemd job")):
             instance_module.stop_active_instance_services(instance)
+
+    def test_shared_profile_active_stop_returns_complete_absence_proof_before_jobs(self):
+        instance = self.profile()
+        units = instance_module.systemd_unit_names(instance)
+        calls = []
+
+        def absent(argv, **_kwargs):
+            calls.append(argv)
+            self.assertIn("show", argv)
+            return subprocess.CompletedProcess(
+                argv, 0, self._state(argv[-1], load="not-found"), "")
+
+        with mock.patch.object(instance_module.subprocess, "run", side_effect=absent):
+            with self.assertRaises(instance_module.SystemdGraphAbsent) as raised:
+                instance_module.stop_active_instance_services(instance)
+        self.assertEqual(set(raised.exception.states), set(units))
+        self.assertTrue(all(state["LoadState"] == "not-found"
+                            for state in raised.exception.states.values()))
+        self.assertEqual(len(calls), len(units))
 
     def test_shared_stop_refuses_residual_service_after_successful_stop(self):
         instance = instance_module.Instance.singleton()

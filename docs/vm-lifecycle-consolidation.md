@@ -77,10 +77,15 @@ supervisor transition rather than a systemd MainPID.
 Fixed and named-profile shutdown now share the validated-instance systemd
 transaction in `vm-instance.py`: canonical closed unit graphs, bounded state
 reads, pending-job refusal, one complete stop request, and final stopped-state
-verification. The fixed route uses its root-installed policy and retains
-`sudo -n`; profile `down` uses the copy in the fixed signed-control bundle and
-does not load the selected candidate runtime. Profile control still owns its
-stronger confirmed-absence cgroup proofs and exact post-stop cgroup check.
+verification. The shared result carries the final deadline-checked state proof,
+so profile control does not repeat post-stop systemd reads. A complete absent
+graph returns its first proof for profile-specific repeated job/cgroup checks;
+loaded profiles go directly through the shared stop transaction without a
+duplicate preflight read. The fixed route uses its root-installed policy and
+retains `sudo -n`; profile `down` uses the copy in the fixed signed-control
+bundle and does not load the selected candidate runtime. Profile control still
+owns confirmed-absence cgroup proofs and exact post-stop cgroup validation,
+using the canonical unit path if systemd clears `ControlGroup` after stop.
 Operations that execute profile runtime code, including workspace assignment,
 retain their existing runtime lease and pass the validated instance descriptor
 to the shared fixed/profile policy instead of raw unit names.
