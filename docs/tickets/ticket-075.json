@@ -8,7 +8,7 @@
   "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
   "objective": "Converge all supported persistent-VM lifecycle implementation, installer and qualification authority on named profiles by removing superseded parent and fixed-singleton lifecycle paths and moving only genuinely required capabilities into the existing profile engine. Preserve exact historical runtime verification without granting old payloads lifecycle authority. Do not inspect or change valuable existing owner state or installed services; any owner migration or installed-service change remains separately authorized. Deterministic first-boot readiness remains a Child 5 gate.",
   "created_at": "2026-12-30T20:30:11.130Z",
-  "updated_at": "2027-01-01T19:07:33.595Z",
+  "updated_at": "2027-01-01T19:36:13.144Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -26,7 +26,7 @@
       "id": "A3",
       "text": "Move only required behavior into the existing named-profile engine; remove superseded parent/fixed lifecycle implementations, installer paths, runtime entrypoints, and obsolete qualification infrastructure. Retain exact historical inventory verification without executing historical code as lifecycle authority.",
       "status": "passing",
-      "evidence": "Current profile runtime/API is 4 and the generated mapping schema is synchronized. New inventories omit retired lifecycle assets; frozen API-3 and API-2 inventories remain exact and are verified as data without deriving them from active payloads. Profile-control, install-smoke, runtime-root, instance, workspace, provisioning, and shared host suites pass; retired transaction, parent, fixed-system and namespace qualification suites/paths are removed."
+      "evidence": "Current profile runtime/API is 4 and the generated mapping schema is synchronized. New inventories omit retired lifecycle assets; frozen API-3 and API-2 inventories remain exact and are verified as data without deriving them from active payloads. The refreshed profile-control suite passes 398 tests with 6 skipped, the current installer/runtime smoke suite passes 7/7, and all other suites outside the three recorded local-environment/fixture failures pass."
     },
     {
       "id": "A4",
@@ -38,13 +38,13 @@
       "id": "A5",
       "text": "Retain meaningful named-profile security and lifecycle regressions, remove tests that only qualify retired engines, validate the exact candidate locally and in applicable hosted qualification, report source/test/docs/config deltas, and obtain Sol review of the updated architecture and exact final SHA.",
       "status": "in-progress",
-      "evidence": "Latest scripts/validate python-tests ran all Python suites; three suites fail locally: ci-kvm-profile-diagnostics has one OpenSSH-fixture failure (local sshd unavailable); vm-systemd has two tests blocked on local sshd and one test blocked on local sshd plus non-interactive sudo; vm-guest-user-dirs has an unchanged mode assertion (expected 0640, observed 0600). All other Python suites pass, including profile-control 394 tests/6 skipped, workspace 116/0, instance 14/0, owner acceptance 79/0, install smoke 8/0, provisioning 6/1 skipped, runtime-root 7/0, profile-control CI 39/0, and core 21/0. scripts/validate python-validation could not start because /usr/bin/python3 lacks pip. Changed-Python syntax (28 files), Bash entrypoint syntax, generated-schema comparison, git diff --check, and the embedded hosted-workflow contract check in vm-host-launcher.bats pass. Full Bats and local QEMU are unavailable; hosted exact-candidate KVM qualification and final-SHA Sol review remain pending."
+      "evidence": "The latest scripts/validate python-tests run attempted every Python suite. Three suites remain locally blocked: ci-kvm-profile-diagnostics has one OpenSSH-fixture failure because local sshd is unavailable; vm-systemd has two tests blocked by unavailable local sshd and one blocked by unavailable sshd plus non-interactive sudo; vm-guest-user-dirs has the unchanged mode assertion (expected 0640, observed 0600). All other Python suites pass, including profile-control 398 tests/6 skipped and vm-profile-install-smoke 7/7. The installer smoke assertions now cover the named-profile runtime inventory and fixed profile-control bundle rather than retired singleton installer inventories. New regressions cover API-3 guest-local load/update and metrics-plugin preservation, signed helper declarations supporting API 3 alongside APIs 2/4, and rejection of unknown APIs. Changed-Python syntax and git diff --check pass. scripts/validate python-validation previously could not start because /usr/bin/python3 lacks pip. Full Bats, local QEMU, hosted exact-candidate KVM qualification, and updated-architecture Sol review remain pending."
     },
     {
       "id": "A6",
       "text": "Preserve valuable existing owner state untouched; do not inspect, migrate, reset, reprovision, stop, uninstall, or switch an existing owner VM, workspace, installed service, runtime tree, or credential without separate authorization.",
       "status": "passing",
-      "evidence": "Only source, tests, CI, and documentation were changed. No owner data or installed service was inspected or changed; owner-state migration and installed-service operations remain separately authorized."
+      "evidence": "Only source, tests, and ticket/docs records were changed. No owner data or installed service was inspected or changed; owner-state migration and installed-service operations remain separately authorized."
     }
   ],
   "tests": {
@@ -94,7 +94,11 @@
       "No push, merge, owner VM operation, or hosted KVM qualification was performed.",
       "Final full Python validation was attempted: three suites fail only on unavailable local OpenSSH prerequisites (profile diagnostics and three vm-systemd tests) and the unrelated guest-user-dir mode assertion (expected 0640, observed 0600); all other Python suites pass.",
       "Python static validation is blocked before execution because /usr/bin/python3 has no pip module; changed-Python syntax compilation, Bash syntax, generated-schema equality, and git diff --check pass.",
-      "Correction to the earlier local-validation ledger: on the latest full run, ci-kvm-profile-diagnostics failed once for unavailable local sshd; vm-systemd failed twice for unavailable local sshd and once for unavailable local sshd plus non-interactive sudo; vm-guest-user-dirs failed the unchanged expected-0640/observed-0600 assertion. All remaining Python suites passed."
+      "Correction to the earlier local-validation ledger: on the latest full run, ci-kvm-profile-diagnostics failed once for unavailable local sshd; vm-systemd failed twice for unavailable local sshd and once for unavailable local sshd plus non-interactive sudo; vm-guest-user-dirs failed the unchanged expected-0640/observed-0600 assertion. All remaining Python suites passed.",
+      "API-3 guest-local compatibility regression: current helper accepts API-3 and API-4 guest-local mappings and updates, rejects API 2, and seeds the historical API-3 metrics plugin.",
+      "Signed helper update regression accepts the declared runtime compatibility set {2, 3, 4} and rejects a declaration that adds unknown API 5.",
+      "Updated tests/vm-profile-install-smoke.test.py to exercise fixed profile-control dependencies and named-profile pinned lifecycle assets without retired singleton installer inventory references; all 7 smoke tests pass.",
+      "Latest full scripts/validate python-tests rerun has only the three documented suites blocked by unavailable local OpenSSH/sudo and the unchanged guest-user-directory 0640/0600 fixture mismatch; all other Python suites pass."
     ]
   },
   "models_used": [],

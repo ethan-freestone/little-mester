@@ -143,6 +143,8 @@ PROFILE_HOST_RESERVE_BYTES = 2048 * 1024 * 1024
 PROFILE_CONTROL_API = 3
 PROFILE_RUNTIME_API = 4
 SUPPORTED_PROFILE_RUNTIME_APIS = frozenset({2, 3, PROFILE_RUNTIME_API})
+PROFILE_GUEST_LOCAL_RUNTIME_API = 3
+PROFILE_METRICS_PLUGIN_RUNTIME_API = 3
 PROFILE_CONTROL_API_MIN = 3
 PROFILE_CONTROL_API_MAX = 3
 # These are deployed filesystem modes. Manifest git_mode normalizes executable
@@ -329,6 +331,12 @@ def _mcp_settings_policy():
 
 class Refused(RuntimeError):
     """A host/profile identity or lifecycle check failed closed."""
+
+
+def _runtime_supports_guest_local(runtime_api: int) -> bool:
+    return (type(runtime_api) is int
+            and runtime_api in SUPPORTED_PROFILE_RUNTIME_APIS
+            and runtime_api >= PROFILE_GUEST_LOCAL_RUNTIME_API)
 
 
 def _profile_route_event(operation: str, phase: str, *, status: int | None = None) -> None:
@@ -3367,7 +3375,7 @@ def _reserve_profile_install(
         if runtime_api is not None:
             effective_workspace_mode = workspace_mode or "host-assigned"
             if (effective_workspace_mode == "guest-local"
-                    and runtime_api != PROFILE_RUNTIME_API):
+                    and not _runtime_supports_guest_local(runtime_api)):
                 raise Refused(
                     "guest-local install requires a runtime with guest-local session and QEMU support")
             if effective_workspace_mode == "host-assigned":
@@ -3530,7 +3538,8 @@ def _seed_profile(instance, *, owner_uid: int, workspace_mode: str = "host-assig
         workspace="disk" if workspace_mode == "guest-local" else "virtiofs",
         helper="/usr/local/libexec/lm-guest-user-dirs.py")
     session_options = {}
-    if _runtime_manifest_api(instance.runtime_sha) >= PROFILE_RUNTIME_API:
+    if (_runtime_manifest_api(instance.runtime_sha)
+            >= PROFILE_METRICS_PLUGIN_RUNTIME_API):
         session_options["include_metrics_plugin"] = True
     contract.add_protected_session(
         user_data, host_private=host_private, host_public=host_public,
@@ -4472,7 +4481,7 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int, *,
             current_workspace_mode = (
                 "guest-local" if _guest_local_workspace(current) else "host-assigned")
             if (current_workspace_mode == "guest-local"
-                    and runtime_api != PROFILE_RUNTIME_API):
+                    and not _runtime_supports_guest_local(runtime_api)):
                 raise Refused(
                     "guest-local profile requires a runtime with guest-local support")
             if (workspace_mode is not None
@@ -4516,7 +4525,7 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int, *,
         effective_workspace_mode = workspace_mode or "host-assigned"
         sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=True)
         if (effective_workspace_mode == "guest-local"
-                and runtime_api != PROFILE_RUNTIME_API):
+                and not _runtime_supports_guest_local(runtime_api)):
             raise Refused(
                 "guest-local install requires a runtime with guest-local session and QEMU support")
         _install_profile_new(name, runtime_sha, caller_uid, port,
@@ -4558,7 +4567,8 @@ def _install_profile_new_with_provisioner(
         raise Refused("profile workspace mode is unsupported")
     runtime_api = PROFILE_RUNTIME_API if runtime_api is None else runtime_api
     if (type(runtime_api) is not int or runtime_api not in SUPPORTED_PROFILE_RUNTIME_APIS
-            or workspace_mode == "guest-local" and runtime_api != PROFILE_RUNTIME_API):
+            or workspace_mode == "guest-local"
+            and not _runtime_supports_guest_local(runtime_api)):
         raise Refused("profile runtime does not support the selected workspace mode")
     if not (22223 <= provisional.ssh_port <= 23220):
         raise Refused("fixed named-profile SSH port is outside its approved range")
@@ -4691,7 +4701,7 @@ def _load_profile(name: str, *, owner_uid: int | None = None,
     mapping, instance = core.load_mapping(
         name, expected_owner_uid=owner_uid, require_ready=require_ready)
     if (_guest_local_workspace(mapping)
-            and mapping["runtime"]["runtime_api"] != PROFILE_RUNTIME_API):
+            and not _runtime_supports_guest_local(mapping["runtime"]["runtime_api"])):
         raise Refused("guest-local workspace requires a pinned runtime with guest-local support")
     if mapping["state"] != "removing":
         if allow_blank_account_marker:
@@ -10916,13 +10926,13 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int, *,
     if current_runtime_api != mapping["runtime"]["runtime_api"]:
         raise Refused("profile runtime API does not match its exact pinned runtime manifest")
     if (_guest_local_workspace(mapping)
-            and target_runtime_api != PROFILE_RUNTIME_API):
+            and not _runtime_supports_guest_local(target_runtime_api)):
         raise Refused("guest-local profiles require a runtime with guest-local support")
     assert new_manifest is not None
 
-    # The signed helper accepts runtime APIs 2 and 3 for compatible host-assigned pins.
-    # The target runtime's literal managed-component contract is the authority
-    # for package identity, supported transition and upstream artifact digest.
+    # The signed helper accepts runtime API 2 for host-assigned pins and API 3+
+    # for guest-local pins. The target runtime's literal managed-component
+    # contract remains authoritative for package identity and transitions.
     target_component = None
     component_files = None
     extraction_context = None

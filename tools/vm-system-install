@@ -1919,7 +1919,7 @@ def _validate_profile_control_catalog_and_runtime(root: pathlib.Path,
     supported_runtime_apis = getattr(candidate, "SUPPORTED_PROFILE_RUNTIME_APIS", None)
     if (type(supported_runtime_apis) is not frozenset
             or not supported_runtime_apis
-            or not supported_runtime_apis <= frozenset({2, runtime_api})
+            or not supported_runtime_apis <= frozenset({2, 3, runtime_api})
             or runtime_api not in supported_runtime_apis):
         refuse("signed helper has an unsupported runtime compatibility declaration")
     if candidate.MAPPING_ROOT != PROFILE_MAPPING_ROOT:

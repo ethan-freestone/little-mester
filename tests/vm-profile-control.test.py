@@ -2468,6 +2468,68 @@ class RuntimeInventoryTests(unittest.TestCase):
                 os.close(maintenance_lock)
                 os.close(unrelated_profile_lease)
 
+
+class ProfileControlInstallerCompatibilityTests(unittest.TestCase):
+    def test_signed_update_accepts_api_three_and_current_runtime_apis(self):
+        def validate(supported_apis: set[int]) -> None:
+            with tempfile.TemporaryDirectory(prefix="profile-control-api-compat-") as temporary:
+                root = pathlib.Path(temporary) / "candidate"
+                helper = root / "lib/vm/profile-control.py"
+                helper.parent.mkdir(parents=True)
+                mapping_root = pathlib.Path(temporary) / "profiles"
+                helper_source = (
+                    "import pathlib\n"
+                    "PROFILE_CONTROL_API = 3\n"
+                    "PROFILE_CONTROL_API_MIN = 3\n"
+                    "PROFILE_CONTROL_API_MAX = 3\n"
+                    "PROFILE_RUNTIME_API = 4\n"
+                    f"SUPPORTED_PROFILE_RUNTIME_APIS = frozenset({supported_apis!r})\n"
+                    f"MAPPING_ROOT = pathlib.Path({str(mapping_root)!r})\n"
+                    "def _profile_catalog_mappings(): return {}\n"
+                ).encode("ascii")
+                helper.write_bytes(helper_source)
+                installed_helper = pathlib.Path(temporary) / "installed-profile-control.py"
+                installed_helper.write_bytes(b"installed helper")
+                with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER",
+                                        installed_helper),
+                      mock.patch.object(INSTALLER, "PROFILE_MAPPING_ROOT", mapping_root),
+                      mock.patch.object(INSTALLER, "_profile_control_units_and_jobs",
+                                        return_value=([], []))):
+                    INSTALLER._validate_profile_control_catalog_and_runtime(
+                        root, helper_source)
+
+        validate({2, 3, 4})
+
+    def test_signed_update_rejects_unknown_runtime_api_declarations(self):
+        with tempfile.TemporaryDirectory(prefix="profile-control-api-compat-") as temporary:
+            root = pathlib.Path(temporary) / "candidate"
+            helper = root / "lib/vm/profile-control.py"
+            helper.parent.mkdir(parents=True)
+            mapping_root = pathlib.Path(temporary) / "profiles"
+            helper_source = (
+                "import pathlib\n"
+                "PROFILE_CONTROL_API = 3\n"
+                "PROFILE_CONTROL_API_MIN = 3\n"
+                "PROFILE_CONTROL_API_MAX = 3\n"
+                "PROFILE_RUNTIME_API = 4\n"
+                "SUPPORTED_PROFILE_RUNTIME_APIS = frozenset({2, 3, 4, 5})\n"
+                f"MAPPING_ROOT = pathlib.Path({str(mapping_root)!r})\n"
+                "def _profile_catalog_mappings(): return {}\n"
+            ).encode("ascii")
+            helper.write_bytes(helper_source)
+            installed_helper = pathlib.Path(temporary) / "installed-profile-control.py"
+            installed_helper.write_bytes(b"installed helper")
+            with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER",
+                                    installed_helper),
+                  mock.patch.object(INSTALLER, "PROFILE_MAPPING_ROOT", mapping_root),
+                  mock.patch.object(INSTALLER, "_profile_control_units_and_jobs",
+                                    return_value=([], [])),
+                  self.assertRaisesRegex(
+                      RuntimeError, "unsupported runtime compatibility declaration")):
+                INSTALLER._validate_profile_control_catalog_and_runtime(
+                    root, helper_source)
+
+
 class ProfileWorkspaceModeTests(unittest.TestCase):
     def test_guest_local_mode_skips_host_assignment_and_vm_export_dependencies(self):
         owner_uid = 1000
@@ -6294,13 +6356,15 @@ server.close()
                         seed=vm_state / "seed.iso", runtime_sha="a" * 40)
                     workspace_mode = ("guest-local" if name == "ci-profile-peer"
                                       else "host-assigned")
+                    runtime_api = 3 if workspace_mode == "guest-local" else 2
                     with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=vm_user),
                           mock.patch.object(CONTROL, "_lib_path",
                                             side_effect=lambda path, _instance=None:
                                             ROOT / "lib/vm" / path),
                           mock.patch.object(CONTROL.subprocess, "run",
                                             side_effect=fake_genisoimage),
-                          mock.patch.object(CONTROL, "_runtime_manifest_api", return_value=2)):
+                          mock.patch.object(CONTROL, "_runtime_manifest_api",
+                                            return_value=runtime_api)):
                         CONTROL._seed_profile(
                             instance, owner_uid=os.getuid(), workspace_mode=workspace_mode)
 
@@ -6317,8 +6381,18 @@ server.close()
                         control_public=client_public.strip(),
                         workspace_path=(contract.DEFAULT_WORKSPACE
                                         if workspace_mode == "guest-local"
-                                        else contract.SYSTEM_WORKSPACE))
+                                        else contract.SYSTEM_WORKSPACE),
+                        **({"include_metrics_plugin": True}
+                           if runtime_api >= CONTROL.PROFILE_METRICS_PLUGIN_RUNTIME_API
+                           else {}))
                     self.assertEqual(userdata["hostname"], hostname)
+                    metric_plugin_path = (
+                        "/etc/opencode/plugins/little-mester-host-metrics-tui/package.json")
+                    user_data_paths = {row["path"] for row in userdata["write_files"]}
+                    self.assertEqual(
+                        metric_plugin_path in user_data_paths,
+                        workspace_mode == "host-assigned"
+                        or runtime_api >= CONTROL.PROFILE_METRICS_PLUGIN_RUNTIME_API)
                     self.assertRegex(
                         hostname,
                         r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
@@ -9213,6 +9287,33 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         guest_update.assert_not_called()
         core.atomic_write_mapping.assert_not_called()
 
+    def test_guest_local_api_three_updates_keep_supported_guest_local_apis(self):
+        for target_api in (3, 4):
+            with self.subTest(target_api=target_api):
+                owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture(
+                    runtime_api=3)
+                mapping["workspace"] = {"kind": "guest-local"}
+                with tempfile.TemporaryDirectory(
+                        prefix="profile-guest-local-runtime-update-") as temporary:
+                    with (
+                        mock.patch.object(CONTROL, "_core", return_value=core),
+                        mock.patch.object(CONTROL, "_runtime_manifest",
+                                          side_effect=lambda sha: (
+                                              "c" * 64 if sha == old_sha else "f" * 64)),
+                        mock.patch.object(CONTROL, "_runtime_manifest_api",
+                                          side_effect=lambda sha: (
+                                              3 if sha == old_sha else target_api)),
+                        mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                        mock.patch.object(CONTROL, "_profile_guest_launcher_update"),
+                        mock.patch.object(CONTROL, "MAPPING_ROOT",
+                                          pathlib.Path(temporary)),
+                        mock.patch.object(CONTROL.os, "lstat", return_value=info),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        CONTROL._update_profile_runtime("dev", new_sha, owner_uid)
+                updated = core.atomic_write_mapping.call_args.args[1]
+                self.assertEqual(updated["runtime"]["runtime_api"], target_api)
+
     @staticmethod
     def legacy_launcher_assets() -> tuple[str, dict[str, tuple[bytes, str]]]:
         fixture = json.loads(
@@ -10893,6 +10994,33 @@ class ProfileRemovalTests(unittest.TestCase):
                 (core, mapping, instance))
             verify_accounts.assert_called_once_with(mapping, allow_blank_marker=True)
         provision.assert_not_called()
+
+    def test_api_three_guest_local_profile_remains_loadable(self):
+        base = {"source_sha256": CONTROL._core().APPROVED_BASE_IMAGE_SHA256,
+                "manifest_sha256": CONTROL.PROFILE_BASE_MANIFEST}
+        core = CONTROL._core()
+        instance = SimpleNamespace(name="dev")
+        for runtime_api, supported in ((3, True), (4, True), (2, False)):
+            mapping = {
+                "state": "ready", "base": base,
+                "runtime": {"runtime_api": runtime_api},
+                "workspace": {"kind": "guest-local"},
+            }
+            with self.subTest(runtime_api=runtime_api):
+                with (mock.patch.object(CONTROL, "_core", return_value=core),
+                      mock.patch.object(core, "load_mapping",
+                                        return_value=(mapping, instance)),
+                      mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts):
+                    if supported:
+                        self.assertEqual(
+                            CONTROL._load_profile("dev", verify_runtime=False),
+                            (core, mapping, instance))
+                        verify_accounts.assert_called_once_with(mapping)
+                    else:
+                        with self.assertRaisesRegex(
+                                CONTROL.Refused, "guest-local workspace requires"):
+                            CONTROL._load_profile("dev", verify_runtime=False)
+                        verify_accounts.assert_not_called()
 
     def test_profile_account_verification_rejects_nss_privilege_or_identity_drift(self):
         marker = "little-mester-vm-profile-v1/205/dev/vm"

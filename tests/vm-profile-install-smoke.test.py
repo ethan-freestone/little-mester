@@ -12,7 +12,6 @@ import io
 import json
 import os
 import pathlib
-import pwd
 import shutil
 import stat
 import subprocess
@@ -202,23 +201,19 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         lifecycle_closure = self._lifecycle_source_closure({
             "lib/vm/profile-control.py", "lib/vm/system-vm.py",
         })
-        deployed_sources = set(installer.FILES) | set(installer.PROFILE_CONTROL_BUNDLE_FILES)
+        profile_runtime = set(self.candidate_helper.PROFILE_RUNTIME_FILES)
+        control_bundle_sources = set(installer.PROFILE_CONTROL_BUNDLE_FILES)
+        deployed_sources = profile_runtime | control_bundle_sources
         self.assertTrue(lifecycle_closure.issubset(deployed_sources),
-                        f"lifecycle dependencies are not deployed: "
+                        f"lifecycle dependencies are not packaged or fixed-installed: "
                         f"{sorted(lifecycle_closure - deployed_sources)}")
         self.assertTrue(lifecycle_closure.issubset(self.owner.INSTALL_FILES),
                         f"lifecycle dependencies are not candidate-packaged: "
                         f"{sorted(lifecycle_closure - set(self.owner.INSTALL_FILES))}")
 
-        # Keep the candidate allowlist, fixed installer destinations/modes,
-        # signed helper bundle, and profile runtime pin separate. Assert their
-        # source inventories agree without collapsing their trust policies.
-        installer_sources = set(installer.FILES)
-        self.assertTrue(installer_sources.issubset(self.owner.INSTALL_FILES))
-        for relative, (_destination, deployed_mode) in installer.FILES.items():
-            candidate_mode = self.owner.INSTALL_FILES[relative]
-            expected_candidate_mode = 0o444 if relative == "sudoers/little-mester-vm" else deployed_mode
-            self.assertEqual(candidate_mode, expected_candidate_mode, relative)
+        # The owner archive is the immutable named-profile runtime. The
+        # privileged installer separately publishes only the fixed
+        # profile-control bundle and residual singleton collision guards.
         for relative, (_destination, deployed_mode) in installer.PROFILE_CONTROL_BUNDLE_FILES.items():
             self.assertIn(relative, self.owner.INSTALL_FILES)
             expected_candidate_mode = {
@@ -226,25 +221,11 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 "sudoers/little-mester-vm-profile-control": 0o444,
             }.get(relative, deployed_mode)
             self.assertEqual(self.owner.INSTALL_FILES[relative], expected_candidate_mode, relative)
-        profile_runtime = self.candidate_helper.PROFILE_RUNTIME_FILES
-        self.assertEqual(self.owner.INSTALL_FILES, profile_runtime)
+        self.assertEqual(set(self.owner.INSTALL_FILES), profile_runtime)
         self.assertEqual(self.owner.INSTALL_DIRS,
                          set(self.candidate_helper.PROFILE_RUNTIME_DIRECTORIES))
-        self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(installer_sources))
-        self.assertTrue(installer.PERMANENT_INTERLOCK_RELATIVES.issubset(installer_sources))
-        self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(self.owner.INSTALL_FILES))
-        self.assertTrue(installer.PERMANENT_INTERLOCK_RELATIVES.issubset(self.owner.INSTALL_FILES))
 
-        self.assertTrue(set(self.candidate_helper.PROFILE_RUNTIME_FILES).issubset(
-            self.archive_payloads))
-
-        owner = pwd.getpwuid(os.getuid()).pw_name
-        for relative, (destination, mode) in installer.FILES.items():
-            payload = installer.source_payload(self.candidate_root, relative, owner)
-            path = self.system_root / pathlib.Path(destination).relative_to("/")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload)
-            path.chmod(mode)
+        self.assertTrue(profile_runtime.issubset(self.archive_payloads))
 
         # The production installer receives this extensionless helper through
         # its exact signed-bundle manifest, separate from the fixed library.
@@ -402,8 +383,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"):
             self.assertIn(relative, rows)
             self.assertEqual(rows[relative]["git_mode"], "100644")
-        for relative in ("sudoers/little-mester-vm",
-                         "sudoers/little-mester-vm-profile-control"):
+        for relative in ("sudoers/little-mester-vm-profile-control",):
             self.assertEqual(stat.S_IMODE(os.stat(runtime / relative).st_mode), 0o444)
             self.assertEqual(rows[relative]["git_mode"], "100644")
 
@@ -643,7 +623,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         finally:
             sys.dont_write_bytecode = previous_dont_write_bytecode
 
-    def test_installed_extensionless_helper_loads_its_complete_fixed_dependency_closure(self):
+    def test_installed_extensionless_helper_loads_its_fixed_control_dependencies(self):
         helper = self._load_installed_helper()
         loaded_paths = []
         original_spec_from_file_location = importlib.util.spec_from_file_location
@@ -658,36 +638,17 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             self.assertEqual(core.FIXED_LIB, self.fixed_lib)
             instance_policy = core._instance_policy()
             self.assertTrue(instance_policy.Instance)
-            approved_base_sha = core._approved_base_digest()
-            qemu = helper._load_module(
-                "profile_install_smoke_parent_qemu", helper._lib_path("parent-qemu.py"))
-            system_vm = helper._system_vm()
 
         self.assertEqual(pathlib.Path(helper.__file__).resolve(), self.helper_path.resolve())
-        self.assertEqual(helper._lib_path("proxy.py"), self.fixed_lib / "proxy.py")
-        self.assertTrue(helper._lib_path("proxy.py").is_file())
-        expected_dynamic_files = {
-            "profile-control-core.py", "vm-instance.py",
-            "parent-qemu.py", "system-vm.py",
-            "vm-stage-reporting.py", "vm-code-lock.py", "cloud-init-status.py",
-        }
-        if not hasattr(core, "APPROVED_BASE_IMAGE_SHA256"):
-            expected_dynamic_files.add("parent-provision.py")
-        self.assertTrue(callable(qemu.build_system_qemu_argv))
-        self.assertTrue(callable(system_vm.prepare_qemu_launch))
-        self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
+        self.assertEqual({path.name for path in loaded_paths},
+                         {"profile-control-core.py", "vm-instance.py"})
         signed_lib = self.helper_path.parent.resolve()
-        singleton_lib = self.fixed_lib.resolve()
-        self.assertTrue((singleton_lib / "profile-control-core.py").is_file())
-        self.assertIn((signed_lib / "vm-instance.py").resolve(), loaded_paths)
+        self.assertTrue((signed_lib / "profile-control-core.py").is_file())
+        self.assertTrue((signed_lib / "vm-instance.py").is_file())
+        self.assertFalse((self.fixed_lib / "system-vm.py").exists())
+        self.assertFalse((self.fixed_lib / "parent-qemu.py").exists())
         for path in loaded_paths:
-            if path.name == "profile-control-core.py":
-                self.assertTrue(path.is_relative_to(signed_lib), path)
-            elif path.name == "vm-instance.py":
-                self.assertIn(path, {signed_lib / "vm-instance.py",
-                                     singleton_lib / "vm-instance.py"})
-            else:
-                self.assertTrue(path.is_relative_to(singleton_lib), path)
+            self.assertTrue(path.is_relative_to(signed_lib), path)
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
 
     def test_signed_control_core_never_falls_back_to_singleton_library(self):
@@ -1093,19 +1054,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(runtime_root.rglob("__pycache__")))
-
-    def test_missing_fixed_dependency_fails_without_source_checkout_fallback(self):
-        policy_path = self.fixed_lib / "executable-policy.py"
-        policy_path.unlink()
-        helper = self._load_installed_helper()
-        provision = helper._load_module(
-            f"profile_smoke_missing_fixed_provision_{id(self)}",
-            self.fixed_lib / "parent-provision.py")
-        with self.assertRaises(FileNotFoundError):
-            provision._validate_host_tool("/usr/bin/true")
-        self.assertFalse(policy_path.exists())
-        self.assertTrue((ROOT / "lib/vm/executable-policy.py").is_file())
-
 
 if __name__ == "__main__":
     unittest.main()
