@@ -41,6 +41,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any, NamedTuple, TypedDict
 
 # The installed reporting module is loaded by fixed path at runtime. This
@@ -652,7 +653,18 @@ def _load_profile_provisioner(instance, expected_manifest_sha256: str,
             or module.PROFILE_BASE_VIRTUAL_SIZE != base["virtual_size"]):
         sys.modules.pop(name, None)
         raise Refused("selected profile provisioner base contract differs from signed policy")
-    return module
+    # Historical API-2 provisioners also contain the old persistent-parent
+    # disk-creation operation. Keep its exact-SHA code verifiable, but expose
+    # only the shared base/overlay primitives used by named profiles.
+    capability_names = (
+        "Refused", "IMAGE_URL", "IMAGE_SHA256", "PROFILE_BASE_VIRTUAL_SIZE",
+        "verify_approved_profile_base_fd", "validate_profile_base_info",
+        "create_profile_overlay", "validate_profile_overlay_info",
+    )
+    return SimpleNamespace(
+        __file__=str(path),
+        **{key: getattr(module, key) for key in capability_names
+           if hasattr(module, key)})
 
 
 @contextlib.contextmanager
@@ -679,12 +691,30 @@ def _provision(instance, *, expected_manifest_sha256: str,
         os.close(sha_fd)
 
 
-def _system_vm(instance=None):
-    """Load the shared lifecycle implementation pinned by this profile, if any."""
-    name = ("profile_control_system_vm_lifecycle_" + instance.runtime_sha
-            if instance is not None and getattr(instance, "kind", None) == "profile"
-            else "profile_control_system_vm_lifecycle")
-    return _load_module(name, _lib_path("system-vm.py", instance))
+def _system_vm(instance):
+    """Expose only profile capabilities from the runtime pinned by a profile."""
+    runtime_sha = getattr(instance, "runtime_sha", None)
+    if (getattr(instance, "kind", None) != "profile"
+            or not isinstance(runtime_sha, str)
+            or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None):
+        raise Refused("profile lifecycle implementation requires a named-profile runtime pin")
+    module = _load_module(
+        "profile_control_system_vm_lifecycle_" + runtime_sha,
+        _lib_path("system-vm.py", instance))
+    # API-2/API-3 trees remain valid immutable runtime pins. Their historical
+    # system-vm.py also contains a direct singleton CLI, but the fixed profile
+    # helper must never expose that CLI or its service/shutdown entrypoints.
+    capability_names = (
+        "Refused", "SSH_READY_TIMEOUT", "read_proxy_port", "exec_qemu",
+        "exec_metrics", "metrics_ready", "_open_qemu_readiness_pidfd",
+        "_ensure_guest_ready", "guest_command_shell_line", "run_guest_command",
+        "run_interactive_guest_ssh",
+    )
+    return SimpleNamespace(**{
+        name: getattr(module, name)
+        for name in capability_names
+        if hasattr(module, name)
+    })
 
 
 @contextlib.contextmanager

@@ -12,11 +12,23 @@ or provider-authentication boundaries.
 
 The public `lab-vm parent`, `./lab vm system ...`, owner-acceptance
 `--parent-accept`, and owner-acceptance `--system-vm` dispatches are retired.
-The new named-profile runtime and host-install dependency set omit parent-only
-lifecycle modules; exact historical runtime inventory shapes remain verifiable
-for already-pinned SHAs. This does not authorize access to, adoption of,
-migration of, or cleanup of either legacy state path. Existing disks, state,
-installed services, runtime trees, and credentials are left untouched.
+The current named-profile runtime and host-install dependency set omit
+parent-only lifecycle modules; exact historical runtime inventory shapes remain
+verifiable for already-pinned SHAs. The fixed helper can use only an
+allowlisted set of profile capabilities from a pinned `system-vm.py` module; it
+does not invoke a historical module's direct singleton CLI. Historical
+parent-state, launcher, gate, and supervisor files are inventory data and are
+not loadable through the current runtime-module allowlist. They may still be
+executable files inside an old exact-SHA runtime tree; direct out-of-band
+execution of such a tree is not disabled by inventory verification.
+
+This is a source and installer boundary, not a claim that old artifacts have
+been removed from any owner's host. A pre-existing fixed systemd unit can still
+refer to its previously installed `system-vm.py`; fixed-name collision guards
+prevent it from running alongside an admitted named profile but do not
+uninstall or disable that legacy unit. Existing units, disks, state, runtime
+trees, and credentials were not inspected or changed. Any deployed cutover or
+retirement of such an installed unit requires separate authorization.
 
 | Route/artifact | Durable identity and implementation | Current disposition |
 | --- | --- | --- |
@@ -96,10 +108,20 @@ through the shared stop transaction without a duplicate preflight read. Profile
 selected candidate runtime. Profile control still owns confirmed-absence
 cgroup proofs and exact post-stop cgroup validation, using the canonical unit
 path if systemd clears `ControlGroup` after stop. No fixed-singleton shutdown
-route remains available.
+route is shipped by the current source or installer.
 Operations that execute profile runtime code, including workspace assignment,
 retain their existing runtime lease and pass the validated instance descriptor
 to shared profile policy instead of raw unit names.
+
+The fixed helper imports historical API-2/API-3 runtime modules only under the
+selected profile SHA and exposes the profile QEMU, metrics, readiness, and
+guest-SSH capabilities it uses. The provisioner facade similarly exposes only
+base and profile-overlay primitives, not the historical parent disk-creation
+operation. The helper does not expose a historical lifecycle module's `main`,
+fixed `locked-service`, or shutdown entrypoints. Parent-only modules retained
+in frozen historical inventories are not loaded by the current helper. This
+does not neutralize old service units or runtime trees that may already be
+installed outside this repository.
 
 ## Behavior and regression gates
 
@@ -185,6 +207,23 @@ this repository; fixed-name admission guards remain. No already-installed
 service artifact, legacy runtime tree, disk, state, workspace content, or
 credential was inspected, removed, or rewritten. The shared QEMU, provisioning,
 session, guest-probe, and metrics contracts remain in place.
+
+The current tree physically removes the parent state journal, launcher, gate,
+supervisor, their old update transaction, the parent read-only safety gate and
+owner-parent SSH endpoint diagnostic. It also removes all four fixed-singleton
+base service files, fixed-singleton sudoers, and the parent/fixed CI lanes and
+tests that qualified those engines. The owner-approved
+`tools/vm-parent-runtime-gate.py` scratch probe and its historical record remain
+only for isolated QEMU/qemu-img FD and writer-lock compatibility; it creates
+fresh scratch artifacts and is not a persistent-VM lifecycle qualification
+route.
+
+Consequently, source-level single-engine convergence is established for the
+current repository and generated profile payloads. Exact-candidate hosted
+qualification remains pending, and single-engine deployment is not established
+for an arbitrary existing host that may still have the old fixed service units
+or runtime installed; resolving that deployment state is a separate
+owner-authorized gate, not an inferred success from source deletion.
 
 Any later cutover must separately establish the value and disposition of each
 existing disk/state path, map guest-local versus host-assigned workspace

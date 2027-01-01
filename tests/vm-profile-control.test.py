@@ -3166,19 +3166,45 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                   mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
                   mock.patch.object(CONTROL, "_mkdir", side_effect=mkdir),
                   mock.patch.object(CONTROL, "_open_profile_install_lock",
-                                    side_effect=open_lock)):
+                                    side_effect=open_lock),
+                  mock.patch.object(CONTROL, "_verify_profile_virtiofs_root") as verify_virtiofs):
                 port, reservations, existing, install_lock_fd = \
-                    CONTROL._reserve_profile_install("dev", os.getuid())
+                    CONTROL._reserve_profile_install(
+                        "dev", os.getuid(), workspace_mode="guest-local", runtime_api=3)
                 try:
                     self.assertIsNone(existing)
                     self.assertTrue(22223 <= port <= 23220)
                     self.assertTrue((root / "dev").is_dir())
+                    verify_virtiofs.assert_not_called()
                     with self.assertRaisesRegex(CONTROL.Refused, "already in progress"):
                         CONTROL._reserve_profile_install("dev", os.getuid())
                 finally:
                     for listener in reservations:
                         listener.close()
                     os.close(install_lock_fd)
+
+    def test_api_three_guest_local_fresh_install_reaches_profile_installer(self):
+        owner_uid = max(1, os.getuid())
+        runtime_sha = "a" * 40
+        install_lock_fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+        sha_lock_fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+        with (
+            mock.patch.object(CONTROL, "_require_owner"),
+            mock.patch.object(CONTROL, "_runtime_manifest", return_value="b" * 64),
+            mock.patch.object(CONTROL, "_runtime_manifest_api", return_value=3),
+            mock.patch.object(
+                CONTROL, "_reserve_profile_install",
+                return_value=(22223, [], None, install_lock_fd)) as reserve,
+            mock.patch.object(CONTROL, "_take_sha_lock", return_value=sha_lock_fd),
+            mock.patch.object(CONTROL, "_install_profile_new") as install_new,
+        ):
+            CONTROL._install_profile_locked(
+                "dev", runtime_sha, owner_uid, workspace_mode="guest-local")
+        reserve.assert_called_once_with(
+            "dev", owner_uid, workspace_mode="guest-local", runtime_api=3)
+        install_new.assert_called_once_with(
+            "dev", runtime_sha, owner_uid, 22223, "b" * 64, install_lock_fd,
+            workspace_mode="guest-local", runtime_api=3)
 
     def test_request_rejects_duplicate_keys_unknown_fields_reserved_names_and_bounds(self):
         bad = (
@@ -3195,8 +3221,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
 
     def test_ssh_is_fixed_to_loopback_and_ed25519_without_remote_options(self):
         instance = CONTROL._instance("dev", 1000, "a" * 40)
-        lifecycle = CONTROL._system_vm()
-        argv = lifecycle.guest_ssh_argv(
+        argv = SYSTEM_VM.guest_ssh_argv(
             ssh_port=instance.ssh_port, identity_file=instance.control_key,
             known_hosts=instance.known_hosts, tty=True)
         self.assertIn("-tt", argv)
@@ -3205,6 +3230,36 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertEqual(argv[-1], "mester@127.0.0.1")
         self.assertNotIn("-o", argv[argv.index("mester@127.0.0.1") + 1:])
+
+    def test_lifecycle_loader_rejects_singleton_and_fixed_library_fallback(self):
+        singleton = SimpleNamespace(kind="singleton", runtime_sha="a" * 40)
+        with (mock.patch.object(CONTROL, "_lib_path") as lib_path,
+              self.assertRaisesRegex(
+                  CONTROL.Refused, "requires a named-profile runtime pin")):
+            CONTROL._system_vm(singleton)
+        lib_path.assert_not_called()
+
+    def test_lifecycle_loader_exposes_profile_capabilities_not_legacy_cli(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        module = SimpleNamespace(
+            Refused=CONTROL.Refused,
+            exec_qemu=mock.Mock(),
+            main=mock.Mock(),
+            locked_service=mock.Mock(),
+            shutdown=mock.Mock(),
+        )
+        pinned_path = pathlib.Path("/verified/runtime/lib/vm/system-vm.py")
+        with (mock.patch.object(CONTROL, "_lib_path", return_value=pinned_path),
+              mock.patch.object(CONTROL, "_load_module", return_value=module) as load_module):
+            lifecycle = CONTROL._system_vm(instance)
+
+        load_module.assert_called_once_with(
+            "profile_control_system_vm_lifecycle_" + instance.runtime_sha, pinned_path)
+        self.assertIs(lifecycle.exec_qemu, module.exec_qemu)
+        self.assertIs(lifecycle.Refused, CONTROL.Refused)
+        self.assertFalse(hasattr(lifecycle, "main"))
+        self.assertFalse(hasattr(lifecycle, "locked_service"))
+        self.assertFalse(hasattr(lifecycle, "shutdown"))
 
     def test_profile_vm_unit_uses_systemd_readiness_and_shared_shutdown(self):
         instance = CONTROL._instance("dev", 1000, "a" * 40)
@@ -12021,7 +12076,8 @@ class ProfileProvisionerContextTests(unittest.TestCase):
         other_sha, selected_sha = "a" * 40, "b" * 40
         self.write_runtime(other_sha, self.provision_source("other"))
         selected_runtime, manifest_sha = self.write_runtime(
-            selected_sha, self.provision_source("selected"))
+            selected_sha, self.provision_source("selected")
+            + b"def create_initial_disk(*_args, **_kwargs):\n    raise AssertionError\n")
         (self.singleton / "parent-provision.py").write_bytes(
             self.provision_source("singleton"))
         instance = SimpleNamespace(kind="profile", runtime_sha=selected_sha)
@@ -12039,9 +12095,12 @@ class ProfileProvisionerContextTests(unittest.TestCase):
               self.runtime_patches(selected_runtime, extra=patches)):
             with CONTROL._provision(
                     instance, expected_manifest_sha256=manifest_sha) as provision:
-                self.assertEqual(provision.TEST_RUNTIME, "selected")
+                selected_module = CONTROL.sys.modules[
+                    f"profile_control_provision_runtime_{selected_sha}"]
+                self.assertEqual(selected_module.TEST_RUNTIME, "selected")
                 self.assertEqual(pathlib.Path(provision.__file__),
                                  selected_runtime / "lib/vm/parent-provision.py")
+                self.assertFalse(hasattr(provision, "create_initial_disk"))
                 self.assertTrue(locked_fds)
                 os.fstat(locked_fds[0])
         with self.assertRaises(OSError):
@@ -12074,7 +12133,9 @@ class ProfileProvisionerContextTests(unittest.TestCase):
             lock_path = lock_root / f"sha-{sha}.lock"
             initial_lock_identity = (lock_path.stat().st_dev, lock_path.stat().st_ino)
             with CONTROL._provision(instance, expected_manifest_sha256=manifest_sha) as provision:
-                self.assertEqual(provision.TEST_RUNTIME, "locked")
+                selected_module = CONTROL.sys.modules[
+                    f"profile_control_provision_runtime_{sha}"]
+                self.assertEqual(selected_module.TEST_RUNTIME, "locked")
                 self.assertEqual((lock_path.stat().st_dev, lock_path.stat().st_ino),
                                  initial_lock_identity)
                 with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
@@ -12163,7 +12224,10 @@ class ProfileProvisionerContextTests(unittest.TestCase):
                         CONTROL._take_sha_lock(sha, exclusive=True, create=False)
                 with CONTROL._provision(
                         instance, expected_manifest_sha256=manifest_sha) as provision:
-                    self.assertEqual(provision.TEST_RUNTIME, "persistent-existing-runtime")
+                    selected_module = CONTROL.sys.modules[
+                        f"profile_control_provision_runtime_{sha}"]
+                    self.assertEqual(
+                        selected_module.TEST_RUNTIME, "persistent-existing-runtime")
                 info = lock_path.stat()
                 self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                                  (expected_lock_uid,
@@ -12220,7 +12284,10 @@ class ProfileProvisionerContextTests(unittest.TestCase):
 
         def install_with_selected(_name, _sha, _uid, _port, _manifest, _install_fd,
                                   _provisional, provision):
-            self.assertEqual(provision.TEST_RUNTIME, "fresh-selected")
+            selected_module = CONTROL.sys.modules[
+                f"profile_control_provision_runtime_{sha}"]
+            self.assertEqual(selected_module.TEST_RUNTIME, "fresh-selected")
+            self.assertFalse(hasattr(provision, "create_initial_disk"))
             with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
                 CONTROL._take_sha_lock(sha, exclusive=True, create=False)
 
@@ -12243,7 +12310,9 @@ class ProfileProvisionerContextTests(unittest.TestCase):
         core.load_mapping = mock.Mock(return_value=(mapping, instance))
 
         def reprovision(_core, _mapping, _instance, provision):
-            self.assertEqual(provision.TEST_RUNTIME, "reprovision-selected")
+            selected_module = CONTROL.sys.modules[
+                f"profile_control_provision_runtime_{sha}"]
+            self.assertEqual(selected_module.TEST_RUNTIME, "reprovision-selected")
             with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
                 CONTROL._take_sha_lock(sha, exclusive=True, create=False)
 
