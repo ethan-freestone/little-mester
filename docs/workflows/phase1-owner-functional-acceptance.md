@@ -1,5 +1,10 @@
 # Phase 1 owner functional acceptance — #54 / #55
 
+> **Archived; do not run.** This checklist targets the retired persistent-parent
+> lifecycle. Named profiles are the only current persistent-VM lifecycle route.
+> It does not authorize inspecting or operating an existing VM, disk, workspace,
+> installed service, or credential.
+
 This checklist is for the owner after the exact reviewed candidate has a green
 hosted KVM run. It does not authorize touching or upgrading an existing disk.
 Use the protected, SHA-pinned installation procedure only after the owner has

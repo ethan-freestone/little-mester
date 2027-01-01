@@ -73,15 +73,11 @@ jobs:
           sudo npm install --global "$opencode_package_spec"
           test "$(opencode --version)" = "$expected_opencode"
       - name: Run complete locally runnable Python unit and contract suites
-        env:
-          LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'
         run: scripts/validate python-tests
       - name: Run pinned OpenCode real-PTY terminal regressions
         run: python3 scripts/verify-exit-confirm.py
-      - name: Bootstrap profile control and historical scanner runtime
-        run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control
-      - name: Run privileged scanner tests against the public bootstrap runtime
-        run: python3 tests/vm-parent-safety-gate.test.py ProcessScanTests -v
+      - name: Bootstrap profile control
+        run: python3 tests/ci-kvm-profile-control.py --bootstrap-profile-control
 
   # ── 4. Transient hosted QEMU guest integration; no TCG fallback ───
   transient-qemu-integration:
@@ -177,20 +173,6 @@ jobs:
         if: always()
         timeout-minutes: 3
         run: bash tests/ci-kvm-stage.sh --stage cleanup --run-dir "$LM_CI_STATE_DIR"
-
-  # ── 5. Exploratory systemd namespace controls on a separate runner ──
-  systemd-namespace-diagnostics:
-    name: VM namespace diagnostics
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-      - name: Run exploratory namespace and quoted-control diagnostics
-        timeout-minutes: 12
-        run: python3 tests/ci-kvm-system-unit.py --namespace-diagnostics
 
   # Named-profile hosted qualification follows the shared workspace-service lane.
   # Actual workspace services qualify independently of KVM availability.

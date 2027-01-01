@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import pathlib
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -18,6 +19,7 @@ def load(name: str, path: pathlib.Path):
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 

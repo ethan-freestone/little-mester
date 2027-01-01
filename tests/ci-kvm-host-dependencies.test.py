@@ -241,15 +241,11 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         unit_contract = workflow.split("  vm-unit-contract:", 1)[1].split(
             "  # ── 4.", 1)[0]
         self.assertIn("fetch-depth: 0", unit_contract)
-        self.assertIn("LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'", unit_contract)
         self.assertLess(
             unit_contract.index("scripts/validate python-tests"),
             unit_contract.index("--bootstrap-profile-control"))
-        self.assertLess(
-            unit_contract.index("--bootstrap-profile-control"),
-            unit_contract.index("ProcessScanTests -v"))
 
-    def test_python_validation_runs_every_suite_and_scopes_scanner_deferral(self):
+    def test_python_validation_runs_every_suite_without_lifecycle_specific_deferrals(self):
         fake_python = self.bin / "fake-python"
         run_log = self.root / "python-test-runs"
         fake_python.write_text("""#!/usr/bin/env bash
@@ -265,7 +261,6 @@ exit 0
         environment.update({
             "PYTHON": str(fake_python),
             "FAKE_TEST_RUN_LOG": str(run_log),
-            "LM_DEFER_PRIVILEGED_SCANNER_INSTALL": "1",
         })
         validate = subprocess.run(
             [str(ROOT / "scripts/validate"), "python-tests"], env=environment,
@@ -277,10 +272,8 @@ exit 0
         expected = sorted(ROOT.glob("tests/*.test.py"))
         self.assertEqual([line.split("|", 1)[0] for line in runs],
                          [str(path) for path in expected])
-        self.assertEqual(
-            [line.split("|", 1)[1] for line in runs],
-            ["1" if path.name == "vm-parent-safety-gate.test.py" else "unset"
-             for path in expected])
+        self.assertEqual([line.split("|", 1)[1] for line in runs],
+                         ["unset" for _path in expected])
 
     def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

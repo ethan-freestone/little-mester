@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared fixed lifecycle/code-update lease used by singleton and profiles."""
+"""Shared protected host code-update lease used by named profiles."""
 
 from __future__ import annotations
 

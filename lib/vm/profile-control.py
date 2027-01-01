@@ -141,8 +141,8 @@ PROFILE_BASE_MANIFESTS = {
 PROFILE_CGROUP_OVERHEAD_MIB = 1024
 PROFILE_HOST_RESERVE_BYTES = 2048 * 1024 * 1024
 PROFILE_CONTROL_API = 3
-PROFILE_RUNTIME_API = 3
-SUPPORTED_PROFILE_RUNTIME_APIS = frozenset({2, PROFILE_RUNTIME_API})
+PROFILE_RUNTIME_API = 4
+SUPPORTED_PROFILE_RUNTIME_APIS = frozenset({2, 3, PROFILE_RUNTIME_API})
 PROFILE_CONTROL_API_MIN = 3
 PROFILE_CONTROL_API_MAX = 3
 # These are deployed filesystem modes. Manifest git_mode normalizes executable
@@ -191,7 +191,6 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/cloud-init.sh": 0o644,
     "lib/vm/bounded-log.py": 0o644,
     "lib/vm/virtiofs-socket.py": 0o644,
-    "lib/vm/code-update-transaction.py": 0o644,
     "lib/vm/profile-control.py": 0o644,
     "lib/vm/profile-virtiofs-root.json": 0o644,
     "lib/vm/runtime-root.py": 0o644,
@@ -203,18 +202,25 @@ PROFILE_RUNTIME_FILES = {
     "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf": 0o644,
     "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf": 0o644,
     "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm.service": 0o644,
-    "systemd/little-mester-vm-proxy.service": 0o644,
-    "systemd/little-mester-vm-workspace.service": 0o644,
-    "systemd/little-mester-vm-metrics.service": 0o644,
     "systemd/little-mester-vm.service.d/95-profile-exclusion.conf": 0o644,
     "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf": 0o644,
     "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf": 0o644,
     "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf": 0o644,
     "systemd-tmpfiles/little-mester-vm-control.conf": 0o644,
-    "sudoers/little-mester-vm": 0o444,
     "sudoers/little-mester-vm-profile-control": 0o444,
 }
+PRE_CONVERGENCE_SINGLETON_FILES = {
+    # Exact fixed-singleton files removed from newly installed profile runtimes.
+    # Kept as inventory data only so old exact-SHA trees remain verifiable.
+    "lib/vm/code-update-transaction.py": 0o644,
+    "systemd/little-mester-vm.service": 0o644,
+    "systemd/little-mester-vm-proxy.service": 0o644,
+    "systemd/little-mester-vm-workspace.service": 0o644,
+    "systemd/little-mester-vm-metrics.service": 0o644,
+    "sudoers/little-mester-vm": 0o444,
+}
+PRE_CONVERGENCE_API3_INVENTORY_SHA256 = (
+    "a32b4be9e707f80c55a21082f31dc0bccb2d7439429255baffccfe11042f17e3")
 PRE_RETIREMENT_PARENT_LIFECYCLE_FILES = {
     # Frozen compatibility inventory for historical API-2 runtimes. These
     # modules are no longer copied into newly installed profile runtimes.
@@ -1323,10 +1329,16 @@ def _runtime_manifest_api(runtime_sha: str) -> int:
 def _runtime_install_inventory() -> dict[str, dict[str, int]]:
     """Return exact current and explicitly supported historical runtime inventories."""
     current = dict(PROFILE_RUNTIME_FILES)
-    # Keep historical archive shapes pinned to the pre-retirement inventory.
-    # Deriving them from the current payload would silently strand already
-    # pinned API-2 runtimes as source files are retired.
-    historical = {**current, **PRE_RETIREMENT_PARENT_LIFECYCLE_FILES}
+    pre_convergence_api3 = {**current, **PRE_CONVERGENCE_SINGLETON_FILES}
+    pre_convergence_digest = hashlib.sha256(json.dumps(
+        [[path, mode] for path, mode in sorted(pre_convergence_api3.items())],
+        separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+    if pre_convergence_digest != PRE_CONVERGENCE_API3_INVENTORY_SHA256:
+        raise Refused("frozen pre-convergence API-3 runtime inventory changed")
+    # API-2 remains an exact data-only inventory. Do not derive its contents
+    # from active runtime files: newly retired sources must not become
+    # lifecycle authorities merely because old archives remain verifiable.
+    historical = {**pre_convergence_api3, **PRE_RETIREMENT_PARENT_LIFECYCLE_FILES}
     historical_digest = hashlib.sha256(json.dumps(
         [[path, mode] for path, mode in sorted(historical.items())],
         separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
@@ -1351,7 +1363,10 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
                  "lib/vm/vm-code-lock.py"},
         paths - {"lib/vm/tui-acceptance.py", "lib/vm/vm-code-lock.py"},
     )
-    inventories = {"current": current}
+    inventories = {
+        "current": current,
+        "legacy-pre-convergence-api-3": pre_convergence_api3,
+    }
     # Exact full API-2 payload that was installed immediately before parent
     # lifecycle modules were removed from new profile runtimes.
     inventories["legacy-pre-retirement-api-2"] = historical
@@ -1360,11 +1375,10 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
         inventories[f"legacy-pre-native-mcp-{index}"] = {
             path: historical[path] for path in selected - new_native_mcp_assets
         }
-    legacy_current = {path: mode for path, mode in current.items()
-                      if path not in new_native_mcp_assets}
-    legacy_current.update({
-        path: mode for path, mode in PRE_RETIREMENT_PARENT_LIFECYCLE_FILES.items()
-    })
+    legacy_current = {
+        path: mode for path, mode in historical.items()
+        if path not in new_native_mcp_assets
+    }
     inventories["legacy-pre-native-mcp"] = legacy_current
     prior = {**legacy_current, **LEGACY_PROFILE_RUNTIME_FILES}
     inventories["legacy-preferences"] = prior
@@ -1417,8 +1431,12 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
 
 def _runtime_inventory_api(
         selected: dict[str, int], inventories: dict[str, dict[str, int]]) -> int:
-    """Bind the current tree to API 3 and every frozen historical tree to API 2."""
-    return PROFILE_RUNTIME_API if selected is inventories["current"] else 2
+    """Bind current and frozen runtime shapes to their exact API generations."""
+    if selected is inventories["current"]:
+        return PROFILE_RUNTIME_API
+    if selected is inventories["legacy-pre-convergence-api-3"]:
+        return 3
+    return 2
 
 
 def _runtime_inventory_directories(inventory: dict[str, int]) -> set[str]:
@@ -5495,7 +5513,7 @@ def _service_qemu(name: str) -> None:
 
 
 def _service_guest_ready(name: str, pid_text: str) -> None:
-    """Run the singleton's bounded guest gate for this exact profile MainPID."""
+    """Run the bounded guest gate for this exact named-profile MainPID."""
     if os.geteuid() != 0 or not re.fullmatch(r"[1-9][0-9]{0,8}", pid_text):
         raise Refused("invalid fixed profile readiness request")
     _core, mapping, instance = _load_profile(name, verify_runtime=False)

@@ -21,7 +21,7 @@ installed services, runtime trees, and credentials are left untouched.
 | Route/artifact | Durable identity and implementation | Current disposition |
 | --- | --- | --- |
 | Retired `lab-vm parent` route | Historical `parent-v3/default` owner-private state, disk, supervisor, guest-local workspace, and recovery journal. | Shell dispatch and parent-only modules in new profile payloads are absent. Historical inventories remain pinned for exact-SHA verification; shared QEMU, provisioning, session and metrics code remains. No owner state was inspected or changed. |
-| Retired `./lab vm system ...` route | Historical fixed systemd singleton, `/var/lib/little-mester-vm` disk, `/etc` identity, fixed ports, and host-workspace export. | Public dispatch, fixed-singleton acceptance entrypoint, and hosted fixed-singleton KVM job are retired. Existing installed service artifacts and shared source implementations remain for compatibility; CI retains only profile bootstrap and separate namespace diagnostics. |
+| Retired `./lab vm system ...` route | Historical fixed systemd singleton, `/var/lib/little-mester-vm` disk, `/etc` identity, fixed ports, and host-workspace export. | Public dispatch, fixed-singleton lifecycle acceptance, and checked-in fixed service-unit/sudoers sources are removed. Fixed-name collision guards remain in profile admission. Existing installed artifacts, if any, were not inspected or changed; CI has no fixed-singleton or namespace-diagnostic lane. |
 | `./lab vm ...` / named profiles | Per-profile managed overlay, root-controlled mapping and transactions, service identities, workspace mode, exact-SHA runtime pin, and systemd-owned lifecycle. | Canonical owner-facing route. |
 
 No generalized migration framework is planned absent a demonstrated
@@ -31,16 +31,21 @@ data-preserving disposition.
 
 ## Current callers and owners
 
-- **Parent:** its public dispatch is retired. `parent-qemu.py`, provisioning,
-  session, metrics, and other parent-era modules still have shared consumers or
-  regression coverage. Parent journals and process records remain private to
-  their owner and are not inspected by this change.
-- **Fixed singleton:** its public dispatch and owner-acceptance route are
-  retired. `system-vm.py`, fixed installer/unit assets, and fixed-unit
-  admission guards remain for shared runtime capabilities and compatibility
-  with existing installations. No hosted fixed-singleton lifecycle
-  qualification remains. Fixed-unit admission remains guarded against
-  named-profile units.
+- **Parent:** its public dispatch and parent-only lifecycle modules are removed
+  from the new source path. `parent-qemu.py`, shared provisioning, session,
+  metrics, and guest-probe capabilities remain with their shared regression
+  coverage. Parent journals and process records remain private to their owner
+  and are not inspected by this change.
+- **Fixed singleton:** its public dispatch, fixed lifecycle acceptance, and
+  checked-in fixed service-unit/sudoers sources are removed. `system-vm.py`
+  retains the named-profile QEMU, metrics-readiness, and guest-SSH capabilities;
+  it is not a fixed-singleton lifecycle implementation. Residual fixed-name
+  collision guards remain in profile admission. `vm-instance.py` constructs
+  only named-profile descriptors; fixed unit names survive only as guard data
+  and frozen historical runtime inventory entries. `system-vm-workspace.py`
+  contains the shared policy/profile adapter, not a default assignment or
+  service entrypoint. Existing installed artifacts, if any, are not inspected
+  or changed, and no fixed-singleton or namespace qualification lane remains.
 - **Named profiles:** bare `./lab vm ...` selects the named `default` profile;
   explicit profile commands enter `profile-control.py` and the signed
   `profile-control-core.py`. Native MCP/`lm-dev`, Ariadne and the
@@ -53,29 +58,29 @@ data-preserving disposition.
 - `profile-control.py` and its fixed signed control core own named-profile
   authorization, mappings, admission and transactions. Systemd owns profile
   service lifetime; `vm-instance.py` validates instance identities.
-- `system-vm.py` is the common fixed/profile QEMU and SSH-readiness
-  implementation. Profile operations that execute the per-profile copy
-  continue to verify and lease its exact recorded SHA.
+- `system-vm.py` is the named-profile runtime for QEMU launch, metrics
+  readiness, SSH readiness, and guest-command policy. Profile operations that
+  execute the per-profile copy continue to verify and lease its exact recorded
+  SHA.
 - `parent-qemu.py` and `parent-provision.py` contain shared QEMU and image
   policy used by more than the parent. They are not parent-only deletion
   candidates.
 - `guest-bootstrap.py::build_foundation()` and
   `parent-session-contract.py` assemble the v3 guest foundation and protected
-  session for fixed and named instances. `build_legacy_parent_base()` remains
-  a compatibility bootstrap for the old parent guest contract.
-- The parent state journal and process supervisor remain parent-specific:
-  their durable run identity and recovery checks are not interchangeable with
-  systemd MainPID or profile transaction state.
+  session for named profiles. `build_legacy_parent_base()` remains a
+  compatibility primitive for the old parent guest contract.
+- Parent-specific state-journal, process-supervisor, launcher, gate, and
+  update-transaction modules are removed from the new source path. Their
+  historical owner state is untouched; shared QEMU/provision/session/metrics
+  code is not treated as parent lifecycle authority.
 
-The retained fixed/profile QMP helpers share the `vm-instance.py` policy
-implementation. The fixed singleton wrapper remains only for installed-unit
-compatibility; profile service hooks use the copy in the fixed signed-control
-bundle, passing the exact QEMU PID, private QMP runtime and socket, and profile
-service UID/GID. Neither path imports caller-selected or per-profile runtime
-code for service stop/status. The public fixed-singleton lifecycle route is
-retired. The parent QMP path remains separate because it verifies a recorded
-durable process identity and supervisor transition rather than a systemd
-MainPID.
+Named-profile service hooks use the `vm-instance.py` QMP policy through the
+fixed signed-control bundle, passing the exact QEMU PID, private QMP runtime
+and socket, and profile service UID/GID. Service stop/status does not import
+caller-selected or per-profile runtime code. No fixed-singleton QMP wrapper or
+lifecycle route remains. The old parent-owned QMP/supervisor lifecycle is
+retired with its owner route; retained QEMU argument and provisioning helpers
+do not provide a durable process supervisor.
 
 Named-profile shutdown uses the validated-instance systemd transaction in
 `vm-instance.py`: canonical closed unit graphs, bounded state reads, pending-job
@@ -94,16 +99,16 @@ path if systemd clears `ControlGroup` after stop. No fixed-singleton shutdown
 route remains available.
 Operations that execute profile runtime code, including workspace assignment,
 retain their existing runtime lease and pass the validated instance descriptor
-to the shared fixed/profile policy instead of raw unit names.
+to shared profile policy instead of raw unit names.
 
 ## Behavior and regression gates
 
-| Contract | Existing evidence to preserve | Required before eventual retirement/rerouting |
+| Contract | Existing evidence to preserve | Remaining named-profile gates |
 | --- | --- | --- |
-| Startup and readiness | Parent/fixed tests retain regression coverage, not public lifecycle dispatch. Named profiles use `tests/vm-profile-control.test.py`, `tests/vm-systemd.test.py`, and `tests/ci-kvm-profile.py`. | The named-profile lane includes guest-local first-boot and restart-persistence probes; those do not establish full lifecycle convergence. Exact-candidate hosted KVM qualification remains unverified. |
-| Stop and recovery | Parent tests cover historical helpers; named profiles use `tests/vm-profile-control.test.py` and `tests/ci-kvm-profile.py`. | Preserve same-disk/workspace/host-key behavior on named profiles, with pending units, stale/foreign sockets and holders, and ambiguity refusal. No legacy owner recovery was run. |
+| Startup and readiness | Shared parent-QEMU/provisioning/session tests retain primitive coverage; named profiles use `tests/vm-profile-control.test.py`, `tests/vm-systemd.test.py`, and `tests/ci-kvm-profile.py`. Retired lifecycle engines have no qualification lane. | The named-profile lane includes guest-local first-boot and restart-persistence probes; those do not establish full lifecycle convergence. Exact-candidate hosted KVM qualification remains unverified. |
+| Stop and recovery | Named profiles use `tests/vm-profile-control.test.py` and `tests/ci-kvm-profile.py`; parent lifecycle recovery tests and fixed-singleton acceptance are removed with those routes. | Preserve same-disk/workspace/host-key behavior on named profiles, with pending units, stale/foreign sockets and holders, and ambiguity refusal. No legacy owner recovery was run. |
 | SSH, auth, TUI and acceptance | Named-profile acceptance uses `tests/vm-systemd.test.py`, `vm-browser-auth.test.py`, `ci-qemu-oauth-bridge.test.py`, and `ci-kvm-profile.py`. Retired fixed/parent acceptance routes have refusal tests. | Keep profile owner consent/model interaction and post-restart history/auth persistence gates. No fixed-singleton acceptance is run. |
-| Workspace, metrics and isolation | Named-profile coverage uses `tests/vm-systemd.test.py`, `vm-profile-control.test.py`, `ci-kvm-profile.py`, and `ci-kvm-profile-diagnostics.test.py`; shared namespace diagnostics remain separate. | Retain peer-isolation, selected-workspace identity, read-only metrics and foreign-resource refusal checks on the canonical graph. |
+| Workspace, metrics and isolation | Named-profile coverage uses `tests/vm-systemd.test.py`, `vm-profile-control.test.py`, `ci-kvm-profile.py`, and `ci-kvm-profile-diagnostics.test.py`. The obsolete standalone namespace-diagnostic lane is removed. | Retain peer-isolation, selected-workspace identity, read-only metrics and foreign-resource refusal checks on the canonical graph; fixed-name collision guards still refuse admission conflicts. |
 | Runtime pin and transactions | Profiles: `tests/vm-profile-control.test.py`, `vm-profile-install-smoke.test.py`, `vm-profile-account-commands.test.py`, and `ci-kvm-profile.py`; exact legacy inventories are covered by `vm-profile-control.test.py`. | Preserve old installed exact-SHA trees and receipts byte-for-byte. A smaller new archive must not invalidate historical pins or their verification. |
 
 The route/payload retirement does not retire security, recovery, deadline,
@@ -111,6 +116,16 @@ runtime-verification, or first-boot regressions. Historical parent tests remain
 where they validate shared code or preserved exact-SHA artifacts; named-profile
 tests qualify the canonical owner-facing lifecycle. No owner-state behavior is
 claimed as migrated.
+
+Historical runbooks and workflow inventories are not current lifecycle
+authority. `docs/parent-lifecycle-acceptance.md` and
+`docs/workflows/phase1-owner-functional-acceptance.md` are archived and must not
+be run; `docs/vm-v3-phase1-smoke.md`, `docs/systemd-vm.md`,
+`docs/vm-stage-a-owner-acceptance.md`, and
+`docs/workflows/phase1-b0-overlap-inventory.md` retain historical context with
+retirement boundaries. The earlier `docs/workflows/phase1-continuous-execution.md`
+describes a superseded program workflow. Current implementation, test, and
+qualification ownership is described by this document and ticket #75.
 
 ## First-boot network readiness
 
@@ -164,10 +179,12 @@ Until then, no first-boot improvement is claimed.
 
 The route and payload boundary removes parent-only lifecycle modules from new
 profile archives and install dependencies while freezing their historical
-runtime inventories for existing exact-SHA pins. It does not delete or rewrite
-legacy runtime trees, fixed installer/unit artifacts, disks, state, workspace
-content, or credentials. The shared QEMU, provisioning, session, guest-probe,
-and metrics contracts remain in place.
+runtime inventories for existing exact-SHA pins. Fixed-singleton unit and
+sudoers source assets and their lifecycle qualification path are removed from
+this repository; fixed-name admission guards remain. No already-installed
+service artifact, legacy runtime tree, disk, state, workspace content, or
+credential was inspected, removed, or rewritten. The shared QEMU, provisioning,
+session, guest-probe, and metrics contracts remain in place.
 
 Any later cutover must separately establish the value and disposition of each
 existing disk/state path, map guest-local versus host-assigned workspace

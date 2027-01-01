@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create the persistent parent qcow2 once, at its chosen initial capacity."""
+"""Shared validation and provisioning primitives for named VM profiles."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import importlib.util
 
 IMAGE_URL = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img"
 IMAGE_SHA256 = "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
-MAX_DOWNLOAD_SECONDS = 300
 PROFILE_OVERLAY_NAME = "disk.qcow2"
 PROFILE_OVERLAY_SIZE = 64 * 1024**3
 PROFILE_BASE_VIRTUAL_SIZE = 3_758_096_384
@@ -51,7 +50,7 @@ def _validate_host_tool(path: str) -> None:
     try:
         module.validate_executable(path)
     except (OSError, ValueError) as error:
-        raise Refused("parent provisioning tool is not from a protected host path") from error
+        raise Refused("VM provisioning tool is not from a protected host path") from error
 
 
 def validate_qcow2_info(data: object, expected_size: int | None = None) -> int:
@@ -75,8 +74,8 @@ def validate_qcow2_info(data: object, expected_size: int | None = None) -> int:
 def validate_profile_overlay_info(data: object, *, expected_base: str) -> int:
     """Validate the one approved profile overlay-to-base qcow2 relationship.
 
-    This deliberately does not relax ``validate_qcow2_info``: the fixed and
-    development singleton disks remain flattened images with no backing chain.
+    This deliberately does not relax ``validate_qcow2_info``: only named-profile
+    overlays accept a backing chain; flattened images remain separately checked.
     """
     format_specific = data.get("format-specific") if isinstance(data, dict) else None
     format_data = format_specific.get("data") if isinstance(format_specific, dict) else None
@@ -475,136 +474,5 @@ def _info(qemu_img: str, path: str, *, directory_fd: int, file_fd: int | None = 
     return value
 
 
-def _private_regular_at(directory_fd: int, name: str, *, required: bool = True) -> os.stat_result | None:
-    try:
-        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        if required:
-            raise Refused(f"expected private parent file is missing: {name}")
-        return None
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-        raise Refused(f"unsafe private parent file: {name}")
-    return info
-
-
-def create_initial_disk(*, state, capacity_gib: int, qemu_img: str, curl: str,
-                        lock_fd: int, home: str | os.PathLike | None = None) -> dict:
-    """Download/verify/flatten the pinned base image and publish one sparse disk.
-
-    This is creation-time sizing only. There is no post-creation resize path.
-    All partial files are retained on failure for owner inspection.
-    """
-    if type(capacity_gib) is not int or not 1 <= capacity_gib <= 4096:
-        raise Refused("initial virtual capacity must be an integer from 1 through 4096 GiB")
-    for name, executable in (("qemu-img", qemu_img), ("curl", curl)):
-        if (not isinstance(executable, str) or not executable.startswith("/")
-                or os.path.realpath(executable) != executable):
-            raise Refused(f"{name} executable must be an absolute canonical path")
-        _validate_host_tool(executable)
-    state._verify_lock_fd(lock_fd, home=home)
-    directory_fd = state._open_directory_chain(create=False, home_override=home)
-    if directory_fd is None:
-        raise Refused("private parent state is absent")
-    try:
-        parent = state._read_json(directory_fd, "parent.json")
-        state.validate_parent(parent)
-        if parent["disk"]["provisioned"]:
-            artifacts = {"base-image.part", "base-image.qcow2", "disk.qcow2.part"}
-            if artifacts.intersection(os.listdir(directory_fd)):
-                raise Refused("provisioned disk has leftover creation artifacts requiring owner inspection")
-            info = _private_regular_at(directory_fd, "disk.qcow2")
-            if info.st_dev != parent["disk"]["device"] or info.st_ino != parent["disk"]["inode"]:
-                raise Refused("existing parent disk identity does not match metadata")
-            validate_qcow2_info(_info(qemu_img, f"/proc/self/fd/{directory_fd}/disk.qcow2",
-                                      directory_fd=directory_fd),
-                                capacity_gib * 1024**3)
-            return parent
-        if parent["disk"]["virtual_capacity_gib"] != capacity_gib:
-            raise Refused("initial capacity differs from the capacity recorded at parent creation")
-        for name in ("base-image.part", "base-image.qcow2", "disk.qcow2.part", "disk.qcow2"):
-            _private_regular_at(directory_fd, name, required=False)
-            try:
-                os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            raise Refused(f"preserving existing creation artifact for owner inspection: {name}")
-
-        base_fd = os.open("base-image.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                          0o600, dir_fd=directory_fd)
-        try:
-            os.fchmod(base_fd, 0o600)
-            result = subprocess.run([curl, "-q", "--fail", "--location", "--silent", "--show-error",
-                                     "--max-time", str(MAX_DOWNLOAD_SECONDS), "--retry", "2", IMAGE_URL],
-                                    stdin=subprocess.DEVNULL, stdout=base_fd, stderr=subprocess.DEVNULL,
-                                    check=False, timeout=MAX_DOWNLOAD_SECONDS + 10, close_fds=True)
-            os.fsync(base_fd)
-            if result.returncode != 0:
-                raise Refused("pinned Ubuntu base image download failed; partial evidence retained")
-        finally:
-            os.close(base_fd)
-        digest = hashlib.sha256()
-        read_fd = os.open("base-image.part", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
-        try:
-            while block := os.read(read_fd, 1024 * 1024):
-                digest.update(block)
-        finally:
-            os.close(read_fd)
-        if digest.hexdigest() != IMAGE_SHA256:
-            raise Refused("pinned Ubuntu image checksum mismatch; partial evidence retained")
-        base_info = validate_qcow2_info(_info(qemu_img, f"/proc/self/fd/{directory_fd}/base-image.part",
-                                              directory_fd=directory_fd))
-        capacity_bytes = capacity_gib * 1024**3
-        if base_info > capacity_bytes:
-            raise Refused("requested initial capacity is smaller than the pinned base image")
-        os.link("base-image.part", "base-image.qcow2", src_dir_fd=directory_fd,
-                dst_dir_fd=directory_fd, follow_symlinks=False)
-        os.unlink("base-image.part", dir_fd=directory_fd)
-        os.fsync(directory_fd)
-
-        part_fd = os.open("disk.qcow2.part", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                          0o600, dir_fd=directory_fd)
-        os.fchmod(part_fd, 0o600)
-        part_path = f"/proc/self/fd/{part_fd}"
-        base_path = f"/proc/self/fd/{directory_fd}/base-image.qcow2"
-        try:
-            convert = subprocess.run([qemu_img, "convert", "-f", "qcow2", "-O", "qcow2",
-                                      base_path, part_path], stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     check=False, timeout=600, close_fds=True,
-                                     pass_fds=(directory_fd, part_fd))
-            if convert.returncode != 0:
-                raise Refused("flattening the pinned base image failed; partial evidence retained")
-            os.fsync(part_fd)
-            resize = subprocess.run([qemu_img, "resize", "-f", "qcow2", part_path, f"{capacity_gib}G"],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, check=False, timeout=60,
-                                    close_fds=True, pass_fds=(directory_fd, part_fd))
-            if resize.returncode != 0:
-                raise Refused("initial virtual-capacity sizing failed; partial evidence retained")
-            disk_info_json = _info(qemu_img, part_path, directory_fd=directory_fd, file_fd=part_fd)
-            validate_qcow2_info(disk_info_json, capacity_bytes)
-            part_info = os.fstat(part_fd)
-            path_info = _private_regular_at(directory_fd, "disk.qcow2.part")
-            if (part_info.st_dev, part_info.st_ino) != (path_info.st_dev, path_info.st_ino):
-                raise Refused("qemu-img output path no longer names its exclusively created disk inode")
-            os.link("disk.qcow2.part", "disk.qcow2", src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd, follow_symlinks=False)
-            published = os.stat("disk.qcow2", dir_fd=directory_fd, follow_symlinks=False)
-            if (published.st_dev, published.st_ino) != (part_info.st_dev, part_info.st_ino):
-                raise Refused("published parent disk does not match the exclusively created qemu-img output")
-            os.unlink("disk.qcow2.part", dir_fd=directory_fd)
-            os.fsync(directory_fd)
-            parent["disk"].update({"provisioned": True, "device": part_info.st_dev, "inode": part_info.st_ino})
-            state._atomic_json(directory_fd, "parent.json", parent)
-            os.unlink("base-image.qcow2", dir_fd=directory_fd)
-            os.fsync(directory_fd)
-            return parent
-        finally:
-            os.close(part_fd)
-    finally:
-        os.close(directory_fd)
-
-
 if __name__ == "__main__":
-    raise SystemExit("parent-provision.py is an internal state primitive, not an installer")
+    raise SystemExit("parent-provision.py is a shared profile provisioning primitive, not an installer")

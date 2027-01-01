@@ -1507,65 +1507,48 @@ ownership. If the trusted runtime/source premise changes, review source/build
 provenance and the launch chain rather than treating snapshot equality as an
 equivalent proof.
 
-The production workspace adapters are concrete and intentionally role-specific.
-The fixed unit, `systemd/little-mester-vm-workspace.service`, invokes the
-installed `system-vm.py locked-service workspace --owner=@LM_VM_OWNER@` and then
-`system-vm-workspace.py default-ready`. Its assigned-path bind is staged at the
-fixed `/run/little-mester-vm-workspace-share` runtime before the helper mounts
-and verifies the export. The named-profile renderer,
-`profile-control.py::_expected_unit_text/_expected_workspace_dropin`, invokes
-the installed profile-control service wrapper as `service workspace NAME`,
-followed by `service workspace-socket-ready NAME`; its drop-in binds the
-assigned path directly to `/workspace` and the profile runtime to `/run/profile`.
-Per-profile IDs, socket ownership/access, and runtime paths are required for
-profile isolation; protected assignments and host-admission/lifecycle checks
-preserve each profile's independent state and resource governance. These are not
-interchangeable with the singleton's shared owner/control identity and fixed
-runtime.
+The current production workspace adapter is the named-profile path.
+`profile-control.py::_expected_unit_text/_expected_workspace_dropin` renders the
+profile unit and its protected drop-in; the unit invokes the signed helper as
+`service workspace NAME`, followed by `service workspace-socket-ready NAME`.
+The drop-in binds the assigned directory directly to `/workspace` and that
+profile's runtime to `/run/profile`. Per-profile IDs, socket ownership/access,
+runtime paths, protected assignment identity, and admission checks preserve
+independent state and resource governance.
 
-The unit sources also differ in their actual systemd policy expressions: the
-fixed unit sets `Group=lm-vm-control`, `UMask=0077`, three fixed
-`RuntimeDirectory` paths at mode `0750`, and `ProtectHome=tmpfs`; it explicitly
-sets `NoExecPaths=/` and an `ExecPaths` allowlist. The named unit leaves `Group`
-unset, uses `UMask=0007`, one per-profile staging `RuntimeDirectory` at mode
-`0700`, and `ProtectHome=yes`; it has no matching `NoExecPaths/ExecPaths`
-allowlist and instead declares its additional kernel/SUID/address-family
-restrictions. Both bound capabilities for bootstrap; the fixed unit spells out
-the set while the named renderer uses `policy.BOOTSTRAP_CAP_NAMES` (currently
-the same reviewed set). These are source-level role differences, not a request
-for mechanical policy parity. The fixed share staging and `default-ready`
-wrapper are candidates for historical-adapter review only during separately
-authorized #57/M4 work; absent evidence, do not change them now.
+`system-vm-workspace.py` remains as shared workspace identity, confinement,
+native virtiofsd bootstrap, and readiness policy. The fixed-singleton
+assignment publisher, default socket/runtime path, default service dispatch,
+and default readiness entrypoint are removed from the current source. A
+previously installed fixed workspace unit, if any, was not inspected or
+changed; residual fixed-name checks are profile-admission collision guards,
+not an active singleton lifecycle or qualification path. Installed-service
+retirement remains separately authorized.
 
-Both workspace paths retain the shared
-`system-vm-workspace.py::bootstrap_workspace` and
-`workspace_ready -> _native_workspace_ready` checks, including native
-virtiofsd confinement/readiness guarantees. Fixed and named production QEMU
-services converge through `system-vm.py::exec_qemu/prepare_qemu_launch` to
-`parent-qemu.py::build_system_qemu_argv`: the singleton supplies its disk and
-seed FDs, while a named profile supplies its writable overlay plus pinned
-read-only base and seed FDs. The transient guest lane alone uses
-`build_ci_qemu_argv` and its CI-owned QEMU lifecycle. Singleton and named guest
-seed generation both use `guest-bootstrap.py::build_foundation` and the shared
-`parent-session-contract.py` contract.
+Generated profile units leave `Group` unset, use `UMask=0007`, a per-profile
+staging `RuntimeDirectory` at mode `0700`, and `ProtectHome=yes`, with their
+profile-specific kernel/SUID/address-family restrictions. These are the
+current profile policy expressions; the old fixed unit's policy is historical
+design context, not a second supported production adapter.
 
-Shutdown also has shared semantics but a duplicated protocol implementation:
-the fixed unit calls `system-vm.py::qmp_powerdown_and_wait`, while the generated
-profile unit calls `profile-control.py::_fixed_profile_qmp_powerdown_and_wait`.
-Both bind to the systemd MainPID with a pidfd, authenticate the QMP peer and
-service UID, send bounded `system_powerdown`, and wait for process exit. Their
-entrypoint and per-instance runtime/socket checks are legitimate adapters; the
-framing and bounded exchange are a historical duplication worth reviewing in
-authorized #57/M4 consolidation, not part of this correction. The profile-only
-`_fixed_profile_qmp_query_status` is a separate bounded qualification diagnostic,
-not a second production shutdown contract.
+Named-profile QEMU launch uses `system-vm.py` and the shared
+`parent-qemu.py` argument builder; the profile supplies its writable overlay,
+pinned read-only base, and seed FDs. Shared provisioning and session-contract
+primitives remain available to the profile engine. The transient guest lane
+uses its own CI-owned QEMU lifecycle. No fixed-singleton production QEMU
+lifecycle or acceptance lane remains in this source tree.
 
-These common primitives do not unify the trust/lifecycle paths: the fixed
-singleton uses its fixed-system installer, installed helpers, and owner
-acceptance; named profiles use the signed control/helper path plus each
-profile's pinned runtime; transient CI owns temporary QEMU and guest artifacts.
-Workspace-only qualification overlaps the profile lane's single-service
-prerequisite check while uniquely proving two-service behavior without QEMU.
+Named-profile stop and QMP checks use the fixed signed control policy in
+`vm-instance.py`, bound to the systemd MainPID and the profile's private QMP
+runtime/socket and service identity. It sends bounded `system_powerdown` and
+waits for process exit; profile-specific cgroup and workspace proofs remain
+profile-control responsibilities. There is no fixed-singleton shutdown route.
+
+The retained shared primitives do not restore the retired trust paths: named
+profiles use the signed control/helper path plus each profile's pinned runtime,
+and transient CI owns temporary QEMU and guest artifacts. Workspace-only
+qualification exercises shared workspace primitives without starting the
+retired singleton lifecycle.
 
 Sanitized run #391 provides a timing example, not a benchmark (the source and
 stage observations are recorded append-only on #67): fixed production readiness
@@ -1778,7 +1761,7 @@ parallel streams.
 | Ticket | Primary ownership | Shared seam / restriction |
 |---|---|---|
 | #67 profiles | Fixed root-owned control helper and protocol v1; common signed bootstrap/update transaction; authoritative mappings; manifest/inventory/prune; profile accounts, units, locks, paths and lifecycle; profile-aware runtime support and tests. Owns the four manifest-owned guard drop-ins on fixed-singleton component units and profile/singleton unit-state admission. | Runtime operations execute only from a profile-pinned `/opt/<SHA>` install. The singleton base units, `/usr/lib` runtime, disk and credentials are not replaced. The guards affect only the fixed singleton; they must not gate or alter `feat/vm-approach`. Do not edit public `lab` grammar; provide the fixed helper protocol to #70. Coordinate PTY and metrics seams with #69/#68. |
-| #70 CLI/settings | `lab` public grammar and request construction for the named-profile helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; profile owner routing; exact artifact allowlists in fixed installer/update verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. Profile commands never load checkout lifecycle code. `./lab vm` is the canonical owner lifecycle; fixed and parent dispatches are retired while their artifacts remain untouched. Native package managers install dependencies only; signed bootstrap/update and immutable SHA runtime policy remain separate trust transitions. |
+| #70 CLI/settings | `lab` public grammar and request construction for the named-profile helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; profile owner routing; exact artifact allowlists in fixed installer/update verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. Profile commands never load checkout lifecycle code. `./lab vm` is the canonical owner lifecycle; fixed and parent dispatches and source lifecycle assets are retired. Any installed artifacts remain untouched. Native package managers install dependencies only; signed bootstrap/update and immutable SHA runtime policy remain separate trust transitions. |
 | #69 terminal | Shared fixed-system/profile TUI SSH/PTy helper and actual interactive regressions; document observed key semantics. | Request JSON is consumed before interactive I/O; helper then reopens `/dev/tty`, restores it to fd 0/1/2, and `exec`s the pinned client in the existing foreground process group. Require TTY on all three streams. The typed context contains only a resolved fixed loopback SSH port, canonical profile key/known-host paths, and validated TERM; no caller argv or remote command. Use fixed SSH options, `-tt`, `EscapeChar=none`, no forwarding, strict pinned host key, and fixed `/usr/local/bin/lm-opencode`. Preserve stdin bytes, output, resize/SIGWINCH, Ctrl+C, and exact SSH exit status; no JSON is mixed into TUI output. The client uses OpenCode's guest-local managed service; SSH disconnect does not stop the backend. SSH private key is generated atomically at its canonical protected path and never staged to `/tmp` or workspace. Do not edit `system-vm.py`; #67 owns the profile call site and #70 public routing. |
 | #68 metrics | Host collector availability projection and TUI sensor-specific rendering; fixture, history, stale/error and renderer tests. | Keep the canonical collector contract in `parent-metrics.py`. `/metrics` returns exact `{source,run_id,sequence,timestamp,cpu,memory,gpu,availability,temperatures}`; `run_id` is new per service process and `sequence` increases once per completed collection attempt. Identical cached payloads keep the same sequence. `/history?n=60` returns completed samples `{run_id,sequence,timestamp,gpu_util,vram_pct,gpu_temp,availability}`; unavailable readings and VRAM with no valid denominator are `null`, never zero, and a repeated request does not append a duplicate sample. `availability` has exactly `cpu`, `memory`, `gpus`, `temperatures`, each `available` or a collector code (`no_device`, `no_sensors`, `unsupported`, `permission_denied`, `timeout`, `collector_failed`, `malformed`). Unavailable CPU/memory/temperatures are `null`; unavailable GPU is `[]` with its reason. Server sets `Cache-Control: no-store`; client requests with `cache:"no-store"`. #67 owns per-profile service/history state, unit, runtime port file and QEMU guestfwd binding. TUI polls every 500 ms, preserves null chart gaps and renders unavailable values as `—`. A valid response refreshes freshness only when `(run_id,sequence)` advances; same-sequence cached responses, HTTP errors and malformed payloads do not. Use guest-monotonic `performance.now()` receipt time and mark retained last-known values stale after 2 seconds without a newer valid sample. No new host listener or transport. |
 | #66 integration | Contract, evidence ledger, common-base integration and final cross-stream verification. | No stream changes `feat/vm-approach-3`, pushes, merges, performs Ariadne operations, or reports owner acceptance without supplied evidence. |
@@ -1787,10 +1770,12 @@ Current routing: bare `./lab vm ...` selects named profile `default`; explicit
 profile commands enter the fixed signed control helper and execute the profile's
 pinned `/opt/<SHA>` entrypoint. The `lab-vm parent`, `./lab vm system`, and
 owner-acceptance `--parent-accept`/`--system-vm` routes are retired. Their
-underlying modules and installed artifacts are not thereby removed, adopted,
-or operated on. The remaining fixed-unit CI entrypoints are limited to profile
-bootstrap and separate namespace diagnostics; they do not qualify the fixed
-singleton lifecycle.
+parent-only source modules and fixed service-unit/sudoers source files are
+removed; frozen historical inventories remain for exact old-runtime
+verification, and installed artifacts are not adopted or operated on. Fixed
+unit names remain only as profile admission/collision guards. CI retains
+profile-control bootstrap and named-profile qualification; the separate
+namespace-diagnostic lane is retired.
 
 ## Required cross-stream checks
 

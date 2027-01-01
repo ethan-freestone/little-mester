@@ -395,15 +395,17 @@ class HostDependencyTests(unittest.TestCase):
              self.assertRaisesRegex(dependencies.DependencyError, "was interrupted"):
             dependencies.ensure("production", interactive=True)
 
-    def test_both_backend_maps_and_ci_specific_sg_boundary(self):
+    def test_both_backend_maps_and_ci_profile_bootstrap_boundary(self):
         for scope in ("production", "profile-update", "acceptance", "system-install"):
             for requirement in dependencies.REQUIREMENTS[scope]:
                 if requirement.executable or requirement.module:
                     self.assertTrue({"apt", "pacman"}.issubset(dict(requirement.packages)), requirement.name)
         source = (ROOT / "lib/vm/system-acceptance.py").read_text()
         self.assertNotIn("/usr/bin/sg", source)
-        ci = (ROOT / "tests/ci-kvm-system-unit.py").read_text()
-        self.assertIn('"/usr/bin/sg", "lm-vm-control", "-c"', ci)
+        ci = (ROOT / "tests/ci-kvm-profile-control.py").read_text()
+        self.assertNotIn("/usr/bin/sg", ci)
+        self.assertIn('argv = [str(REPO / "lab"), "vm", "bootstrap"]', ci)
+        self.assertNotIn("--namespace-diagnostics", ci)
 
     def test_fixed_singleton_owner_cli_route_is_retired(self):
         source = (ROOT / "tools/vm-owner-acceptance").read_text()
@@ -432,14 +434,19 @@ class HostDependencyTests(unittest.TestCase):
         args = owner_cli.parser().parse_args(["--prepare-dependencies", "production"])
         self.assertIsNone(args.sha)
 
-    def test_production_vm_implementation_is_not_duplicated_or_modified(self):
+    def test_profile_vm_runtime_retains_shared_qemu_and_guest_capabilities(self):
         system_vm = (ROOT / "lib/vm/system-vm.py").read_text()
         self.assertNotIn('"up": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl"', system_vm)
         self.assertNotIn("def _fixed_exec", system_vm)
         self.assertIn("def _load_profile_provision", system_vm)
-        self.assertIn("def _locked_service_exec", system_vm)
+        self.assertNotIn("def _locked_service_exec", system_vm)
+        self.assertIn("def prepare_qemu_launch", system_vm)
+        self.assertIn("def exec_qemu", system_vm)
+        self.assertIn("def run_guest_command", system_vm)
         install = (ROOT / "tools/vm-system-install").read_text()
-        self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py", 0o644)', install)
+        self.assertIn('"lib/vm/system-vm-workspace.py": (PROFILE_WORKSPACE_ADAPTER, 0o644)',
+                      install)
+        self.assertIn('"lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755)', install)
 
 
 if __name__ == "__main__":

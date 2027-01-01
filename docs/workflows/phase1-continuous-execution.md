@@ -1,5 +1,12 @@
 # Phase 1 continuous execution workflow
 
+> **Historical workflow — not current lifecycle authority.** This process
+> describes the earlier PR #20 / tickets #53–#57 program. Its persistent-parent
+> acceptance and overlap steps are superseded by named-profile convergence in
+> ticket #75. Do not use its parent acceptance links or commands for owner-state
+> operations; consult `docs/vm-lifecycle-consolidation.md` for current routing
+> and gates.
+
 **Scope:** tickets #53–#57 and their approved Phase 1 work. For PR #20 and subsequent
 development, the owner-mandated process below also applies alongside the ticket-specific
 workflow; it preserves approved functional objectives, security architecture, acceptance

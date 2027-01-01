@@ -17,8 +17,8 @@ import uuid
 from types import ModuleType
 
 MAPPING_SCHEMA_VERSION = 2
-RUNTIME_API_VERSION = 3
-SUPPORTED_RUNTIME_API_VERSIONS = frozenset({2, RUNTIME_API_VERSION})
+RUNTIME_API_VERSION = 4
+SUPPORTED_RUNTIME_API_VERSIONS = frozenset({2, 3, RUNTIME_API_VERSION})
 HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")

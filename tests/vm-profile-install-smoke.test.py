@@ -869,39 +869,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertFalse(any(path.is_relative_to(candidate_root) for path in loaded_paths))
         self.assertEqual(len(stop_calls), 1)
 
-    def test_installed_fixed_owner_down_route_is_retired(self):
-        fixed_policy_path = self.fixed_lib / "vm-instance.py"
-        fixed_runtime_path = self.fixed_lib / "system-vm.py"
-        for relative, destination in (
-                ("lib/vm/vm-instance.py", fixed_policy_path),
-                ("lib/vm/system-vm.py", fixed_runtime_path)):
-            destination.write_bytes((ROOT / relative).read_bytes())
-            destination.chmod(0o644)
-
-        loaded_paths = []
-        original_spec_from_file_location = importlib.util.spec_from_file_location
-        def record_module_path(name, location, *args, **kwargs):
-            loaded_paths.append(pathlib.Path(location).resolve())
-            return original_spec_from_file_location(name, location, *args, **kwargs)
-
-        with mock.patch.object(importlib.util, "spec_from_file_location",
-                               side_effect=record_module_path):
-            fixed = load_extensionless(
-                f"profile_smoke_installed_fixed_down_{id(self)}", fixed_runtime_path)
-
-        with (mock.patch.object(importlib.util, "spec_from_file_location",
-                                side_effect=record_module_path),
-              mock.patch.object(fixed.sys, "argv", [
-                  str(fixed_runtime_path), "owner", "down"]),
-              mock.patch.object(fixed.subprocess, "run") as run,
-              contextlib.redirect_stderr(io.StringIO()) as stderr):
-            with self.assertRaises(SystemExit) as error:
-                fixed.main()
-
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("invalid choice", stderr.getvalue())
-        self.assertIn(fixed_policy_path.resolve(), loaded_paths)
-        run.assert_not_called()
 
     def test_copied_helper_payload_loads_only_the_selected_runtime_provisioner(self):
         """Exercise module selection in a synthetic tree, not signed installation.
@@ -1138,30 +1105,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             provision._validate_host_tool("/usr/bin/true")
         self.assertFalse(policy_path.exists())
         self.assertTrue((ROOT / "lib/vm/executable-policy.py").is_file())
-
-
-class WorktreeInstalledInventoryTests(unittest.TestCase):
-    def test_parent_guest_probe_is_in_the_pinned_and_actual_installed_inventories(self):
-        relative = "lib/vm/parent-guest-probes.py"
-        owner_name = f"worktree_inventory_owner_{id(self)}"
-        installer_name = f"worktree_inventory_installer_{id(self)}"
-        owner = load_extensionless(owner_name, ROOT / "tools/vm-owner-acceptance")
-        installer = load_extensionless(installer_name, ROOT / "tools/vm-system-install")
-        try:
-            self.assertEqual(owner._profile_runtime_files_from_source()[relative], 0o644)
-            self.assertEqual(
-                installer.FILES[relative],
-                ("/usr/lib/little-mester-vm/parent-guest-probes.py", 0o644))
-            self.assertIn(relative, installer.UPDATE_ADDITIONALS)
-            self.assertIn(relative, installer.PERMANENT_INTERLOCK_RELATIVES)
-            source = ROOT / relative
-            self.assertEqual(
-                installer.source_payload(
-                    ROOT, relative, pwd.getpwuid(os.getuid()).pw_name),
-                source.read_bytes())
-        finally:
-            sys.modules.pop(owner_name, None)
-            sys.modules.pop(installer_name, None)
 
 
 if __name__ == "__main__":

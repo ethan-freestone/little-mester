@@ -357,19 +357,18 @@ def workflow_job(name):
     raise AssertionError(f'missing workflow job: {name}')
 job = workflow_job('transient-qemu-integration')
 vm_unit_job = workflow_job('vm-unit-contract')
-diagnostics_job = workflow_job('systemd-namespace-diagnostics')
 workspace_job = workflow_job('vm-workspace-services')
 profile_job = workflow_job('vm-profile-integration')
-singleton_harness_mentions = [
+profile_control_harness_mentions = [
     line.strip() for line in workflow_text.splitlines()
-    if 'tests/ci-kvm-system-unit.py' in line
+    if 'tests/ci-kvm-profile-control.py' in line
 ]
 session_contract = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/parent-session-contract.py'
 session_contract_text = session_contract.read_text()
 profile_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-profile.py'
 profile_harness_text = profile_harness.read_text()
-singleton_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-system-unit.py'
-singleton_harness_text = singleton_harness.read_text()
+profile_control_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-profile-control.py'
+profile_control_harness_text = profile_control_harness.read_text()
 lab_text = pathlib.Path(sys.argv[1]).parents[1].joinpath('lab').read_text()
 opencode_readiness_text = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/opencode-readiness.sh'
 opencode_readiness_text = opencode_readiness_text.read_text()
@@ -390,26 +389,22 @@ assert 'name: VM guest integration tests' in job
 assert 'name: VM profile integration tests' in profile_job
 assert 'name: VM workspace production services' in workspace_job
 assert 'production-systemd-vm-acceptance' not in workflow_text
-assert singleton_harness_mentions == [
-    'run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control',
-    'run: python3 tests/ci-kvm-system-unit.py --namespace-diagnostics',
+assert profile_control_harness_mentions == [
+    'run: python3 tests/ci-kvm-profile-control.py --bootstrap-profile-control',
 ]
+assert 'systemd-namespace-diagnostics' not in workflow_text
+assert '--namespace-diagnostics' not in workflow_text
 assert job.count('if:') == 1 and job.count('if: always()') == 1
 assert 'needs:' not in job and 'needs:' not in workspace_job and 'needs:' not in profile_job
-assert 'tests/ci-kvm-system-unit.py' not in job
+assert 'tests/ci-kvm-profile-control.py' not in job
 assert "if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}" in profile_job
 assert 'm2-qemu-acceptance' not in workflow_text
 assert 'workflow_dispatch:' not in workflow_text
 assert 'github.event.pull_request.head.sha || github.sha' in job
 assert 'pr_merge_commit_second_parent' in job and 'source_head_sha=' in job
 assert 'timeout-minutes: 90' in job
-assert 'timeout-minutes: 90' in profile_job
-assert 'timeout-minutes: 15' in diagnostics_job
-assert 'python3 tests/ci-kvm-system-unit.py --namespace-diagnostics' in diagnostics_job
-assert 'needs:' not in diagnostics_job
-assert '/dev/kvm' not in diagnostics_job and 'accel=kvm' not in diagnostics_job
-assert 'tests/ci-kvm-system-unit.py' not in job
-assert 'tests/ci-kvm-system-unit.py --namespace-diagnostics' in diagnostics_job
+assert 'timeout-minutes: 120' in profile_job
+assert 'tests/ci-kvm-profile-control.py' not in job
 assert 'workflow_sha=' in profile_job and 'source_head_sha=' in profile_job
 assert 'pr_merge_commit_second_parent' in profile_job
 assert 'Exercise exact pinned production systemd VM unit on disposable hosted KVM' not in workflow_text
@@ -557,32 +552,32 @@ assert 'cache:' not in profile_job
 assert 'cancel-in-progress: true' in workflow_text
 assert ('concurrency:' not in job and 'concurrency:' not in workspace_job
         and 'concurrency:' not in profile_job)
-assert 'tests/ci-kvm-system-unit.py' not in profile_job
+assert 'tests/ci-kvm-profile-control.py' not in profile_job
 assert 'tests/ci-kvm-profile.py' in profile_job
-assert 'bootstrap_profile_control(sha)' in singleton_harness_text
+assert 'bootstrap_profile_control(sha)' in profile_control_harness_text
 assert 'Install production host dependencies' in workspace_job
 assert 'python3 tests/ci-kvm-profile.py --trust-preflight' not in workspace_job
 assert 'Run named-profile qualification with disposable host-local development trust' in profile_job
 assert 'python3 tests/ci-kvm-profile.py --trust-preflight' not in profile_job
 assert profile_job.index('Install disposable-VM host dependencies') < profile_job.index(
     'Run named-profile qualification with disposable host-local development trust')
-assert 'Bootstrap profile control and historical scanner runtime' in vm_unit_job
-assert 'python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control' in vm_unit_job
+assert 'Bootstrap profile control' in vm_unit_job
+assert 'python3 tests/ci-kvm-profile-control.py --bootstrap-profile-control' in vm_unit_job
 assert 'run: scripts/validate python-tests' in vm_unit_job
 assert 'Require named profile stopped' in profile_job
 assert 'tests/ci-kvm-profile.py --cleanup' in profile_job
-assert 'tests/ci-kvm-system-unit.py' not in profile_job
+assert 'tests/ci-kvm-profile-control.py' not in profile_job
 assert 'run: python3 tests/ci-kvm-profile.py' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
 assert "steps.host_dependencies.outcome == 'success'" in profile_job
-assert 'tools/vm-owner-acceptance' in singleton_harness_text
+assert 'argv = [str(REPO / "lab"), "vm", "bootstrap"]' in profile_control_harness_text
 assert 'PROFILE_BOOTSTRAP._validate_commit(REPO) == sha' in profile_harness_text
 assert 'run_public_cli_approved(' in profile_harness_text
 assert 'required_confirmation="bootstrap"' in profile_harness_text
 assert 'create_test_signed_bundle' not in profile_harness_text
 assert 'load_ci_trust' not in profile_harness_text
-assert 'SINGLETON_CI.install_pinned_candidate(' not in profile_harness_text
+assert 'PROFILE_CI.install_pinned_candidate(' not in profile_harness_text
 assert 'profile_host_enrollment=PASS installer=production-vm-system-install' in profile_harness_text
 assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")' in lab_text
 assert 'pidfd_send_signal' in pathlib.Path(sys.argv[1]).with_name('ci-process-signal.py').read_text()

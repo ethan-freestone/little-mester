@@ -60,6 +60,7 @@ HISTORICAL_SOURCES = load(
     "test_historical_source_fixtures", ROOT / "tests/historical-source-fixtures.py")
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
 SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
+INSTANCE_POLICY = load("test_profile_control_vm_instance", ROOT / "lib/vm/vm-instance.py")
 SESSION_CONTRACT = load(
     "test_profile_guest_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 SYSTEM_WORKSPACE = load(
@@ -373,7 +374,7 @@ class SystemAcceptanceControlManifestTests(unittest.TestCase):
                   mock.patch.object(CI_PROFILE.subprocess, "run", expected_helper_read),
                   mock.patch.object(CI_PROFILE, "run_public_cli_approved",
                                     side_effect=public_bootstrap) as public_cli,
-                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
+                  mock.patch.object(CI_PROFILE.PROFILE_CI, "protected_file_bytes",
                                    side_effect=read_protected),
                   mock.patch.object(CI_PROFILE.PROFILE_INSTALLER, "_control_canonical",
                                     return_value=receipt_payload),
@@ -400,45 +401,6 @@ class SystemAcceptanceControlManifestTests(unittest.TestCase):
         self.assertLess(
             current_bootstrap.index("qualify_public_historical_control_installation()"),
             current_bootstrap.index('run_public_cli_approved(\n            ["bootstrap"]'))
-
-    def test_acceptance_uses_privileged_signed_manifest_verifier_without_loading_it(self):
-        acceptance = CI_PROFILE.SYSTEM_ACCEPTANCE
-        with tempfile.TemporaryDirectory(prefix="system-acceptance-manifest-") as temporary:
-            manifest = pathlib.Path(temporary) / "control-manifest.json"
-            manifest.write_text("{}\n", encoding="ascii")
-            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
-                  mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
-                      stdout=b"control_manifest=verified\n")) as run):
-                module_name = acceptance.__name__
-                previous_module = sys.modules.pop(module_name, None)
-                try:
-                    self.assertTrue(acceptance._control_manifest_guard_state())
-                finally:
-                    if previous_module is not None:
-                        sys.modules[module_name] = previous_module
-            run.assert_called_once_with(
-                ["/usr/bin/sudo", "-n", acceptance._PROFILE_CONTROL_HELPER,
-                 "verify-control-manifest"], timeout=30,
-                operation="verify signed profile-control manifest and receipt")
-            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
-                  mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
-                      stdout=b"control_manifest=absent\n"))):
-                with self.assertRaisesRegex(
-                        acceptance.AcceptanceError, "returned invalid state"):
-                    acceptance._control_manifest_guard_state()
-
-    def test_absent_manifest_and_guards_do_not_require_profile_control_bootstrap(self):
-        acceptance = CI_PROFILE.SYSTEM_ACCEPTANCE
-        with tempfile.TemporaryDirectory(prefix="system-acceptance-manifest-") as temporary:
-            manifest = pathlib.Path(temporary) / "missing-manifest.json"
-            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
-                  mock.patch.object(acceptance, "_PROFILE_GUARD_PATHS", {}),
-                  mock.patch.object(acceptance, "_PROFILE_CONTROL_HELPER",
-                                    str(pathlib.Path(temporary) / "missing-helper")),
-                  mock.patch.object(acceptance, "run") as run):
-                self.assertFalse(acceptance._control_manifest_guard_state())
-            run.assert_not_called()
-
 
 class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
     def test_service_only_assignment_holds_production_lifecycle_leases(self):
@@ -1752,6 +1714,7 @@ class RuntimeInventoryTests(unittest.TestCase):
         inventory = CONTROL._runtime_install_inventory()["legacy-pre-retirement-api-2"]
         expected = {
             **CONTROL.PROFILE_RUNTIME_FILES,
+            **CONTROL.PRE_CONVERGENCE_SINGLETON_FILES,
             **CONTROL.PRE_RETIREMENT_PARENT_LIFECYCLE_FILES,
         }
         self.assertEqual(inventory, expected)
@@ -1774,13 +1737,14 @@ class RuntimeInventoryTests(unittest.TestCase):
     def test_pre_retirement_api_two_inventory_cannot_drift_with_current_payload(self):
         changed = {**CONTROL.PROFILE_RUNTIME_FILES, "lib/vm/new-runtime-helper.py": 0o644}
         with mock.patch.object(CONTROL, "PROFILE_RUNTIME_FILES", changed):
-            with self.assertRaisesRegex(CONTROL.Refused, "frozen pre-retirement"):
+            with self.assertRaisesRegex(CONTROL.Refused, "frozen pre-convergence"):
                 CONTROL._runtime_install_inventory()
 
     def test_runtime_api_declaration_is_bound_to_exact_inventory_shape(self):
         cases = (
             ("legacy-pre-retirement-api-2", 3),
-            ("current", 2),
+            ("legacy-pre-convergence-api-3", 2),
+            ("current", 3),
         )
         for index, (inventory_name, runtime_api) in enumerate(cases):
             with self.subTest(inventory=inventory_name, runtime_api=runtime_api):
@@ -1848,6 +1812,7 @@ class RuntimeInventoryTests(unittest.TestCase):
         inventory = CONTROL._runtime_install_inventory()["legacy-pre-native-mcp"]
         expected = {
             **CONTROL.PROFILE_RUNTIME_FILES,
+            **CONTROL.PRE_CONVERGENCE_SINGLETON_FILES,
             **CONTROL.PRE_RETIREMENT_PARENT_LIFECYCLE_FILES,
         }
         expected.pop("lib/vm/mcp-profile-settings.py")
@@ -1991,9 +1956,10 @@ class RuntimeInventoryTests(unittest.TestCase):
                         self.assertEqual(pathlib.Path(policy.__file__), selected_workspace)
                         manifest_verifier.assert_called_once_with(required=True)
                         self.assertEqual(
-                            policy._systemd_bind_path(pathlib.Path("/owner/workspace")),
-                            "[Service]\nBindPaths=/owner/workspace:"
-                            "/run/little-mester-vm-workspace-share\n")
+                            policy._systemd_bind_path(
+                                pathlib.Path("/owner/workspace"),
+                                pathlib.Path("/workspace")),
+                            "[Service]\nBindPaths=/owner/workspace:/workspace\n")
                         os.fstat(lock_fds[0])
 
                     with self.assertRaises(OSError):
@@ -3434,12 +3400,12 @@ server.close()
                 try:
                     self.assertTrue(ready_path.exists(), "fixed QMP fixture did not listen")
                     if operation == "query":
-                        self.assertEqual(SYSTEM_VM.qmp_query_status(
+                        self.assertEqual(INSTANCE_POLICY.qmp_query_status(
                             process.pid, qmp_runtime=root, qmp_socket_path=socket_path,
                             service_uid=os.getuid()),
                             {"status": "running", "running": True, "singlestep": False})
                     else:
-                        SYSTEM_VM.qmp_powerdown_and_wait(
+                        INSTANCE_POLICY.qmp_powerdown_and_wait(
                             process.pid, timeout_seconds=3, qmp_runtime=root,
                             qmp_socket_path=socket_path, service_uid=os.getuid())
                     self.assertEqual(process.wait(timeout=2), 0)
@@ -4167,12 +4133,16 @@ server.close()
                 SYSTEM_VM._verify_workspace_share(instance)
 
     def test_default_qemu_workspace_socket_refusal_remains_distinct(self):
-        instance = SimpleNamespace(kind="singleton")
+        instance = SimpleNamespace(
+            kind="profile", workspace_runtime=pathlib.Path("/run/profile/workspace"),
+            workspace_socket=pathlib.Path("/run/profile/workspace/virtiofs.sock"),
+            owner_uid=123, vm_gid=456)
         missing = FileNotFoundError(CONTROL.errno.ENOENT, "missing socket")
         with mock.patch.object(SYSTEM_WORKSPACE.os, "lstat", side_effect=missing):
             with self.assertRaisesRegex(
                     SYSTEM_VM.Refused,
-                    r"^host workspace share is not ready: workspace virtiofs socket is unavailable$"):
+                    r"^host workspace share is not ready: profile workspace virtiofs "
+                    r"socket path inspection failed \(errno=2\)$"):
                 SYSTEM_VM._verify_workspace_share(instance)
 
     @unittest.skipUnless(os.geteuid() == 0, "credential-drop ACL reproduction requires root")
@@ -7108,9 +7078,9 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                   mock.patch.object(CI_PROFILE, "run", side_effect=run),
                   mock.patch.object(CI_PROFILE, "_protected_snapshot",
                                     return_value={"snapshot": "preserved"}),
-                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
+                  mock.patch.object(CI_PROFILE.PROFILE_CI, "protected_file_bytes",
                                     return_value=b"trust"),
-                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_path_lstat",
+                  mock.patch.object(CI_PROFILE.PROFILE_CI, "protected_path_lstat",
                                     return_value=None),
                   mock.patch.object(CI_PROFILE, "verify_profile_host_preparation")):
                 CI_PROFILE.qualify_public_profile_control_teardown(
@@ -13344,14 +13314,11 @@ class ProfileHostPreparationTests(unittest.TestCase):
             path: (path.read_bytes(), os.lstat(path).st_mode, os.lstat(path).st_ino)
             for path in singleton_assets
         }
-        files = dict(INSTALLER.FILES)
-        files["lib/vm/system-vm-workspace.py"] = (helper_destination, 0o644)
         candidate = pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40)
         with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
               mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
               mock.patch.object(INSTALLER, "validate_group",
                                 side_effect=lambda *_args, **_kwargs: group_states.pop(0)),
-              mock.patch.object(INSTALLER, "FILES", files),
               mock.patch.object(INSTALLER, "_create_bootstrap_ownership_record"),
               mock.patch.object(INSTALLER, "_record_bootstrap_control_gid"),
               mock.patch.object(INSTALLER, "_control_target_state",
@@ -13360,10 +13327,7 @@ class ProfileHostPreparationTests(unittest.TestCase):
               mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
               mock.patch.object(INSTALLER, "_ensure_profile_state_parent") as ensure_state_parent,
               mock.patch.object(INSTALLER, "ensure_dir"),
-              mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
               mock.patch.object(INSTALLER, "install_file") as install_file,
-              mock.patch.object(INSTALLER, "source_payload",
-                                return_value=b"workspace-helper") as source_payload,
               mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
               mock.patch.object(INSTALLER, "_release_code_update_lock") as release_lock,
               mock.patch.object(INSTALLER.grp, "getgrnam", return_value=enrolled_group),
@@ -13378,9 +13342,7 @@ class ProfileHostPreparationTests(unittest.TestCase):
             ["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
             check=True, stdin=INSTALLER.subprocess.DEVNULL)
         install_file.assert_not_called()
-        source_payload.assert_not_called()
         target_state.assert_called_once_with(INSTALLER.OWNER_RECORD)
-        ensure_user.assert_not_called()
         for path, (payload, mode, inode) in snapshots.items():
             info = os.lstat(path)
             self.assertEqual(path.read_bytes(), payload)
@@ -13398,8 +13360,6 @@ class ProfileHostPreparationTests(unittest.TestCase):
             helper.chmod(0o644)
             record_path = directory / "bootstrap-ownership.json"
             lock_path = directory / "code-update.lock"
-            files = dict(INSTALLER.FILES)
-            files["lib/vm/system-vm-workspace.py"] = (helper, 0o644)
             real_lexists = os.path.lexists
 
             def lexists(path):
@@ -13412,8 +13372,7 @@ class ProfileHostPreparationTests(unittest.TestCase):
                     return True
                 return real_lexists(path)
 
-            with (mock.patch.object(INSTALLER, "FILES", files),
-                  mock.patch.object(INSTALLER, "PROFILE_CONTROL_BOOTSTRAP_RECORD", record_path),
+            with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_BOOTSTRAP_RECORD", record_path),
                   mock.patch.object(INSTALLER, "CODE_UPDATE_LOCK", lock_path),
                   mock.patch.object(INSTALLER.os.path, "lexists", side_effect=lexists),
                   mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
@@ -13475,7 +13434,6 @@ class ProfileHostPreparationTests(unittest.TestCase):
                   mock.patch.object(INSTALLER, "ensure_dir",
                                     side_effect=ensure_selected_directory),
                   mock.patch.object(INSTALLER, "install_file"),
-                  mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace"),
                   mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
                   mock.patch.object(INSTALLER, "_release_code_update_lock"),
                   mock.patch.object(INSTALLER.grp, "getgrnam", return_value=group),
@@ -13553,8 +13511,7 @@ class ProfileStateParentTests(unittest.TestCase):
             with (mock.patch.object(INSTALLER, "validate_root_directory") as validate_parent,
                   mock.patch.object(INSTALLER, "validate_group", return_value=group) as validate_group,
                   mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
-                  mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
-                  mock.patch.object(INSTALLER, "ensure_user") as ensure_user):
+                  mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state)):
                 INSTALLER._ensure_profile_state_parent(layout)
 
             validate_parent.assert_called_once_with(layout.state_directory.parent)
@@ -13562,7 +13519,6 @@ class ProfileStateParentTests(unittest.TestCase):
             ensure_group.assert_not_called()
             self.assertTrue(layout.state_directory.is_dir())
             self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
-            ensure_user.assert_not_called()
 
     def test_missing_group_does_not_adopt_an_existing_state_parent(self):
         with tempfile.TemporaryDirectory(prefix="profile-state-parent-") as temporary:
@@ -14622,7 +14578,7 @@ class SignedBundleTests(unittest.TestCase):
             source.parent.chmod(0o755)
             source.parent.parent.chmod(0o755)
             source.write_bytes(payload)
-            source_mode = INSTALLER.FILES[relative][1]
+            source_mode = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[relative][1]
             source.chmod(source_mode)
             self.assertEqual(source_mode, 0o644)
 
@@ -15304,9 +15260,8 @@ class SignedBundleTests(unittest.TestCase):
                 self.assertFalse(marker_path.exists())
 
     def test_signed_core_dependencies_do_not_overwrite_default_vm_assets(self):
-        default_core = pathlib.Path(
-            INSTALLER.FILES["lib/vm/profile-control-core.py"][0])
-        default_instance = pathlib.Path(INSTALLER.FILES["lib/vm/vm-instance.py"][0])
+        default_core = pathlib.Path("/usr/lib/little-mester-vm/profile-control-core.py")
+        default_instance = pathlib.Path("/usr/lib/little-mester-vm/vm-instance.py")
         self.assertNotEqual(INSTALLER.PROFILE_CONTROL_CORE, default_core)
         self.assertNotEqual(INSTALLER.PROFILE_INSTANCE_POLICY, default_instance)
         self.assertEqual(INSTALLER.PROFILE_CONTROL_CORE.parent,
@@ -15338,7 +15293,7 @@ class SignedBundleTests(unittest.TestCase):
         candidate_sha = result.stdout.decode("ascii").strip()
         try:
             committed_payloads = {
-                relative: CI_PROFILE.SINGLETON_CI.git_object_bytes(candidate_sha, relative)
+                relative: CI_PROFILE.PROFILE_CI.git_object_bytes(candidate_sha, relative)
                 for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
             }
         except RuntimeError:
@@ -15536,7 +15491,6 @@ class SignedBundleTests(unittest.TestCase):
               mock.patch.object(INSTALLER, "ensure_group"),
               mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
               mock.patch.object(INSTALLER, "install_file"),
-              mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
               mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
               mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=42),
               mock.patch.object(INSTALLER, "_release_code_update_lock"),

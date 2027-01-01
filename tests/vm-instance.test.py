@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validated fixed and named VM instance descriptors."""
+"""Validated named VM instance descriptors and shutdown policy."""
 
 from __future__ import annotations
 
@@ -34,28 +34,6 @@ class InstanceDescriptorTests(unittest.TestCase):
         }
         values.update(changes)
         return instance_module.Instance.profile(**values)
-
-    def test_singleton_descriptor_preserves_existing_identity_paths_ports_and_resources(self):
-        instance = instance_module.Instance.singleton()
-        self.assertEqual(instance.kind, "singleton")
-        self.assertEqual(instance.name, "little-mester-system-vm")
-        self.assertEqual(instance.vm_user, "lm-vm")
-        self.assertEqual(instance.proxy_user, "lm-vm-proxy")
-        self.assertEqual(instance.workspace_user, "lm-vm-workspace")
-        self.assertEqual(instance.state_root, pathlib.Path("/var/lib/little-mester-vm"))
-        self.assertEqual(instance.config_root, pathlib.Path("/etc/little-mester-vm"))
-        self.assertEqual(instance.disk, pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"))
-        self.assertEqual(instance.seed, pathlib.Path("/var/lib/little-mester-vm/seed.iso"))
-        self.assertEqual(instance.control_key, pathlib.Path("/etc/little-mester-vm/control_ed25519"))
-        self.assertEqual(instance.known_hosts, pathlib.Path("/etc/little-mester-vm/known_hosts"))
-        self.assertEqual(instance.qmp_socket, pathlib.Path("/run/little-mester-vm/qmp.sock"))
-        self.assertEqual(instance.proxy_port_file, pathlib.Path("/run/lm-vm-proxy/port"))
-        self.assertEqual(instance.workspace_socket,
-                         pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock"))
-        self.assertEqual((instance.ssh_port, instance.proxy_port, instance.metrics_port),
-                         (22222, 32128, 32129))
-        self.assertEqual((instance.cpus, instance.memory_mib), (2, 4096))
-        self.assertEqual(instance.base_path, None)
 
     def test_profile_paths_service_names_and_port_block_are_derived(self):
         instance = self.profile(workspace_path="/home/owner/project",
@@ -167,11 +145,7 @@ class InstanceDescriptorTests(unittest.TestCase):
                 f"ControlGroup={cgroup}\n")
 
     def test_systemd_graph_is_derived_from_canonical_instance_identity(self):
-        singleton = instance_module.Instance.singleton()
         profile = self.profile()
-        self.assertEqual(
-            instance_module.systemd_unit_names(singleton),
-            instance_module.SYSTEMD_SINGLETON_UNITS)
         self.assertEqual(
             instance_module.systemd_unit_names(profile),
             (profile.vm_unit, profile.proxy_unit, profile.workspace_unit, profile.metrics_unit))
@@ -188,6 +162,15 @@ class InstanceDescriptorTests(unittest.TestCase):
                     (profile.vm_unit, profile.proxy_unit,
                      profile.workspace_unit, profile.metrics_unit))
         self.assertEqual(calls, [])
+
+    def test_retired_singleton_descriptor_and_shutdown_graph_are_not_exposed(self):
+        self.assertFalse(hasattr(instance_module.Instance, "singleton"))
+        retired = replace(
+            self.profile(), kind="singleton", name="little-mester-system-vm",
+            owner_uid=None)
+        with self.assertRaisesRegex(
+                instance_module.InvalidInstance, "systemd shutdown profile identity is invalid"):
+            instance_module.systemd_unit_names(retired)
 
     def test_shared_active_stop_waits_for_complete_graph_and_preserves_status(self):
         instance = self.profile()
@@ -219,37 +202,6 @@ class InstanceDescriptorTests(unittest.TestCase):
         self.assertGreater(stop_index, 0)
         self.assertEqual(events[stop_index - 1][1], "list-jobs")
         self.assertEqual(sum("show" in argv for argv in events), 2 * len(units))
-
-    def test_shared_fixed_stop_is_idempotent_only_for_repeated_complete_absence(self):
-        instance = instance_module.Instance.singleton()
-        units = instance_module.systemd_unit_names(instance)
-        calls = []
-
-        def absent(argv, **_kwargs):
-            calls.append(argv)
-            if "list-jobs" in argv:
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            if "show" in argv:
-                return subprocess.CompletedProcess(
-                    argv, 0, self._state(argv[-1], load="not-found"), "")
-            self.fail("confirmed absence must not issue a stop transaction")
-
-        with mock.patch.object(instance_module.subprocess, "run", side_effect=absent):
-            self.assertEqual(instance_module.stop_instance_services(instance), 0)
-        self.assertEqual(sum("show" in argv for argv in calls), 2 * len(units))
-        self.assertEqual(sum("list-jobs" in argv for argv in calls), 2)
-
-        def partial(argv, **_kwargs):
-            if "show" in argv and argv[-1] == units[0]:
-                return subprocess.CompletedProcess(argv, 0, self._state(units[0]), "")
-            if "show" in argv:
-                return subprocess.CompletedProcess(
-                    argv, 0, self._state(argv[-1], load="not-found"), "")
-            self.fail("partial absence must fail before job or stop side effects")
-
-        with (mock.patch.object(instance_module.subprocess, "run", side_effect=partial),
-              self.assertRaisesRegex(instance_module.InvalidInstance, "partial")):
-            instance_module.stop_instance_services(instance)
 
     def test_shared_profile_active_stop_rejects_raced_absence_and_pending_jobs(self):
         instance = self.profile()
@@ -412,7 +364,7 @@ class InstanceDescriptorTests(unittest.TestCase):
         self.assertLess(pre_stop, stop)
 
     def test_shared_stop_refuses_residual_service_after_successful_stop(self):
-        instance = instance_module.Instance.singleton()
+        instance = self.profile()
         units = instance_module.systemd_unit_names(instance)
         calls = 0
 

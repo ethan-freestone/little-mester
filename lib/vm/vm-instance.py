@@ -304,8 +304,6 @@ class Instance:
 
     @property
     def workspace_user(self) -> str:
-        if self.kind == "singleton":
-            return "lm-vm-workspace"
         return "lmw-" + self.vm_user.removeprefix("lmv-")
 
     @property
@@ -318,8 +316,6 @@ class Instance:
 
     @property
     def metrics_socket(self) -> pathlib.Path:
-        if self.kind == "singleton":
-            return pathlib.Path("/run/little-mester-vm-metrics/metrics.sock")
         return self.qmp_runtime / "metrics.sock"
 
     @property
@@ -337,30 +333,6 @@ class Instance:
     @property
     def workspace_dropin(self) -> pathlib.Path:
         return pathlib.Path("/etc/systemd/system") / f"{self.workspace_unit}.d" / "20-workspace.conf"
-
-    @classmethod
-    def singleton(cls) -> "Instance":
-        """The existing fixed system VM identity, paths, resources and ports."""
-        state = pathlib.Path("/var/lib/little-mester-vm")
-        config = pathlib.Path("/etc/little-mester-vm")
-        qmp = pathlib.Path("/run/little-mester-vm")
-        proxy = pathlib.Path("/run/lm-vm-proxy")
-        workspace = pathlib.Path("/run/little-mester-vm-workspace")
-        return cls(
-            kind="singleton", name="little-mester-system-vm", owner_uid=None,
-            runtime_sha=None, vm_uid=None, vm_gid=None, proxy_uid=None, proxy_gid=None,
-            cpus=2, memory_mib=4096, ssh_port=22222, proxy_port=32128, metrics_port=32129,
-            state_root=state, config_root=config, vm_state=state, client_state=config,
-            qmp_runtime=qmp, proxy_runtime=proxy, workspace_runtime=workspace,
-            disk=state / "disk.qcow2", seed=state / "seed.iso",
-            control_key=config / "control_ed25519", host_key=config / "ssh_host_ed25519_key",
-            known_hosts=config / "known_hosts", base_path=None,
-            vm_user="lm-vm", proxy_user="lm-vm-proxy",
-            vm_unit="little-mester-vm.service",
-            proxy_unit="little-mester-vm-proxy.service",
-            workspace_unit="little-mester-vm-workspace.service",
-            metrics_unit="little-mester-vm-metrics.service", workspace_path=None,
-            workspace_device=None, workspace_inode=None, workspace_mount_id=None)
 
     @classmethod
     def profile(cls, *, name: str, owner_uid: int, runtime_sha: str,
@@ -464,12 +436,6 @@ class Instance:
             workspace_mode=workspace_mode)
 
 
-SYSTEMD_SINGLETON_UNITS = (
-    "little-mester-vm.service",
-    "little-mester-vm-proxy.service",
-    "little-mester-vm-workspace.service",
-    "little-mester-vm-metrics.service",
-)
 SYSTEMD_PROFILE_ROLES = ("vm", "proxy", "workspace", "metrics")
 
 
@@ -492,12 +458,6 @@ def systemd_unit_names(instance: object) -> tuple[str, ...]:
                          for role in SYSTEMD_PROFILE_ROLES)
     except (AttributeError, TypeError) as error:
         raise InvalidInstance("systemd shutdown instance is incomplete") from error
-
-    if kind == "singleton":
-        if (name != "little-mester-system-vm" or owner_uid is not None
-                or observed != SYSTEMD_SINGLETON_UNITS):
-            raise InvalidInstance("systemd shutdown singleton graph is not canonical")
-        return SYSTEMD_SINGLETON_UNITS
 
     if (kind != "profile" or type(name) is not str
             or PROFILE_NAME.fullmatch(name) is None or name in RESERVED_NAMES

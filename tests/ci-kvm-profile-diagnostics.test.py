@@ -889,8 +889,6 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                     "propagation": [],
                 }],
                 "profile_runtime": "not-mounted",
-                "default_workspace_bind": "not-mounted",
-                "default_socket_runtime": "not-mounted",
                 "fresh_procfs_target": "not-mounted",
                 "workspace_bind_target": "not-mounted",
             },
@@ -1105,7 +1103,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                   mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
                   mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                    side_effect=captured) as run,
-                  mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                  mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                     side_effect=self.hostile_journal_output) as bounded):
                 PROFILE.report_profile_startup_diagnostics(failure)
 
@@ -1152,7 +1150,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                   mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"),
                   mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                     side_effect=captured) as run,
-                  mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                  mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                     side_effect=self.hostile_journal_output) as bounded):
                 PROFILE.report_profile_startup_diagnostics(RuntimeError("profile install failed"))
 
@@ -1211,7 +1209,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=capture) as commands, \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                   side_effect=capture_workspace_journal) as run_process, \
@@ -1353,7 +1351,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=capture), \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                   side_effect=direct_command), \
@@ -1398,7 +1396,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=capture), \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                   return_value=completed) as run_process, \
@@ -1935,7 +1933,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                                   side_effect=verbose_recheck), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=bounded_command), \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                   side_effect=unit_journal), \
@@ -2046,7 +2044,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                                   side_effect=verbose_recheck), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=bounded_command), \
                 mock.patch.object(PROFILE, "profile_workspace_process_evidence",
                                   return_value=evidence), \
@@ -2116,7 +2114,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=bounded_command), \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
                                   side_effect=journal_command), \
@@ -2203,7 +2201,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                                       side_effect=verbose_recheck), \
                     mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                     mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
-                    mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                    mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                       side_effect=bounded_command), \
                      mock.patch.object(PROFILE, "profile_unit_journal_diagnostic_command",
                                        return_value=command), \
@@ -2774,7 +2772,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             return f"selected-unit={unit} selected-invocation={invocation_id}"
 
         lines = []
-        with (mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+        with (mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                 side_effect=capture),
               mock.patch.object(PROFILE, "workspace_unit_journal_diagnostic_summary",
                                 side_effect=journal)):
@@ -3011,7 +3009,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("--output=json", command)
 
         with (mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
-              mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command") as run):
+              mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command") as run):
             command = PROFILE.kernel_journal_diagnostic_command()
             self.assertIsNone(command)
             self.assertEqual(PROFILE.kernel_journal_diagnostic_summary(),
@@ -3032,7 +3030,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "HOSTNAME": "private-host",
         }) + "\n"
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   return_value=(0, payload, False)) as run:
             summary = PROFILE.kernel_journal_diagnostic_summary()
 
@@ -3061,14 +3059,14 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                          "state=available records=0 malformed=1")
 
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   return_value=(1, "permission denied /sensitive/path", False)):
             denied = PROFILE.kernel_journal_diagnostic_summary()
         self.assertEqual(denied, "state=unavailable reason=journal-command-failed")
         self.assertNotIn("/sensitive/path", denied)
 
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                                   side_effect=PermissionError("/sensitive/path")):
             unavailable = PROFILE.kernel_journal_diagnostic_summary()
         self.assertEqual(unavailable,
@@ -3627,11 +3625,11 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                       return_value=cleanup_identity),
                   mock.patch.object(PROFILE, "load_qualification_instance",
                                     side_effect=load_instance),
-                  mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                  mock.patch.object(PROFILE.PROFILE_CI, "service_state",
                                     side_effect=lambda unit: dict(states[unit])),
-                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                  mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                     side_effect=protected_path_lstat),
-                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                  mock.patch.object(PROFILE.PROFILE_CI, "protected_file_bytes",
                                     side_effect=protected_file_bytes),
                   mock.patch.object(PROFILE, "profile_workspace_guest_file_evidence",
                                     side_effect=guest_file_evidence),
@@ -3918,7 +3916,7 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
             observed.append(path)
             return state if path == state_parent else None
 
-        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+        with (mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                 side_effect=lstat),
               mock.patch.object(PROFILE.grp, "getgrnam",
                                 return_value=SimpleNamespace(gr_gid=gid)),
@@ -3964,9 +3962,9 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
                     "inode": info.st_ino,
                 }
 
-            with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+            with (mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                     side_effect=protected_lstat),
-                  mock.patch.object(PROFILE.SINGLETON_CI, "run", return_value=(
+                  mock.patch.object(PROFILE.PROFILE_CI, "run", return_value=(
                       subprocess.CompletedProcess([], 0, "", ""))),
                   mock.patch.object(PROFILE.grp, "getgrnam",
                                     return_value=SimpleNamespace(gr_gid=998)),
@@ -4016,9 +4014,9 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
                               and str(profiles) in argv else "")
                     return subprocess.CompletedProcess(argv, 0, output, "")
 
-                with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                with (mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                         side_effect=protected_lstat),
-                      mock.patch.object(PROFILE.SINGLETON_CI, "run", side_effect=directory_probe),
+                      mock.patch.object(PROFILE.PROFILE_CI, "run", side_effect=directory_probe),
                       mock.patch.object(PROFILE.grp, "getgrnam",
                                         return_value=SimpleNamespace(gr_gid=998)),
                       mock.patch.object(PROFILE.pwd, "getpwnam",
@@ -4032,7 +4030,7 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
         state_parent = pathlib.Path("/var/lib/little-mester-vm")
         info = {"mode": stat.S_IFDIR | 0o750, "uid": 0, "gid": 998,
                 "nlink": 2, "size": 0, "device": 1, "inode": 2}
-        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+        with (mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                 return_value=info),
               mock.patch.object(PROFILE.grp, "getgrnam",
                                 return_value=SimpleNamespace(gr_gid=998)),
@@ -4041,7 +4039,7 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
             PROFILE.verify_profile_host_preparation()
 
         info["mode"] = stat.S_IFDIR | 0o751
-        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+        with (mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                 side_effect=lambda path: ({"mode": stat.S_IFDIR | 0o751,
                                     "uid": 0, "gid": 998, "nlink": 2, "size": 0,
                                     "device": 1, "inode": 2}
@@ -4185,7 +4183,7 @@ class ProfileCleanupTests(unittest.TestCase):
             return {str(path): None for path in paths}
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=paths_lstat) as path_info,
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit",
                                  return_value=state) as query,
@@ -4193,7 +4191,7 @@ class ProfileCleanupTests(unittest.TestCase):
               mock.patch.object(PROFILE.CONTROL, "_check_profile_jobs") as jobs,
               mock.patch.object(PROFILE.CONTROL, "_assert_profile_ports_unbound") as ports,
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "run",
+                  PROFILE.PROFILE_CI, "run",
                   return_value=subprocess.CompletedProcess([], 0, "", "")) as run):
             self.assertIsNone(PROFILE._verify_profile_cleanup_identity(
                 name, owner_uid, sha, identity))
@@ -4239,7 +4237,7 @@ class ProfileCleanupTests(unittest.TestCase):
             }
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=paths_lstat),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit") as query):
             self.assertEqual(
@@ -4257,7 +4255,7 @@ class ProfileCleanupTests(unittest.TestCase):
             }
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=replaced_catalog),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit") as query):
             with self.assertRaisesRegex(RuntimeError, "changed profile catalog identity"):
@@ -4266,7 +4264,7 @@ class ProfileCleanupTests(unittest.TestCase):
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "protected_paths_lstat",
+                  PROFILE.PROFILE_CI, "protected_paths_lstat",
                   side_effect=lambda paths, **_kwargs: {
                       str(path): None for path in paths}),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit", return_value={
@@ -4278,7 +4276,7 @@ class ProfileCleanupTests(unittest.TestCase):
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "protected_paths_lstat",
+                  PROFILE.PROFILE_CI, "protected_paths_lstat",
                   side_effect=lambda paths, **_kwargs: {
                       str(path): None for path in paths}),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit", return_value={
@@ -4289,7 +4287,7 @@ class ProfileCleanupTests(unittest.TestCase):
               mock.patch.object(PROFILE.CONTROL, "_check_profile_jobs"),
               mock.patch.object(PROFILE.CONTROL, "_assert_profile_ports_unbound"),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "run",
+                  PROFILE.PROFILE_CI, "run",
                   return_value=subprocess.CompletedProcess(
                       [], 0, "  42 profile.service stop running\n", ""))):
             with self.assertRaisesRegex(RuntimeError, "pending systemd job"):
@@ -4315,7 +4313,7 @@ class ProfileCleanupTests(unittest.TestCase):
             }
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=paths_lstat),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit", return_value={
                   "LoadState": "not-found", "ActiveState": "inactive",
@@ -4325,7 +4323,7 @@ class ProfileCleanupTests(unittest.TestCase):
               mock.patch.object(PROFILE.CONTROL, "_check_profile_jobs"),
               mock.patch.object(PROFILE.CONTROL, "_assert_profile_ports_unbound"),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "run",
+                  PROFILE.PROFILE_CI, "run",
                   return_value=subprocess.CompletedProcess([], 0, "", ""))):
             with self.assertRaisesRegex(RuntimeError, "mapping reappeared"):
                 PROFILE._verify_profile_cleanup_identity(name, owner_uid, sha, identity)
@@ -4349,7 +4347,7 @@ class ProfileCleanupTests(unittest.TestCase):
             }
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=paths_lstat),
               mock.patch.object(PROFILE.CONTROL, "_query_systemd_unit", return_value={
                   "LoadState": "not-found", "ActiveState": "inactive",
@@ -4359,7 +4357,7 @@ class ProfileCleanupTests(unittest.TestCase):
               mock.patch.object(PROFILE.CONTROL, "_check_profile_jobs"),
               mock.patch.object(PROFILE.CONTROL, "_assert_profile_ports_unbound"),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "run",
+                  PROFILE.PROFILE_CI, "run",
                   return_value=subprocess.CompletedProcess([], 0, "", ""))):
             with self.assertRaisesRegex(RuntimeError, "catalog directory reappeared"):
                 PROFILE._verify_profile_cleanup_identity(name, owner_uid, sha, identity)
@@ -4368,7 +4366,7 @@ class ProfileCleanupTests(unittest.TestCase):
         instance = self.instance()
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "protected_paths_lstat",
+                  PROFILE.PROFILE_CI, "protected_paths_lstat",
                   side_effect=lambda paths, **_kwargs: {
                       str(path): ({"mode": stat.S_IFSOCK | 0o600}
                                   if pathlib.Path(path) == instance.workspace_socket else None)
@@ -4381,7 +4379,7 @@ class ProfileCleanupTests(unittest.TestCase):
         identity = self.cleanup_identity()
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "protected_paths_lstat",
+                  PROFILE.PROFILE_CI, "protected_paths_lstat",
                   side_effect=lambda paths, **_kwargs: {
                       str(path): None for path in paths}),
               mock.patch.object(
@@ -4413,7 +4411,7 @@ class ProfileCleanupTests(unittest.TestCase):
             }
 
         with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_paths_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_paths_lstat",
                                 side_effect=path_info),
               mock.patch.object(PROFILE, "_verify_profile_cleanup_identity",
                                 return_value="ready"),
@@ -4540,7 +4538,7 @@ class ProfileCleanupTests(unittest.TestCase):
         restore_terminal = source.index(
             "stop_with_receipt_under_profile_lock(identity)", restore_start)
         restore_state_check = source.index(
-            "states = [SINGLETON_CI.service_state(unit) for unit in unit_names]",
+            "states = [PROFILE_CI.service_state(unit) for unit in unit_names]",
             restore_start)
         self.assertLess(restore_terminal, restore_state_check)
         self.assertIn("str(CONTROL_HELPER)", source)
@@ -4670,7 +4668,7 @@ class ProfileCleanupTests(unittest.TestCase):
                     "GITHUB_ACTIONS": "true",
                 }), \
                 mock.patch.object(PROFILE.CONTROL, "_instance") as instance, \
-                mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat") as inspect:
+                mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat") as inspect:
             with self.assertRaisesRegex(RuntimeError, "current-run profile fixture receipt"):
                 PROFILE.cleanup_profile(owner_uid, "d" * 40)
         instance.assert_not_called()
@@ -4734,13 +4732,13 @@ class ProfileCleanupTests(unittest.TestCase):
             with (mock.patch.object(PROFILE.CONTROL, "_core", return_value=core),
                   mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_file_bytes",
+                      PROFILE.PROFILE_CI, "protected_file_bytes",
                       return_value=json.dumps(mapping).encode()),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_path_lstat",
+                      PROFILE.PROFILE_CI, "protected_path_lstat",
                       side_effect=path_info),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_file_identities",
+                      PROFILE.PROFILE_CI, "protected_file_identities",
                       side_effect=file_identities)):
                 with self.assertRaisesRegex(
                         RuntimeError, "exact fresh install transaction"):
@@ -4773,13 +4771,13 @@ class ProfileCleanupTests(unittest.TestCase):
             with (mock.patch.object(PROFILE.CONTROL, "_core", return_value=core),
                   mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_file_bytes",
+                      PROFILE.PROFILE_CI, "protected_file_bytes",
                       return_value=json.dumps(mapping).encode()),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_path_lstat",
+                      PROFILE.PROFILE_CI, "protected_path_lstat",
                       side_effect=path_info),
                   mock.patch.object(
-                      PROFILE.SINGLETON_CI, "protected_file_identities",
+                      PROFILE.PROFILE_CI, "protected_file_identities",
                       side_effect=file_identities),
                   self.assertRaisesRegex(
                       RuntimeError, "identity changed after this run recorded it")):
@@ -5265,7 +5263,7 @@ class ProfileCleanupTests(unittest.TestCase):
                 PROFILE, "_installed_profile_observer",
                 return_value=contextlib.nullcontext(observer_path)),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+                  PROFILE.PROFILE_CI, "bounded_diagnostic_command_details",
                   return_value={"returncode": 0, "output": "{}\n",
                                 "truncated": False, "timed_out": False}) as run):
             self.assertEqual(PROFILE._invoke_profile_observer(request), "{}\n")
@@ -5279,7 +5277,7 @@ class ProfileCleanupTests(unittest.TestCase):
                 "ControlGroup=/system.slice/profile-workspace.service\n")
         process = json.dumps({"main": {}, "virtiofsd": [], "workspace_identity": None}) + "\n"
         with (mock.patch.object(
-                PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                PROFILE.PROFILE_CI, "bounded_diagnostic_command",
                 return_value=(0, unit, False)) as command,
               mock.patch.object(PROFILE, "_invoke_profile_observer", return_value=process)
               as observer):
@@ -5677,13 +5675,13 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             events.append("proc-probe")
             return json.dumps(response)
 
-        with (mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+        with (mock.patch.object(PROFILE.PROFILE_CI, "service_state",
                                 return_value={"ActiveState": "active", "MainPID": "123"}),
               mock.patch.object(PROFILE.pwd, "getpwnam", return_value=service),
               mock.patch.object(PROFILE, "profile_private_artifacts",
                                 return_value=[("peer_disk", pathlib.Path("/private/disk"), "file")]),
               mock.patch.object(PROFILE, "run", side_effect=run),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                 return_value={"mode": stat.S_IFREG | 0o444,
                                               "device": 1, "inode": 2}),
               mock.patch.object(PROFILE, "_invoke_profile_observer", side_effect=observer),
@@ -5797,7 +5795,7 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
                 mock.patch.object(PROFILE, "verify_private_artifacts_exist",
                                   return_value=list(range(14))),
-                mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                mock.patch.object(PROFILE.PROFILE_CI, "protected_file_bytes",
                                   return_value=b"manifest"),
                 mock.patch.object(PROFILE, "probe_service_namespace",
                                   side_effect=namespace_probe),
@@ -5808,9 +5806,9 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                 mock.patch.object(PROFILE, "timed_run", side_effect=timed_run),
                 mock.patch.object(
                     PROFILE, "registered_profile_cleanup_identity", return_value={}),
-                mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                mock.patch.object(PROFILE.PROFILE_CI, "service_state",
                                   side_effect=service_state),
-                mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                   side_effect=protected_path_lstat),
                 mock.patch.object(PROFILE, "profile_guest_exec",
                                   side_effect=lambda *_args, **_kwargs:
@@ -5912,7 +5910,7 @@ class ProfileObserverRunnerTests(unittest.TestCase):
                                   "profile_process_observer"), \
                 mock.patch.object(PROFILE, "_installed_profile_observer",
                                   return_value=contextlib.nullcontext(observer_path)), \
-                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+                mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command_details",
                                   return_value={"returncode": 23, "output": merged,
                                                 "truncated": False, "timed_out": False}), \
                 mock.patch.object(PROFILE, "PROFILE_STARTED", False), \
@@ -5951,7 +5949,7 @@ class ProfileObserverRunnerTests(unittest.TestCase):
         with (mock.patch.object(
                 PROFILE, "_installed_profile_observer",
                 return_value=contextlib.nullcontext(observer_path)),
-              mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+              mock.patch.object(PROFILE.PROFILE_CI, "bounded_diagnostic_command_details",
                                 return_value={"returncode": None, "output": "partial evidence",
                                               "truncated": True, "timed_out": True}),
               mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None),
@@ -6193,7 +6191,7 @@ class ProfileNativeSummaryTests(unittest.TestCase):
               mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", None),
               mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", None),
               mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_SEQUENCE", 0),
-              mock.patch.object(PROFILE.SINGLETON_CI, "run", return_value=completed)):
+              mock.patch.object(PROFILE.PROFILE_CI, "run", return_value=completed)):
             result = PROFILE.timed_run(
                 PROFILE.Stage.PROFILE_FUNCTIONAL_ACCEPTANCE, ["lab", "vm", "update"],
                 timeout=1800, diagnostic_stage=phase)
@@ -6859,8 +6857,8 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
               mock.patch.object(
                   PROFILE, "registered_profile_cleanup_identity", return_value={}),
               mock.patch.object(PROFILE, "_profile_shutdown_progress", return_value=None),
-              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", side_effect=service_state),
-              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+              mock.patch.object(PROFILE.PROFILE_CI, "service_state", side_effect=service_state),
+              mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                 side_effect=protected_lstat),
               mock.patch.object(PROFILE, "profile_guest_exec", return_value=b""),
               mock.patch.object(
@@ -6914,13 +6912,13 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
         before = {"device": 1, "inode": 2, "uid": 0, "gid": 0,
                   "mode": stat.S_IFDIR | 0o755, "nlink": 5, "size": 160}
         after = {**before, "nlink": 4, "size": 128}
-        with mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+        with mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                side_effect=(before, after)):
             self.assertEqual(PROFILE._protected_snapshot([parent]),
                              PROFILE._protected_snapshot([parent]))
 
         changed_identity = {**after, "inode": 3}
-        with mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+        with mock.patch.object(PROFILE.PROFILE_CI, "protected_path_lstat",
                                return_value=changed_identity):
             changed_snapshot = PROFILE._protected_snapshot([parent])
         self.assertNotEqual(changed_snapshot, {parent: (
@@ -7157,15 +7155,12 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(b"GNU timeout fixture", result.stderr)
 
-    def test_retired_singleton_tui_route_refuses_and_profile_tui_uses_shared_contract(self):
+    def test_retired_singleton_tui_acceptance_is_absent_and_profile_tui_uses_shared_contract(self):
         with tempfile.TemporaryDirectory(prefix="shared-tui-adapters-") as temporary:
             root = pathlib.Path(temporary)
             with (mock.patch.object(PROFILE.TUI_ACCEPTANCE, "qualify_tui") as profile_check,
                   mock.patch.object(PROFILE, "REPO", root)):
-                with self.assertRaisesRegex(
-                        PROFILE.SYSTEM_ACCEPTANCE.AcceptanceError,
-                        "fixed-singleton acceptance is retired"):
-                    PROFILE.SYSTEM_ACCEPTANCE.accept(root)
+                self.assertFalse(hasattr(PROFILE.SYSTEM_ACCEPTANCE, "accept"))
                 env = {"PATH": "/usr/bin", "TERM": "xterm-256color"}
                 PROFILE.pty_tui(env, timeout=17)
 
@@ -7807,7 +7802,7 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
     def test_metrics_guest_failure_records_exec_phase_after_status_passes(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
         with (mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "preflight"),
-              mock.patch.object(PROFILE.SINGLETON_CI, "run",
+              mock.patch.object(PROFILE.PROFILE_CI, "run",
                                 return_value=subprocess.CompletedProcess([], 0))):
             PROFILE.run([str(ROOT / "lab"), "vm", "profile", "status", "ci-profile"],
                         stage=PROFILE.Stage.PROFILE_STATUS)

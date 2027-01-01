@@ -1,5 +1,11 @@
 # Phase 1 B0 smoke / hosted-CI / parent overlap dispositions
 
+> **Historical inventory; superseded.** The parent lifecycle and its
+> qualification suite have been retired. The proposed parent-versus-smoke/CI
+> dispositions below are not current source or lifecycle guidance; current
+> named-profile boundaries are recorded in
+> `docs/vm-lifecycle-consolidation.md`.
+
 This inventory was reconstructed from the current source after A1 acceptance.
 No separately persisted smoke-versus-CI inventory was found. The 2026-11-15
 Sol note on #55 is the B1 shared-guest design, not a prior B0 inventory.
