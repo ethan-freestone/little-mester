@@ -121,7 +121,7 @@ def handoff(error, diagnostic_stage):
             "run_process(command, stage='not-a-stage')",
             "STAGE_REPORTING.run_process(command, stage='not-a-stage')",
             "run(command, stage=untyped_value)",
-            "SINGLETON_CI.run(command, stage=Stage.NOT_REGISTERED)",
+            "PROFILE_CI.run(command, stage=Stage.NOT_REGISTERED)",
             "invoke_lab(command, stage='not-a-stage')",
             "lab.invoke_lab(command, stage='not-a-stage')",
         )
@@ -155,7 +155,7 @@ def wrapper(chosen: Stage, enabled):
     run([], stage=Stage.KNOWN if enabled else None)
     run_process([], stage=Stage.KNOWN)
     STAGE_REPORTING.run_process([], stage=None)
-    SINGLETON_CI.run([], stage=Stage.KNOWN)
+    PROFILE_CI.run([], stage=Stage.KNOWN)
     invoke_lab([], stage=Stage.KNOWN if enabled else None)
 """
         self.assertEqual(CHECKER.validate_python_source(

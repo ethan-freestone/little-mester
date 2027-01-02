@@ -117,16 +117,19 @@ It does not implement or prototype the replacement project-management
 application described under future Phase 1.5C; that work is not a Phase 1
 acceptance gate.
 
-Provisional cleanup input: compare the four current VM/guest acceptance lanes
-from workflow source before proposing CI consolidation. The transient guest,
-fixed systemd singleton, no-QEMU two-workspace-service, and named-profile KVM
-lanes have overlapping helpers but distinct acceptance boundaries. Candidate
-reuse is limited to plumbing or assertions shown to have identical semantics;
-keep independent runner/failure/cleanup boundaries and do not require contract
-parity for a smaller job count. See the source comparison in
-`docs/vm-usability-integration.md`. This is future #57/M4 planning only, after
-its existing acceptance gates and explicit owner authorization; it authorizes
-no current workflow or architecture change.
+> **Superseded planning input.** The lane inventory below predates ticket #75's
+> persistent-VM lifecycle convergence. It is retained as historical context,
+> not as a current CI map or authorization to restore a retired lane.
+
+The earlier cleanup proposal compared four VM/guest acceptance lanes: transient
+guest, fixed systemd singleton, no-QEMU two-workspace-service, and named-profile
+KVM. Their helpers overlapped while their acceptance boundaries differed.
+Ticket #75 retired the fixed-singleton and standalone namespace-diagnostic
+qualification paths; the current source and remaining gates are mapped in
+`docs/vm-lifecycle-consolidation.md`. Any future CI consolidation must keep
+independent runner/failure/cleanup boundaries and reuse only plumbing or
+assertions shown to have identical semantics. This paragraph is not a current
+workflow or architecture change.
 
 Provisional workspace-extensibility direction: Phase 1 preserves future options
 without making the current one-assigned-development-workspace-per-profile

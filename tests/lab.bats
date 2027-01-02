@@ -24,6 +24,17 @@ teardown() {
   [ $? -eq 0 ]
 }
 
+@test "retired fixed system VM route is unknown and absent from help" {
+  run bash "$LAB_DIR/lab" vm system up
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Unknown VM operation: system"* ]]
+  [[ "$output" != *"vm-owner-acceptance"* ]]
+
+  run bash "$LAB_DIR/lab" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"./lab vm system"* ]]
+}
+
 @test "check_workspace rejects non-directory" {
   local f=$(mktemp)
   run check_workspace "$f"

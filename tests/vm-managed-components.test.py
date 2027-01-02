@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import stat
+import sys
 import threading
 import tarfile
 import tempfile
@@ -22,6 +23,7 @@ SPEC = importlib.util.spec_from_file_location(
     "profile_control_managed_components", ROOT / "lib/vm/profile-control.py")
 CONTROL = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
+sys.modules[SPEC.name] = CONTROL
 SPEC.loader.exec_module(CONTROL)
 
 

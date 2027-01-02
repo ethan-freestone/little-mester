@@ -63,15 +63,10 @@ not authorize changing the collection mechanism or adding egress.
 
 ## Combined return
 
-The owner has now supplied the QEMU gate output twice. Do not repeat parent provisioning
+The owner has supplied the QEMU gate output twice. Do not repeat parent provisioning
 or use the actual persistent-parent disk. The four scratch compatibility checks listed
 above are satisfied for the tested owner host/tool version only. The NVIDIA probe remains
-pending and informs the later M3 GPU sampling choice. The integrated owner-invoked
-`lab-vm parent up` path is now present, but the scratch result is not guest or lifecycle acceptance; use
-the separate [owner-run lifecycle procedure](parent-lifecycle-acceptance.md) for that.
-
-`lab-vm parent stop` waits at most 15 seconds by default. A timeout does not cancel the
-supervisor's graceful shutdown: a verified RUNNING QEMU may still be in its bounded QMP
-shutdown wait (up to 60 seconds). After a stop timeout or refusal, check
-`lab-vm parent status` before retrying; no signal escalation is performed, and an ambiguous result
-requires owner review rather than disk cleanup.
+pending and informs the later M3 GPU sampling choice. The public `lab-vm parent`
+dispatch has since been retired; this historical scratch result is not guest or
+lifecycle acceptance. The archived [owner-run lifecycle procedure](parent-lifecycle-acceptance.md)
+must not be used.

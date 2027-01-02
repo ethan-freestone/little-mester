@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared bounded OpenCode TUI acceptance for singleton and named profiles."""
+"""Shared bounded OpenCode TUI acceptance for named profiles."""
 
 from __future__ import annotations
 

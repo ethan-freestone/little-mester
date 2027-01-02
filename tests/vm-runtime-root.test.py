@@ -143,25 +143,34 @@ class RuntimeRootTests(unittest.TestCase):
             verifier.verify_runtime("root", "recipe")
         probe.assert_not_called()
 
-    def test_default_install_builds_before_provision_and_workspace_imports_shared_api(self):
+    def test_profile_control_transaction_publishes_runtime_root_before_verification(self):
         installer = ast.parse((SOURCE / "tools/vm-system-install").read_text())
-        inventory = next(node.value for node in installer.body if isinstance(node, ast.Assign)
-                         and any(isinstance(target, ast.Name) and target.id == "FILES"
-                                 for target in node.targets))
-        files = ast.literal_eval(inventory)
-        self.assertEqual(files["lib/vm/runtime-root.py"],
-                         ("/usr/lib/little-mester-vm/runtime-root.py", 0o644))
-        self.assertEqual(files["lib/vm/profile-virtiofs-root.json"],
-                         (str(verifier.RECIPE), 0o644))
-        main = next(node for node in installer.body if isinstance(node, ast.FunctionDef)
-                    and node.name == "main")
-        builds = [node.lineno for node in ast.walk(main) if isinstance(node, ast.Call)
-                  and isinstance(node.func, ast.Name) and node.func.id == "_install_profile_virtiofs_root"]
+        bundle = next(node.value for node in installer.body if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name)
+                              and target.id == "PROFILE_CONTROL_BUNDLE_FILES"
+                              for target in node.targets))
+        sources = {
+            ast.literal_eval(key): value
+            for key, value in zip(bundle.keys, bundle.values, strict=True)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+        for path, symbol in (
+                ("lib/vm/runtime-root.py", "PROFILE_RUNTIME_ROOT_VERIFIER"),
+                ("lib/vm/profile-virtiofs-root.json", "PROFILE_VIRTIOFS_ROOT_RECIPE")):
+            target, mode = sources[path].elts
+            self.assertEqual(ast.unparse(target), symbol)
+            self.assertEqual(ast.literal_eval(mode), 0o644)
+        resume = next(node for node in installer.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_resume_profile_control_transaction")
+        builds = [node.lineno for node in ast.walk(resume) if isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Name)
+                  and node.func.id == "_install_profile_virtiofs_root"]
         self.assertEqual(len(builds), 1)
-        provision = [node.lineno for node in ast.walk(main) if isinstance(node, ast.Constant)
-                     and node.value == "provision"]
-        self.assertEqual(len(provision), 1)
-        self.assertLess(builds[0], provision[0])
+        verifies = [node.lineno for node in ast.walk(resume) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "_verify_profile_control_transaction"]
+        self.assertEqual(len(verifies), 1)
+        self.assertLess(builds[0], verifies[0])
         workspace = (SOURCE / "lib/vm/system-vm-workspace.py").read_text()
         body = workspace.split("def _verify_runtime_root()", 1)[1].split("\ndef ", 1)[0]
         self.assertIn('"/usr/lib/little-mester-vm/runtime-root.py"', body)

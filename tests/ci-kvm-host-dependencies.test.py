@@ -99,7 +99,7 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
 
     def test_runner_ancestry_preparation_is_idempotent(self):
         first = self._run("update")
-        second = self._run("install")
+        second = self._run("update")
         self.assertEqual(first.returncode, 0, first.stderr.decode("utf-8", "replace"))
         self.assertEqual(second.returncode, 0, second.stderr.decode("utf-8", "replace"))
         self.assertEqual(self.opt_chmod_log.read_text(encoding="ascii"), "go-w -- /opt\n")
@@ -210,23 +210,22 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertEqual(timed_out.returncode, 124)
         self.assertIn(b"classification=timeout", timed_out.stderr)
 
-    def test_both_workflow_jobs_have_separately_bounded_update_and_install_steps(self):
+    def test_transient_and_profile_jobs_have_separately_bounded_update_and_install_steps(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         transient = workflow.split("  transient-qemu-integration:", 1)[1].split(
             "  # ── 5. Exploratory systemd namespace", 1)[0]
-        production = workflow.split("  production-systemd-vm-acceptance:", 1)[1].split(
-            "  # Actual workspace services", 1)[0]
-        for job in (transient, production):
+        profile = workflow.split("  vm-profile-integration:", 1)[1]
+        for job in (transient, profile):
             self.assertIn("run: bash tests/ci-kvm-host-dependencies.sh update", job)
             self.assertIn("bash tests/ci-kvm-host-dependencies.sh install", job)
             self.assertIn("timeout-minutes: 4", job)
             self.assertIn("timeout-minutes: 10", job)
             self.assertLess(job.index("ci-kvm-host-dependencies.sh update"),
                             job.index("ci-kvm-host-dependencies.sh install"))
-        self.assertIn("id: host_dependencies", production)
-        self.assertIn("steps.host_dependencies.outcome == 'success'", production)
+        self.assertIn("id: host_dependencies", profile)
+        self.assertIn("steps.host_dependencies.outcome == 'success'", profile)
         self.assertNotIn("needs:", transient)
-        self.assertNotIn("needs:", production)
+        self.assertNotIn("needs:", profile)
 
     def test_unit_contract_bootstrap_uses_shared_opt_ancestry_preparation(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -242,15 +241,11 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         unit_contract = workflow.split("  vm-unit-contract:", 1)[1].split(
             "  # ── 4.", 1)[0]
         self.assertIn("fetch-depth: 0", unit_contract)
-        self.assertIn("LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'", unit_contract)
         self.assertLess(
             unit_contract.index("scripts/validate python-tests"),
             unit_contract.index("--bootstrap-profile-control"))
-        self.assertLess(
-            unit_contract.index("--bootstrap-profile-control"),
-            unit_contract.index("ProcessScanTests -v"))
 
-    def test_python_validation_runs_every_suite_and_scopes_scanner_deferral(self):
+    def test_python_validation_runs_every_suite_without_lifecycle_specific_deferrals(self):
         fake_python = self.bin / "fake-python"
         run_log = self.root / "python-test-runs"
         fake_python.write_text("""#!/usr/bin/env bash
@@ -266,7 +261,6 @@ exit 0
         environment.update({
             "PYTHON": str(fake_python),
             "FAKE_TEST_RUN_LOG": str(run_log),
-            "LM_DEFER_PRIVILEGED_SCANNER_INSTALL": "1",
         })
         validate = subprocess.run(
             [str(ROOT / "scripts/validate"), "python-tests"], env=environment,
@@ -278,10 +272,8 @@ exit 0
         expected = sorted(ROOT.glob("tests/*.test.py"))
         self.assertEqual([line.split("|", 1)[0] for line in runs],
                          [str(path) for path in expected])
-        self.assertEqual(
-            [line.split("|", 1)[1] for line in runs],
-            ["1" if path.name == "vm-parent-safety-gate.test.py" else "unset"
-             for path in expected])
+        self.assertEqual([line.split("|", 1)[1] for line in runs],
+                         ["unset" for _path in expected])
 
     def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

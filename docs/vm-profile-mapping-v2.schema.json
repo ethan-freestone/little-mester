@@ -480,7 +480,11 @@
           "type": "string"
         },
         "runtime_api": {
-          "const": 2
+          "enum": [
+            2,
+            3,
+            4
+          ]
         },
         "sha": {
           "pattern": "^[0-9a-f]{40}$",
@@ -590,6 +594,24 @@
             {
               "additionalProperties": false,
               "properties": {
+                "cleanup_disk_identity": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "device": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "inode": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "device",
+                    "inode"
+                  ],
+                  "type": "object"
+                },
                 "generation": {
                   "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
                   "type": [
@@ -831,6 +853,18 @@
       "oneOf": [
         {
           "type": "null"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "guest-local"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         },
         {
           "additionalProperties": false,

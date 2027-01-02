@@ -86,6 +86,16 @@ class OwnerAcceptanceTests(unittest.TestCase):
         process.terminate.assert_called_once_with()
         self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_runtime_api_is_read_from_exact_pinned_source_literal(self):
+        self.assertEqual(
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 2\n"), 2)
+        self.assertEqual(
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 3\n"), 3)
+        self.assertEqual(
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 4\n"), 4)
+        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+            acceptance._profile_runtime_api_from_source(b"PROFILE_RUNTIME_API = 5\n")
+
     @staticmethod
     def verified_profile_target(name="docs", *, workspace=None, active=False):
         prefix = "little-mester-vm-profile-" + "a" * 12
@@ -151,6 +161,32 @@ class OwnerAcceptanceTests(unittest.TestCase):
             with self.assertRaises(acceptance.GateError) as raised:
                 acceptance.profile_verification_target("docs")
         self.assertEqual(raised.exception.category, "profile_state_unavailable")
+
+    def test_profile_verify_uses_canonical_guest_local_workspace_identity(self):
+        target = self.verified_profile_target(workspace={"kind": "guest-local"})
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            self.assertEqual(acceptance.profile_verification_target("docs"), target)
+
+        target["workspace"] = {"mode": "guest-local"}
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(
+                    acceptance.GateError, "profile workspace identity is invalid"):
+                acceptance.profile_verification_target("docs")
+
+    def test_guest_local_acceptance_refuses_before_approval_or_report_creation(self):
+        target = self.verified_profile_target(workspace={"kind": "guest-local"})
+        with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+              mock.patch.object(acceptance, "load_host_dependencies") as dependencies,
+              mock.patch.object(acceptance, "new_report_dir") as report_dir,
+              mock.patch("builtins.input") as approval):
+            with self.assertRaisesRegex(
+                    acceptance.GateError, "requires a verified host-assigned workspace"):
+                acceptance.owner_profile_accept("docs")
+        dependencies.assert_not_called()
+        report_dir.assert_not_called()
+        approval.assert_not_called()
 
     def test_profile_accept_requires_interactive_explicit_approval(self):
         target = self.verified_profile_target(workspace={
@@ -387,19 +423,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(acceptance.GateError, "asset digest changed"):
                     acceptance.load_profile_auth_bridge(tampered)
 
-    def test_protected_sudoers_bytes_are_read_only_and_still_available_for_integrity_check(self):
-        expected = b"%lm-vm-control ALL=(root) NOPASSWD: fixed-command\n"
-        path = pathlib.Path("/protected/install/sudoers/little-mester-vm")
-        with (mock.patch.object(pathlib.Path, "read_bytes", side_effect=PermissionError),
-              mock.patch.object(acceptance, "protected_executable",
-                                side_effect=["/usr/bin/sudo", "/usr/bin/cat"]),
-              mock.patch.object(acceptance.subprocess, "run",
-                                return_value=SimpleNamespace(returncode=0, stdout=expected)) as run):
-            observed = acceptance._read_install_bytes(ROOT, path, "sudoers/little-mester-vm")
-        self.assertEqual(observed, expected)
-        self.assertEqual(run.call_args.args[0], [
-            "/usr/bin/sudo", "-n", "/usr/bin/cat", "--", str(path)])
-        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
     def test_unreadable_non_sudoers_install_never_uses_privileged_read(self):
         path = pathlib.Path("/protected/install/lib/vm/system-vm.py")
@@ -409,1039 +432,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 acceptance._read_install_bytes(ROOT, path, "lib/vm/system-vm.py")
         run.assert_not_called()
 
-    def test_failed_reset_then_provision_report_is_accepted_as_resume_provenance(self):
-        with tempfile.TemporaryDirectory(prefix="owner-resume-origin-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            attempt_id = "20261116T222130Z-" + "a" * 32
-            attempt = reports / attempt_id
-            attempt.mkdir(mode=0o700)
-            report = {
-                "candidate_sha": "1" * 40,
-                "mode": "parent_accept",
-                "attempt_id": attempt_id,
-                "status": "FAIL",
-                "gates": {"retirement": "PASS", "fresh_provision": "FAIL"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                "notes": ["protected parent operation up failed (exit=2; reason=refused)"],
-            }
-            path = attempt / "report.json"
-            path.write_text(json.dumps(report), encoding="utf-8")
-            os.chmod(path, 0o600)
-            with mock.patch.object(acceptance, "runtime_dir", return_value=reports):
-                found = acceptance._replacement_provision_origin("1" * 40)
-            self.assertEqual(found, {"attempt_id": attempt_id,
-                                     "factory_reset_attempt_id": attempt_id,
-                                     "disk_identity": None,
-                                     "reconciled_attempt_ids": []})
-
-    def test_interrupted_approved_first_start_is_resumable_without_failure_exit_record(self):
-        with tempfile.TemporaryDirectory(prefix="owner-interrupted-origin-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            attempt_id = "20261116T224000Z-" + "f" * 32
-            attempt = reports / attempt_id
-            attempt.mkdir(mode=0o700)
-            content = {
-                "candidate_sha": "5" * 40, "mode": "parent_accept",
-                "attempt_id": attempt_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {
-                    "retirement": {"status": "FACTORY_RESET"},
-                    "fresh_provision_approval": {
-                        "owner_approved": True, "candidate_sha": "5" * 40,
-                        "capacity_gib": 64, "from_status": "NOT_CREATED",
-                    },
-                },
-                "notes": ["interrupted before acceptance completed"],
-            }
-            path = attempt / "report.json"
-            path.write_text(json.dumps(content), encoding="utf-8")
-            os.chmod(path, 0o600)
-            with mock.patch.object(acceptance, "runtime_dir", return_value=reports):
-                found = acceptance._replacement_provision_origin("5" * 40)
-            self.assertEqual(found, {"attempt_id": attempt_id,
-                                     "factory_reset_attempt_id": attempt_id,
-                                     "disk_identity": None,
-                                     "reconciled_attempt_ids": []})
-
-    def test_reset_checkpoint_before_provision_approval_remains_a_valid_origin(self):
-        with tempfile.TemporaryDirectory(prefix="owner-reset-interruption-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            attempt_id = "20261116T225000Z-" + "1" * 32
-            attempt = reports / attempt_id
-            attempt.mkdir(mode=0o700)
-            content = {
-                "candidate_sha": "9" * 40, "mode": "parent_accept",
-                "attempt_id": attempt_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                "notes": [],
-            }
-            path = attempt / "report.json"
-            path.write_text(json.dumps(content), encoding="utf-8")
-            os.chmod(path, 0o600)
-            with mock.patch.object(acceptance, "runtime_dir", return_value=reports):
-                found = acceptance._replacement_provision_origin("9" * 40)
-            self.assertEqual(found, {
-                "attempt_id": attempt_id,
-                "factory_reset_attempt_id": attempt_id,
-                "disk_identity": None,
-                "reconciled_attempt_ids": [],
-            })
-
-    def test_verified_reset_reconciles_older_conflicting_private_attempt_without_deleting_it(self):
-        with tempfile.TemporaryDirectory(prefix="owner-reset-reconcile-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            old_id = "20261117T080000Z-" + "a" * 32
-            reset_id = "20261117T084000Z-" + "b" * 32
-            old_dir = reports / old_id
-            reset_dir = reports / reset_id
-            old_dir.mkdir(mode=0o700)
-            reset_dir.mkdir(mode=0o700)
-            old_path = old_dir / "report.json"
-            old_path.write_text(json.dumps({
-                "candidate_sha": "1" * 40, "mode": "parent_accept",
-                "attempt_id": old_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"provisioning_origin": {"corrupt_old_link": True}},
-            }), encoding="utf-8")
-            os.chmod(old_path, 0o600)
-            reset_path = reset_dir / "report.json"
-            reset_path.write_text(json.dumps({
-                "candidate_sha": "2" * 40, "mode": "parent_accept",
-                "attempt_id": reset_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-            }), encoding="utf-8")
-            os.chmod(reset_path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                found = acceptance._replacement_provision_origin("3" * 40, pathlib.Path("/repo"))
-            self.assertEqual(found, {
-                "attempt_id": reset_id,
-                "factory_reset_attempt_id": reset_id,
-                "disk_identity": None,
-                "reconciled_attempt_ids": [old_id],
-            })
-            self.assertTrue(old_path.is_file(), "reconciliation must preserve older report files")
-
-    def test_newer_unlinked_fresh_approval_cannot_be_ignored_after_verified_reset(self):
-        with tempfile.TemporaryDirectory(prefix="owner-newer-unlinked-evidence-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            reset_id = "20261117T084000Z-" + "c" * 32
-            newer_id = "20261117T084100Z-" + "d" * 32
-            for attempt_id, content in (
-                (reset_id, {
-                    "candidate_sha": "2" * 40, "mode": "parent_accept",
-                    "attempt_id": reset_id, "status": "BLOCKED",
-                    "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                    "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                }),
-                (newer_id, {
-                    "candidate_sha": "3" * 40, "mode": "parent_accept",
-                    "attempt_id": newer_id, "status": "BLOCKED",
-                    "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                    "evidence": {"fresh_provision_approval": {
-                        "owner_approved": True, "candidate_sha": "3" * 40,
-                        "capacity_gib": 64, "factory_reset_attempt_id": reset_id,
-                    }},
-                }),
-            ):
-                directory = reports / attempt_id
-                directory.mkdir(mode=0o700)
-                path = directory / "report.json"
-                path.write_text(json.dumps(content), encoding="utf-8")
-                os.chmod(path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                with self.assertRaisesRegex(acceptance.GateError, "inconsistent replacement identity") as caught:
-                    acceptance._replacement_provision_origin("3" * 40, pathlib.Path("/repo"))
-            self.assertEqual(caught.exception.category, "provenance_invalid_descendant")
-
-    def test_sequential_not_created_provision_then_running_resume_uses_verified_reset_root(self):
-        with tempfile.TemporaryDirectory(prefix="owner-sequential-reset-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            old_id = "20261117T080000Z-" + "1" * 32
-            reset_id = "20261117T084000Z-" + "2" * 32
-            first_id = "20261117T084100Z-" + "3" * 32
-            second_id = "20261117T084200Z-" + "4" * 32
-            third_id = "20261117T084300Z-" + "5" * 32
-            old_dir, reset_dir = reports / old_id, reports / reset_id
-            old_dir.mkdir(mode=0o700)
-            reset_dir.mkdir(mode=0o700)
-            old_path = old_dir / "report.json"
-            old_path.write_text(json.dumps({
-                "candidate_sha": "1" * 40, "mode": "parent_accept",
-                "attempt_id": old_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {
-                    "parent_identity": {"status": "STOPPED",
-                                        "disk_identity": {"device": 55, "inode": 11441015}},
-                    "provisioning_origin": {"bad_prior_link": True},
-                },
-            }), encoding="utf-8")
-            os.chmod(old_path, 0o600)
-            reset_path = reset_dir / "report.json"
-            reset_path.write_text(json.dumps({
-                "candidate_sha": "2" * 40, "mode": "parent_accept",
-                "attempt_id": reset_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-            }), encoding="utf-8")
-            os.chmod(reset_path, 0o600)
-
-            disk = {"path": "disk.qcow2", "device": 55, "inode": 11441015,
-                    "format": "qcow2", "provisioned": True,
-                    "virtual_capacity_gib": 64, "file_bytes": 2048,
-                    "host_allocated_bytes": 4096}
-            running = {"status": "RUNNING", "parent_id": "default", "run_id": "b" * 32,
-                       "supervisor_pid": 101, "qemu_pid": 202, "disk": disk}
-            stopped = {"status": "STOPPED", "parent_id": "default", "run_id": "a" * 32,
-                       "disk": disk}
-
-            def run_attempt(attempt_id, initial_status, *, expect_up):
-                report_dir = reports / attempt_id
-                report_dir.mkdir(mode=0o700)
-                data = acceptance.report_template("3" * 40, "parent_accept", report_dir)
-                operations = []
-
-                def parent_command(_root, *args, **_kwargs):
-                    operations.append(args)
-                    if args == ("status", "--json"):
-                        status = (running if initial_status == "RUNNING" else
-                                  stopped if initial_status == "STOPPED" else
-                                  {"status": "NOT_CREATED", "parent_id": "default"})
-                        return subprocess.CompletedProcess([], 0, json.dumps(status).encode(), b"")
-                    if args and args[0] == "up":
-                        return subprocess.CompletedProcess([], 0, b"RUNNING", b"")
-                    self.fail(f"unexpected parent command: {args}")
-
-                def parent_json(_root, *args, **_kwargs):
-                    if args[0] == "term-check":
-                        return None, {"status": "PASS", "terminfo_entry": True,
-                                      "clear_capability": True, "clear_command": True}
-                    if args == ("status", "--json"):
-                        states = ([stopped, running, running] if initial_status == "STOPPED"
-                                  else [running, running, running])
-                        if not hasattr(parent_json, "statuses"):
-                            parent_json.statuses = iter(states)
-                        return None, next(parent_json.statuses)
-                    self.fail(f"unexpected parent JSON operation: {args}")
-
-                with contextlib.ExitStack() as stack:
-                    stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                    stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                    stack.enter_context(mock.patch.dict(os.environ, {
-                        "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                    stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                          return_value=reports))
-                    stack.enter_context(mock.patch.object(acceptance, "git",
-                        return_value=subprocess.CompletedProcess([], 0, b"", b"")))
-                    stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                                                          side_effect=parent_command))
-                    stack.enter_context(mock.patch.object(acceptance, "_parent_json",
-                                                          side_effect=parent_json))
-                    approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                    stack.enter_context(mock.patch.object(acceptance, "inspect_live_parent",
-                        return_value={"m2_contract_compatible": False}))
-                    with self.assertRaisesRegex(acceptance.GateError, "guest protected asset"):
-                        acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                            "openai/gpt-test", data, report_dir, pathlib.Path("/repo"))
-                self.assertNotIn("retire", [op[0] for op in operations])
-                self.assertNotIn("factory-reset", [op[0] for op in operations])
-                if expect_up:
-                    self.assertEqual([op[0] for op in operations], ["status", "up", "up"])
-                    approval.assert_called_once()
-                else:
-                    self.assertEqual([op[0] for op in operations], ["status", "up"])
-                    approval.assert_not_called()
-                if initial_status == "STOPPED":
-                    self.assertIn("--expected-disk-device", operations[1])
-                    self.assertIn("55", operations[1])
-                    self.assertIn("--expected-disk-inode", operations[1])
-                    self.assertIn("11441015", operations[1])
-                return data
-
-            first = run_attempt(first_id, "NOT_CREATED", expect_up=True)
-            self.assertEqual(first["evidence"]["provenance_reconciliation"], {
-                "factory_reset_attempt_id": reset_id,
-                "superseded_attempt_ids": [old_id],
-                "prior_reports_preserved": True,
-                "basis": "owner-approved reset completed and protected status is NOT_CREATED",
-            })
-            self.assertEqual(first["evidence"]["provisioning_origin"]["disk_identity"],
-                             {"device": 55, "inode": 11441015})
-            self.assertTrue(old_path.is_file())
-
-            second = run_attempt(second_id, "STOPPED", expect_up=True)
-            self.assertEqual(second["evidence"]["provisioning_origin"]["disk_identity"],
-                             {"device": 55, "inode": 11441015})
-
-            third = run_attempt(third_id, "RUNNING", expect_up=False)
-            self.assertEqual(third["evidence"]["fresh_provision"]["status"], "RUNNING")
-            self.assertEqual(third["evidence"]["provisioning_origin"]["disk_identity"],
-                             {"device": 55, "inode": 11441015})
-
-    def test_not_created_with_unverifiable_replacement_evidence_blocks_without_lifecycle_action(self):
-        with tempfile.TemporaryDirectory(prefix="owner-orphaned-reset-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            orphan_id = "20261117T070000Z-" + "6" * 32
-            orphan_dir = reports / orphan_id
-            orphan_dir.mkdir(mode=0o700)
-            orphan_report = orphan_dir / "report.json"
-            orphan_report.write_text(json.dumps({
-                "candidate_sha": "1" * 40, "mode": "parent_accept",
-                "attempt_id": orphan_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"provisioning_origin": {"unknown": True}},
-            }), encoding="utf-8")
-            os.chmod(orphan_report, 0o600)
-            report_dir = reports / ("20261117T084900Z-" + "7" * 32)
-            report_dir.mkdir(mode=0o700)
-            data = acceptance.report_template("3" * 40, "parent_accept", report_dir)
-            operations = []
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "git",
-                    return_value=subprocess.CompletedProcess([], 1, b"", b"")))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    side_effect=lambda _root, *args, **_kwargs: (
-                        operations.append(args) or subprocess.CompletedProcess(
-                            [], 0, b'{"parent_id":"default","status":"NOT_CREATED"}', b""))))
-                owner_approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with self.assertRaisesRegex(acceptance.GateError, "provenance chain") as caught:
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir, pathlib.Path("/repo"))
-            self.assertEqual(caught.exception.category, "provenance_orphaned_evidence")
-            self.assertEqual(operations, [("status", "--json")])
-            owner_approval.assert_not_called()
-            parent_ok.assert_not_called()
-
-    def test_provenance_block_writes_fixed_failure_category_to_report(self):
-        with tempfile.TemporaryDirectory(prefix="owner-provenance-category-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            orphan_id = "20261117T070100Z-" + "9" * 32
-            orphan_dir = reports / orphan_id
-            orphan_dir.mkdir(mode=0o700)
-            orphan = orphan_dir / "report.json"
-            orphan.write_text(json.dumps({
-                "candidate_sha": "a" * 40, "mode": "parent_accept",
-                "attempt_id": orphan_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {
-                    "parent_identity": {"status": "STOPPED",
-                                        "disk_identity": {"device": 55, "inode": 11441015}},
-                    "provisioning_origin": {"bad_prior_link": True},
-                },
-            }), encoding="utf-8")
-            os.chmod(orphan, 0o600)
-            report_dir = reports / ("20261117T085100Z-" + "a" * 32)
-            report_dir.mkdir(mode=0o700)
-            output = TTYBuffer()
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "new_report_dir",
-                                                      return_value=report_dir))
-                stack.enter_context(mock.patch.object(acceptance, "candidate_commit"))
-                stack.enter_context(mock.patch.object(acceptance, "verify_install",
-                    return_value=pathlib.Path("/protected/install")))
-                stack.enter_context(mock.patch.object(acceptance, "installed_preflight"))
-                parent_command = stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0,
-                        b'{"parent_id":"default","status":"NOT_CREATED"}', b"")))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with contextlib.redirect_stderr(io.StringIO()):
-                    result = acceptance.main([
-                        "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                        "--repo", str(ROOT), "--model", "openai/gpt-test",
-                    ])
-            self.assertEqual(result, 3)
-            parent_command.assert_called_once_with(pathlib.Path("/protected/install"),
-                                                   "status", "--json")
-            parent_ok.assert_not_called()
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["evidence"]["failure_category"],
-                             "provenance_invalid_descendant")
-            self.assertNotIn("bad_prior_link", json.dumps(report))
-
-    def test_ambiguous_reset_then_not_created_provision_is_explicit_and_links_reset(self):
-        with tempfile.TemporaryDirectory(prefix="owner-reset-fresh-transition-") as temporary:
-            reports = pathlib.Path(temporary)
-            report_dir = reports / ("20261117T085000Z-" + "8" * 32)
-            report_dir.mkdir(mode=0o700)
-            data = acceptance.report_template("a" * 40, "parent_accept", report_dir)
-            initial = {"status": "AMBIGUOUS", "parent_id": "default"}
-            after_reset = {"status": "NOT_CREATED", "parent_id": "default"}
-            running = {"status": "RUNNING", "parent_id": "default", "run_id": "a" * 32,
-                       "supervisor_pid": 101, "qemu_pid": 202,
-                       "disk": {"path": "disk.qcow2", "device": 55, "inode": 11441015,
-                                "format": "qcow2", "provisioned": True,
-                                "virtual_capacity_gib": 64, "file_bytes": 2048,
-                                "host_allocated_bytes": 4096}}
-            statuses = iter((after_reset, running, running))
-            commands = []
-
-            def parent_command(_root, *args, **_kwargs):
-                commands.append(args)
-                if args == ("status", "--json"):
-                    return subprocess.CompletedProcess([], 0, json.dumps(initial).encode(), b"")
-                if args[0] == "up":
-                    return subprocess.CompletedProcess([], 0, b"RUNNING", b"")
-                self.fail(f"unexpected command: {args}")
-
-            def parent_json(_root, *args, **_kwargs):
-                if args == ("status", "--json"):
-                    return None, next(statuses)
-                self.fail(f"unexpected JSON command: {args}")
-
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                                                      side_effect=parent_command))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_json",
-                                                      side_effect=parent_json))
-                owner_approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                stack.enter_context(mock.patch.object(acceptance, "inspect_live_parent",
-                    return_value={"m2_contract_compatible": False}))
-                with self.assertRaisesRegex(acceptance.GateError, "guest protected asset"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-            parent_ok.assert_any_call(pathlib.Path("/protected/install"), "factory-reset",
-                                     interactive=True, timeout=900)
-            owner_approval.assert_called_once()
-            self.assertEqual([args[0] for args in commands], ["status", "up"])
-            self.assertEqual(data["evidence"]["retirement"]["status"], "FACTORY_RESET")
-            self.assertEqual(data["evidence"]["provisioning_origin"]["prior_attempt_id"],
-                             data["attempt_id"])
-            self.assertEqual(data["evidence"]["provisioning_origin"]["factory_reset_attempt_id"],
-                             data["attempt_id"])
-            self.assertEqual(data["evidence"]["provisioning_origin"]["disk_identity"],
-                             {"device": 55, "inode": 11441015})
-
-    def test_reset_interruption_then_failed_provision_links_disk_to_reset_root(self):
-        with tempfile.TemporaryDirectory(prefix="owner-reset-chain-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            reset_id = "20261116T225100Z-" + "2" * 32
-            attempt_id = "20261116T225200Z-" + "3" * 32
-            reset_dir = reports / reset_id
-            attempt_dir = reports / attempt_id
-            reset_dir.mkdir(mode=0o700)
-            attempt_dir.mkdir(mode=0o700)
-            root = {
-                "candidate_sha": "2" * 40, "mode": "parent_accept",
-                "attempt_id": reset_id, "status": "IN_PROGRESS",
-                "gates": {"retirement": "PASS"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                "notes": [],
-            }
-            retry = {
-                "candidate_sha": "3" * 40, "mode": "parent_accept",
-                "attempt_id": attempt_id, "status": "FAIL",
-                "gates": {"retirement": "PASS", "fresh_provision": "FAIL"},
-                "evidence": {
-                    "retirement": {"status": "NO_PRIOR_PARENT"},
-                    "fresh_provision_approval": {
-                        "owner_approved": True, "candidate_sha": "3" * 40,
-                        "capacity_gib": 64, "from_status": "NOT_CREATED",
-                        "factory_reset_attempt_id": reset_id,
-                    },
-                    "fresh_provision_failure": {
-                        "operation": "parent up", "exit_status": 2,
-                        "post_failure_disk_identity": {"device": 55, "inode": 11441015},
-                    },
-                    "provisioning_origin": {
-                        "prior_attempt_id": reset_id,
-                        "factory_reset_attempt_id": reset_id,
-                        "candidate_sha": "3" * 40,
-                        "disk_identity": {"device": 55, "inode": 11441015},
-                        "owner_approved_fresh_provision": True,
-                        "owner_confirmed_same_disk_resume": False,
-                    },
-                },
-                "notes": [],
-            }
-            for directory, content in ((reset_dir, root), (attempt_dir, retry)):
-                path = directory / "report.json"
-                path.write_text(json.dumps(content), encoding="utf-8")
-                os.chmod(path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                found = acceptance._replacement_provision_origin("3" * 40, pathlib.Path("/repo"))
-            self.assertEqual(found, {
-                "attempt_id": attempt_id,
-                "factory_reset_attempt_id": reset_id,
-                "disk_identity": {"device": 55, "inode": 11441015},
-                "reconciled_attempt_ids": [],
-            })
-
-    def test_successful_post_reset_provision_preserves_prior_link_for_running_resume(self):
-        with tempfile.TemporaryDirectory(prefix="owner-reset-success-chain-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            reset_id = "20261116T225300Z-" + "4" * 32
-            pre_disk_id = "20261116T225400Z-" + "5" * 32
-            success_id = "20261116T225500Z-" + "6" * 32
-            contents = (
-                (reset_id, {
-                    "candidate_sha": "4" * 40, "mode": "parent_accept",
-                    "attempt_id": reset_id, "status": "IN_PROGRESS",
-                    "gates": {"retirement": "PASS"},
-                    "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                }),
-                (pre_disk_id, {
-                    "candidate_sha": "5" * 40, "mode": "parent_accept",
-                    "attempt_id": pre_disk_id, "status": "IN_PROGRESS",
-                    "gates": {"retirement": "PASS", "fresh_provision": "NOT_RUN"},
-                    "evidence": {
-                        "fresh_provision_approval": {
-                            "owner_approved": True, "candidate_sha": "5" * 40,
-                            "capacity_gib": 64, "factory_reset_attempt_id": reset_id,
-                        },
-                        "provisioning_origin": {
-                            "prior_attempt_id": reset_id,
-                            "factory_reset_attempt_id": reset_id,
-                            "candidate_sha": "5" * 40, "disk_identity": None,
-                            "owner_approved_fresh_provision": True,
-                        },
-                    },
-                }),
-                (success_id, {
-                    "candidate_sha": "6" * 40, "mode": "parent_accept",
-                    "attempt_id": success_id, "status": "PASS",
-                    "gates": {"retirement": "PASS", "fresh_provision": "PASS"},
-                    "evidence": {
-                        "fresh_provision_approval": {
-                            "owner_approved": True, "candidate_sha": "6" * 40,
-                            "capacity_gib": 64, "factory_reset_attempt_id": reset_id,
-                        },
-                        "provisioning_origin": {
-                            "prior_attempt_id": pre_disk_id,
-                            "factory_reset_attempt_id": reset_id,
-                            "candidate_sha": "6" * 40,
-                            "disk_identity": {"device": 55, "inode": 11441015},
-                            "owner_approved_fresh_provision": True,
-                        },
-                    },
-                }),
-            )
-            for attempt_id, content in contents:
-                directory = reports / attempt_id
-                directory.mkdir(mode=0o700)
-                path = directory / "report.json"
-                path.write_text(json.dumps(content), encoding="utf-8")
-                os.chmod(path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                found = acceptance._replacement_provision_origin("6" * 40, pathlib.Path("/repo"))
-            self.assertEqual(found, {
-                "attempt_id": success_id,
-                "factory_reset_attempt_id": reset_id,
-                "disk_identity": {"device": 55, "inode": 11441015},
-                "reconciled_attempt_ids": [],
-            })
-
-    def test_continued_resume_provenance_binds_exact_disk_and_supersedes_legacy_attempt(self):
-        with tempfile.TemporaryDirectory(prefix="owner-resume-chain-") as temporary:
-            reports = pathlib.Path(temporary)
-            os.chmod(reports, 0o700)
-            first_id = "20261116T222130Z-" + "a" * 32
-            second_id = "20261116T223000Z-" + "b" * 32
-            old = {
-                "candidate_sha": "2" * 40, "mode": "parent_accept", "attempt_id": first_id,
-                "status": "FAIL",
-                "gates": {"retirement": "PASS", "fresh_provision": "FAIL"},
-                "evidence": {"retirement": {"status": "FACTORY_RESET"}},
-                "notes": ["protected parent operation up failed (exit=2; reason=refused)"],
-            }
-            retry = {
-                "candidate_sha": "2" * 40, "mode": "parent_accept", "attempt_id": second_id,
-                "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {
-                    "provisioning_origin": {
-                        "prior_attempt_id": first_id, "candidate_sha": "2" * 40,
-                        "factory_reset_attempt_id": first_id,
-                        "disk_identity": {"device": 55, "inode": 11441015},
-                        "owner_confirmed_same_disk_resume": True,
-                    },
-                },
-                "notes": [],
-            }
-            for name, content in ((first_id, old), (second_id, retry)):
-                attempt = reports / name
-                attempt.mkdir(mode=0o700)
-                path = attempt / "report.json"
-                path.write_text(json.dumps(content), encoding="utf-8")
-                os.chmod(path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                found = acceptance._replacement_provision_origin("3" * 40, pathlib.Path("/repo"))
-            self.assertEqual(found, {
-                "attempt_id": second_id,
-                "factory_reset_attempt_id": first_id,
-                "disk_identity": {"device": 55, "inode": 11441015},
-                "reconciled_attempt_ids": [],
-            })
-            corrupt_id = "20261116T224000Z-" + "c" * 32
-            corrupt_dir = reports / corrupt_id
-            corrupt_dir.mkdir(mode=0o700)
-            corrupt_path = corrupt_dir / "report.json"
-            corrupt_path.write_text(json.dumps({
-                "candidate_sha": "2" * 40, "mode": "parent_accept",
-                "attempt_id": corrupt_id, "status": "BLOCKED",
-                "gates": {"retirement": "PASS", "fresh_provision": "BLOCKED"},
-                "evidence": {"provisioning_origin": {
-                    "prior_attempt_id": second_id, "factory_reset_attempt_id": first_id,
-                    "candidate_sha": "2" * 40,
-                    "disk_identity": {"device": 55, "inode": 999},
-                    "owner_confirmed_same_disk_resume": True,
-                }},
-            }), encoding="utf-8")
-            os.chmod(corrupt_path, 0o600)
-            with (mock.patch.object(acceptance, "runtime_dir", return_value=reports),
-                  mock.patch.object(acceptance, "git",
-                                    return_value=subprocess.CompletedProcess([], 0, b"", b""))):
-                with self.assertRaisesRegex(acceptance.GateError, "inconsistent replacement identity"):
-                    acceptance._replacement_provision_origin("3" * 40, pathlib.Path("/repo"))
-
-    def test_parent_up_failure_categories_are_allowlisted_and_do_not_copy_stderr(self):
-        cases = (
-            (b"REFUSED: QEMU_PROCESS_EXITED_BEFORE_READINESS exit=1", "qemu_boot",
-             "qemu_exited_before_readiness"),
-            (b"GUEST_READINESS_DEADLINE_EXPIRED last=CLOUD_INIT_STATUS_FAILED attempts=4",
-             "guest_readiness", "cloud_init_status_failed"),
-            (b"GUEST_READINESS_DEADLINE_EXPIRED last=SSH_HOST_KEY_REJECTED",
-             "ssh_readiness", "ssh_host_key_rejected"),
-            (b"REFUSED: parent provisioning refused: secret-token-value",
-             "provisioning", "provisioning_invariant_refused"),
-            (b"REFUSED: startup_failure_stage=supervisor_exit; supervisor_exit_status=2; "
-             b"orphan_recovery=refused; recovery_refusal_category=disk_holder_verification",
-             "supervisor_exit", "orphan_recovery_holder_verification_refused"),
-            (b"REFUSED: startup_failure_stage=supervisor_exit; supervisor_exit_status=2; "
-             b"orphan_recovery=STOPPED; disk retained",
-             "supervisor_exit", "supervisor_exited_orphan_recovered"),
-        )
-        for stderr, stage, reason in cases:
-            with self.subTest(stage=stage, reason=reason):
-                failure = acceptance._parent_up_failure(stderr, 2)
-                self.assertEqual(failure["stage"], stage)
-                self.assertEqual(failure["reason_category"], reason)
-                self.assertEqual(failure["exit_status"], 2)
-                self.assertNotIn("secret-token-value", json.dumps(failure))
-
-    def test_m1_clean_preview_gate_rejects_ambiguous_none_action(self):
-        acceptance._require_clean_stopped_previews(
-            {"action": "none", "status": "STOPPED"},
-            {"action": "none", "status": "STOPPED"},
-        )
-        for recovery, reconciliation in (
-            ({"action": "none", "status": "AMBIGUOUS"}, {"action": "none", "status": "STOPPED"}),
-            ({"action": "none", "status": "STOPPED"}, {"action": "none", "status": "AMBIGUOUS"}),
-        ):
-            with self.subTest(recovery=recovery, reconciliation=reconciliation):
-                with self.assertRaisesRegex(acceptance.GateError, "ambiguous status"):
-                    acceptance._require_clean_stopped_previews(recovery, reconciliation)
-
-    def test_stopped_replacement_resumes_only_same_disk_with_expected_identity_guard(self):
-        with tempfile.TemporaryDirectory(prefix="owner-stopped-resume-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            report_dir = reports / ("20261116T230000Z-" + "e" * 32)
-            report_dir.mkdir(mode=0o700)
-            prior_id = "20261116T222130Z-" + "c" * 32
-            prior_dir = reports / prior_id
-            prior_dir.mkdir(mode=0o700)
-            prior_path = prior_dir / "report.json"
-            prior_path.write_text(json.dumps({
-                "candidate_sha": "3" * 40, "mode": "parent_accept",
-                "attempt_id": prior_id, "status": "FAIL",
-                "gates": {"retirement": "PASS", "fresh_provision": "FAIL"},
-                "evidence": {
-                    "retirement": {"status": "FACTORY_RESET"},
-                    "fresh_provision_failure": {
-                        "operation": "parent up", "exit_status": 2,
-                        "post_failure_disk_identity": {"device": 55, "inode": 11441015},
-                    },
-                },
-                "notes": ["protected parent operation up failed (exit=2; reason=refused)"],
-            }), encoding="utf-8")
-            os.chmod(prior_path, 0o600)
-            stopped = {
-                "status": "STOPPED", "parent_id": "default", "run_id": "a" * 32,
-                "disk": {"path": "disk.qcow2", "device": 55, "inode": 11441015, "format": "qcow2",
-                         "provisioned": True, "virtual_capacity_gib": 64,
-                         "file_bytes": 2048, "host_allocated_bytes": 4096},
-            }
-            running = {
-                **stopped, "status": "RUNNING", "run_id": "b" * 32,
-                "supervisor_pid": 101, "qemu_pid": 202,
-            }
-            statuses = iter((stopped, running, running))
-            operations = []
-
-            def parent_command(_root, *args, **_kwargs):
-                operations.append(args)
-                if args == ("status", "--json"):
-                    return subprocess.CompletedProcess([], 0, json.dumps(stopped).encode(), b"")
-                if args[0] == "up":
-                    return subprocess.CompletedProcess([], 0, b"RUNNING", b"")
-                self.fail(f"unexpected protected parent operation: {args}")
-
-            def parent_json(_root, *args, **_kwargs):
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                if args == ("status", "--json"):
-                    return None, next(statuses)
-                self.fail(f"unexpected JSON parent operation: {args}")
-
-            data = acceptance.report_template("3" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                                                      side_effect=parent_command))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_json",
-                                                      side_effect=parent_json))
-                approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                stack.enter_context(mock.patch.object(acceptance, "inspect_live_parent",
-                    return_value={"m2_contract_compatible": False}))
-                with self.assertRaisesRegex(acceptance.GateError, "guest protected asset"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-
-            self.assertEqual([op[0] for op in operations], ["status", "up", "up"])
-            up_args = operations[1]
-            self.assertIn("--expected-disk-device", up_args)
-            self.assertIn("55", up_args)
-            self.assertIn("--expected-disk-inode", up_args)
-            self.assertIn("11441015", up_args)
-            self.assertNotIn("retire", [op[0] for op in operations])
-            self.assertIn("RESUME SAME DISK", approval.call_args.args[1])
-            self.assertIn("55:11441015", approval.call_args.args[1])
-            self.assertEqual(data["evidence"]["provisioning_origin"]["disk_identity"],
-                             {"device": 55, "inode": 11441015})
-            self.assertEqual(data["evidence"]["provisioning_origin"][
-                "factory_reset_attempt_id"], "20261116T222130Z-" + "c" * 32)
-            self.assertFalse(data["evidence"]["provisioning_origin"]["reset_or_retirement_repeated"])
-
-    def test_stopped_parent_with_mismatched_recorded_disk_is_blocked_without_owner_action(self):
-        with tempfile.TemporaryDirectory(prefix="owner-stopped-mismatch-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            stopped = {
-                "status": "STOPPED", "parent_id": "default", "run_id": "a" * 32,
-                "disk": {"path": "disk.qcow2", "device": 55, "inode": 11441015, "format": "qcow2",
-                         "provisioned": True, "virtual_capacity_gib": 64},
-            }
-            data = acceptance.report_template("4" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0, json.dumps(stopped).encode(), b"")))
-                stack.enter_context(mock.patch.object(acceptance, "_replacement_provision_origin",
-                    return_value={"attempt_id": "20261116T222130Z-" + "d" * 32,
-                                  "factory_reset_attempt_id": "20261116T222130Z-" + "d" * 32,
-                                  "disk_identity": {"device": 55, "inode": 999}}))
-                owner_approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with self.assertRaisesRegex(acceptance.GateError, "does not match"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-            owner_approval.assert_not_called()
-            parent_ok.assert_not_called()
-
-    def test_running_disk_identity_mismatch_has_sanitized_report_category_and_no_lifecycle_action(self):
-        with tempfile.TemporaryDirectory(prefix="owner-running-mismatch-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            running = {
-                "status": "RUNNING", "parent_id": "default", "run_id": "a" * 32,
-                "supervisor_pid": 101, "qemu_pid": 202,
-                "disk": {"path": "disk.qcow2", "device": 55, "inode": 999,
-                         "format": "qcow2", "provisioned": True,
-                         "virtual_capacity_gib": 64},
-            }
-            data = acceptance.report_template("a" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0,
-                        json.dumps(running).encode(), b"")))
-                stack.enter_context(mock.patch.object(acceptance, "_replacement_provision_origin",
-                    return_value={"attempt_id": "20261117T070000Z-" + "e" * 32,
-                                  "factory_reset_attempt_id": "20261117T060000Z-" + "f" * 32,
-                                  "disk_identity": {"device": 55, "inode": 11441015}}))
-                owner_approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with self.assertRaisesRegex(acceptance.GateError, "RUNNING disk does not match") as caught:
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-            self.assertEqual(caught.exception.category,
-                             "provenance_running_disk_identity_mismatch")
-            owner_approval.assert_not_called()
-            parent_ok.assert_not_called()
-
-    def test_stopped_disk_without_candidate_provenance_is_blocked_not_retired(self):
-        with tempfile.TemporaryDirectory(prefix="owner-stopped-unproven-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            stopped = {
-                "status": "STOPPED", "parent_id": "default", "run_id": "a" * 32,
-                "disk": {"path": "disk.qcow2", "device": 55, "inode": 11441015,
-                         "format": "qcow2", "provisioned": True,
-                         "virtual_capacity_gib": 64},
-            }
-            data = acceptance.report_template("8" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0, json.dumps(stopped).encode(), b"")))
-                stack.enter_context(mock.patch.object(acceptance, "_replacement_provision_origin",
-                                                      return_value=None))
-                owner_approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with self.assertRaisesRegex(acceptance.GateError, "no private reset-and-failed-start provenance"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-            owner_approval.assert_not_called()
-            parent_ok.assert_not_called()
-
-    def test_starting_parent_is_never_retired_or_factory_reset_on_acceptance_resume(self):
-        with tempfile.TemporaryDirectory(prefix="owner-starting-resume-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            report_dir.mkdir(mode=0o700, exist_ok=True)
-            starting = {"status": "STARTING", "parent_id": "default", "run_id": "a" * 32}
-            data = acceptance.report_template("7" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                    return_value=subprocess.CompletedProcess([], 0, json.dumps(starting).encode(), b"")))
-                parent_json = stack.enter_context(mock.patch.object(acceptance, "_parent_json"))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                with self.assertRaisesRegex(acceptance.GateError, "still STARTING"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-            parent_json.assert_not_called()
-            parent_ok.assert_not_called()
-
-    def test_failed_start_running_disk_is_reused_not_retired(self):
-        with tempfile.TemporaryDirectory(prefix="owner-running-resume-") as temporary:
-            reports = pathlib.Path(temporary) / "reports"
-            reports.mkdir(mode=0o700)
-            report_dir = reports / ("20261116T231000Z-" + "9" * 32)
-            report_dir.mkdir(mode=0o700)
-            prior_id = "20261116T224000Z-" + "8" * 32
-            prior_dir = reports / prior_id
-            prior_dir.mkdir(mode=0o700)
-            prior_path = prior_dir / "report.json"
-            prior_path.write_text(json.dumps({
-                "candidate_sha": "6" * 40, "mode": "parent_accept",
-                "attempt_id": prior_id, "status": "FAIL",
-                "gates": {"retirement": "PASS", "fresh_provision": "FAIL"},
-                "evidence": {
-                    "retirement": {"status": "FACTORY_RESET"},
-                    "fresh_provision_failure": {
-                        "operation": "parent up", "exit_status": 2,
-                        "post_failure_disk_identity": {"device": 55, "inode": 11441015},
-                    },
-                    "fresh_provision_approval": {
-                        "owner_approved": True, "candidate_sha": "6" * 40,
-                        "capacity_gib": 64, "from_status": "NOT_CREATED",
-                    },
-                },
-                "notes": ["interrupted during first start"],
-            }), encoding="utf-8")
-            os.chmod(prior_path, 0o600)
-            running = {
-                "status": "RUNNING", "parent_id": "default", "run_id": "f" * 32,
-                "supervisor_pid": 301, "qemu_pid": 302,
-                "disk": {"path": "disk.qcow2", "device": 55, "inode": 11441015,
-                         "format": "qcow2", "provisioned": True,
-                         "virtual_capacity_gib": 64, "file_bytes": 2048,
-                         "host_allocated_bytes": 4096},
-            }
-            operations = []
-
-            def parent_command(_root, *args, **_kwargs):
-                operations.append(args)
-                if args == ("status", "--json"):
-                    return subprocess.CompletedProcess([], 0, json.dumps(running).encode(), b"")
-                if args[0] == "up":
-                    return subprocess.CompletedProcess([], 0, b"RUNNING", b"")
-                self.fail(f"unexpected protected parent operation: {args}")
-
-            def parent_json(_root, *args, **_kwargs):
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                if args == ("status", "--json"):
-                    return None, running
-                self.fail(f"unexpected JSON parent operation: {args}")
-
-            data = acceptance.report_template("6" * 40, "parent_accept", report_dir)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", TTYBuffer()))
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                stack.enter_context(mock.patch.object(acceptance, "runtime_dir",
-                                                      return_value=reports))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_command",
-                                                      side_effect=parent_command))
-                stack.enter_context(mock.patch.object(acceptance, "_parent_json",
-                                                      side_effect=parent_json))
-                approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval"))
-                stack.enter_context(mock.patch.object(acceptance, "inspect_live_parent",
-                    return_value={"m2_contract_compatible": False}))
-                with self.assertRaisesRegex(acceptance.GateError, "guest protected asset"):
-                    acceptance.run_parent_acceptance(pathlib.Path("/protected/install"),
-                        "openai/gpt-test", data, report_dir)
-
-            self.assertEqual([op[0] for op in operations], ["status", "up"])
-            self.assertNotIn("retire", [op[0] for op in operations])
-            approval.assert_not_called()
-            self.assertEqual(data["evidence"]["fresh_provision"]["status"], "RUNNING")
-            self.assertEqual(data["evidence"]["retirement"]["status"],
-                             "NO_RETIREMENT_ALREADY_RUNNING_REPLACEMENT")
-
-    def test_missing_a4_behavioral_evidence_is_a_hard_gate(self):
-        evidence = {
-            "protected_update_disabled": True,
-            "runtime_config_update_disabled": True,
-            "protected_share_disabled": True,
-            "runtime_config_sharing_disabled": True,
-            "update_share_positive_control_accepted": True,
-            "hostile_fixture_is_expected_negative_control": True,
-            "share_command_absent_from_pinned_runtime": True,
-            "runtime_opencode_version_supported": True,
-            "runtime_autoupdate_disabled": True,
-            "runtime_sharing_disabled": True,
-            "runtime_telemetry_optout": True,
-            "runtime_otel_sdk_disabled": True,
-            "runtime_otel_exporters_disabled": True,
-            "runtime_otlp_exporter_absent": True,
-            "empty_user_data_before_probe": True,
-            "selected_model_listed": True,
-        }
-        required = tuple(evidence)
-        acceptance._require_probe(evidence, required, "#55 A4 behavior")
-        for omitted in required:
-            with self.subTest(omitted=omitted):
-                incomplete = dict(evidence)
-                incomplete.pop(omitted)
-                with self.assertRaises(acceptance.GateError):
-                    acceptance._require_probe(incomplete, required, "#55 A4 behavior")
-
-    def test_live_guest_compatibility_uses_fixed_hashes_modes_version_and_identity(self):
-        contract_spec = importlib.util.spec_from_file_location(
-            "test_guest_contract", ROOT / "lib/vm/parent-session-contract.py")
-        contract = importlib.util.module_from_spec(contract_spec)
-        contract_spec.loader.exec_module(contract)
-        protected = json.dumps(
-            {"autoupdate": False, "share": "disabled", "permission": {"edit": "ask", "bash": "ask"}},
-            separators=(",", ":"),
-        ).encode()
-        inventory = {
-            path: {"type": "file", "uid": 0, "gid": 0,
-                   "mode": "0755" if path in (
-                       "/usr/local/bin/lm-opencode", "/usr/local/libexec/lm-opencode",
-                       "/usr/local/libexec/lm-opencode-auth") else "0644", "sha256": digest}
-            for path, digest in contract.ASSET_SHA256.items()
-        }
-        inventory["/etc/opencode/opencode.json"] = {
-            "type": "file", "uid": 0, "gid": 0, "mode": "0644",
-            "sha256": hashlib.sha256(protected).hexdigest(),
-        }
-        inventory.update({
-            "/usr/local/bin/opencode": {
-                "type": "symlink", "target": "../lib/node_modules/@opencode/cli/bin/opencode.exe",
-                "uid": 0, "gid": 0, "mode": "0777",
-            },
-            "/usr/local/lib/node_modules/@opencode/cli/package.json": {
-                "type": "file", "uid": 0, "gid": 0, "mode": "0644",
-                "version": acceptance.OPENCODE_VERSION_POLICY.SUPPORTED_VERSION,
-            },
-            "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe": {
-                "type": "file", "uid": 0, "gid": 0, "mode": "0755", "sha256": "1" * 64,
-            },
-        })
-        parent_status = {"status": "RUNNING", "run_id": "a" * 32,
-                         "supervisor_pid": 1234,
-                         "disk": {"path": "/private/disk.qcow2", "device": 1, "inode": 2}}
-        completed = [
-            subprocess.CompletedProcess([], 0, json.dumps(parent_status).encode(), b""),
-            subprocess.CompletedProcess([], 0, json.dumps(inventory).encode(), b""),
-            subprocess.CompletedProcess([], 0, json.dumps(parent_status).encode(), b""),
-        ]
-        with mock.patch.object(acceptance.subprocess, "run", side_effect=completed):
-            result = acceptance.inspect_live_parent(ROOT)
-        self.assertTrue(result["m2_contract_compatible"])
-        self.assertEqual(result["parent_identity"]["disk"]["inode"], 2)
-        self.assertIn("sha256", result["observed_guest_inventory"]["/usr/local/libexec/lm-opencode-auth"])
-
-        inventory["/usr/local/libexec/lm-opencode-auth"]["sha256"] = "0" * 64
-        completed[1] = subprocess.CompletedProcess([], 0, json.dumps(inventory).encode(), b"")
-        with mock.patch.object(acceptance.subprocess, "run", side_effect=completed):
-            result = acceptance.inspect_live_parent(ROOT)
-        self.assertFalse(result["m2_contract_compatible"])
-
-        malformed = [
-            subprocess.CompletedProcess([], 0, b"[]", b""),
-        ]
-        with mock.patch.object(acceptance.subprocess, "run", side_effect=malformed):
-            with self.assertRaisesRegex(acceptance.GateError, "invalid evidence shape"):
-                acceptance.inspect_live_parent(ROOT)
-        malformed_inventory = [
-            subprocess.CompletedProcess([], 0, json.dumps(parent_status).encode(), b""),
-            subprocess.CompletedProcess([], 0, b"[]", b""),
-        ]
-        with mock.patch.object(acceptance.subprocess, "run", side_effect=malformed_inventory):
-            with self.assertRaisesRegex(acceptance.GateError, "invalid inventory shape"):
-                acceptance.inspect_live_parent(ROOT)
 
     def test_installer_manifest_and_lab_vm_bootstrap_dependencies_stay_in_sync(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")
@@ -1449,9 +439,11 @@ class OwnerAcceptanceTests(unittest.TestCase):
             set(acceptance.INSTALL_FILES) - {"lab-vm"},
             set(executable_policy.HOST_INSTALLATION_DEPENDENCIES))
         self.assertIn("validate-host-installation", source)
-        self.assertIn("accept)", source)
-        self.assertIn("--parent-accept", source)
-        self.assertIn("--milestone M2", source)
+        self.assertIn("preflight)", source)
+        self.assertIn("smoke)", source)
+        self.assertNotIn("accept)", source)
+        self.assertNotIn("--parent-accept", source)
+        self.assertNotIn("--milestone M2", source)
 
     def test_lab_vm_routes_bootstrap_and_control_update_without_profile_or_sha_selectors(self):
         command = ROOT / "lab"
@@ -1672,6 +664,31 @@ class OwnerAcceptanceTests(unittest.TestCase):
             workspace_dir=None, unsafe_recurse=False, reassign=False,
             sha_explicit=True)
 
+    def test_profile_install_cli_forwards_fixed_workspace_mode(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "install", "--profile-name", "ci-profile",
+                "--sha", "a" * 40, "--repo", str(ROOT),
+                "--profile-workspace-mode", "guest-local"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "install", "ci-profile", repository=ROOT, sha="a" * 40, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            workspace_mode="guest-local")
+
+    def test_profile_install_owner_request_records_guest_local_mode(self):
+        sha = "c" * 40
+        with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=None),
+              mock.patch.object(acceptance, "install_candidate", return_value=ROOT / "runtime"),
+              mock.patch.object(acceptance.subprocess, "run", return_value=(
+                  subprocess.CompletedProcess([], 0, b"", b""))) as run):
+            self.assertEqual(acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha=sha,
+                workspace_mode="guest-local"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["workspace_mode"], "guest-local")
+        self.assertEqual(request["operation"], "install")
+
     def test_profile_mcp_cli_requires_explicit_enablement_and_store(self):
         store = "/workspace/acceptance-tickets"
         with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
@@ -1873,6 +890,35 @@ class OwnerAcceptanceTests(unittest.TestCase):
         request = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(request, {
             "schema_version": 1, "operation": "remove", "name": "ci-profile"})
+
+    def test_profile_cleanup_identity_is_attached_only_to_down_or_remove_request(self):
+        identity = {
+            "generation": "12345678-1234-4234-9234-123456789abc",
+            "runtime_sha": "a" * 40,
+            "disk": {"device": 1, "inode": 2},
+            "units": {
+                role: {
+                    "name": f"little-mester-vm-profile-0123456789ab-{role}.service",
+                    "identity": {
+                        "device": 1, "inode": index + 2, "sha256": "b" * 64,
+                    },
+                }
+                for index, role in enumerate(("vm", "proxy", "workspace", "metrics"))
+            },
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+        with (mock.patch.dict(os.environ, {"LM_CI_PROFILE_CLEANUP_IDENTITY": encoded}),
+              mock.patch.object(
+                  acceptance.subprocess, "run",
+                  return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run):
+            self.assertEqual(acceptance.owner_profile("down", "ci-profile"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["expected_profile_identity"], identity)
+        self.assertEqual(request["operation"], "down")
+
+        with (mock.patch.dict(os.environ, {"LM_CI_PROFILE_CLEANUP_IDENTITY": encoded}),
+              self.assertRaisesRegex(acceptance.GateError, "supported only")):
+            acceptance.owner_profile("status", "ci-profile")
 
     def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -2100,250 +1146,22 @@ class OwnerAcceptanceTests(unittest.TestCase):
         debug = acceptance.parser().parse_args(["--run", "--sha", "a" * 40, "--debug"])
         self.assertTrue(debug.debug)
         self.assertFalse(any(getattr(parsed, name) for name in (
-            "preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept"
+            "preflight", "install", "storage_proof", "run", "verify_cleanup", "all"
         )))
 
-    def test_parent_acceptance_has_simulated_complete_positive_pass_path(self):
-        with tempfile.TemporaryDirectory(prefix="owner-m2-positive-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            operations = []
-            old = {"status": "RUNNING", "run_id": "a" * 32, "parent_id": "default",
-                   "supervisor_pid": 101, "qemu_pid": 202,
-                   "retired_bundle": "retired-" + "c" * 32,
-                   "retired_disk_identity": {"device": 1, "inode": 11},
-                    "disk": {"path": "disk.qcow2", "device": 1, "inode": 22, "format": "qcow2", "provisioned": True,
-                            "virtual_capacity_gib": 64, "file_bytes": 4096,
-                            "host_allocated_bytes": 4096}}
-            after = {**old, "run_id": "b" * 32}
-            status_results = iter((old, old, old, old, old,
-                                   {**old, "status": "STOPPED"}, after, after))
-            protections = {name: True for name in (
-                "project_config_ignored", "protected_update_disabled", "runtime_config_update_disabled",
-                "protected_share_disabled", "runtime_config_sharing_disabled",
-                "update_share_positive_control_accepted",
-                "hostile_fixture_is_expected_negative_control",
-                "share_command_absent_from_pinned_runtime", "runtime_opencode_version_supported",
-                "hostile_plugin_not_executed", "managed_service_process_unique",
-                "runtime_project_config_disabled", "runtime_config_path_protected",
-                "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
-                "runtime_sharing_disabled", "runtime_telemetry_optout", "runtime_error_reporting_off",
-                "runtime_otel_sdk_disabled", "runtime_otel_exporters_disabled",
-                "runtime_otlp_exporter_absent", "hostile_fixture_cleaned_after_probe")}
-            protections["hostile_fixture_cleaned_after_probe"] = False
-            post_protections = {**protections,
-                                "hostile_fixture_is_expected_negative_control": False,
-                                "hostile_fixture_cleaned_after_probe": True}
-            protection_checks = iter((protections, post_protections))
+    def test_parent_owner_acceptance_cli_route_is_retired(self):
+        parser = acceptance.parser()
+        self.assertNotIn("--parent-accept", parser.format_help())
+        self.assertNotIn("--system-vm", parser.format_help())
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                parser.parse_args(["--parent-accept", "--sha", "a" * 40])
+        self.assertEqual(error.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                parser.parse_args(["--system-vm", "verify", "--sha", "a" * 40])
+        self.assertEqual(error.exception.code, 2)
 
-            def parent_json(_root, *args, **_kwargs):
-                operations.append(("json", args[0]))
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                if args[0] == "status":
-                    return None, next(status_results)
-                if args[0] == "network-check":
-                    return None, {"public_proxy": "PASS", "private_proxy": "BLOCKED", "direct_public": "BLOCKED"}
-                if args[0] == "models-check":
-                    return None, {"status": "OK", "model_list_command_succeeded": True,
-                                  "selected_openai_model_listed": True, "empty_user_data_before_probe": True}
-                if args[0] == "telemetry-check":
-                    return None, {"status": "PASS", "both_runtime_invocations_succeeded": True,
-                                  "positive_control_exported_to_loopback": True,
-                                  "no_exporter_configured_control_exported_nothing": True}
-                if args[0] == "auth-check":
-                    return None, {"openai_credential_present": True}
-                if args[0] == "protection-check":
-                    return None, next(protection_checks)
-                if args[0] in ("recover", "reconcile"):
-                    return None, {"action": "none", "status": "STOPPED"}
-                if args[0] == "inspect":
-                    return None, {"service_loopback": True, "session_count": 1}
-                self.fail(f"unexpected parent JSON operation: {args}")
-
-            def parent_command(_root, *args, **_kwargs):
-                operations.append(("command", args[0]))
-                if args == ("status", "--json"):
-                    return subprocess.CompletedProcess([], 0, json.dumps(next(status_results)).encode(), b"")
-                blocked = args[:2] == ("recover", "--dry-run")
-                return subprocess.CompletedProcess(
-                    [], 2 if blocked else 0, b"",
-                    b"REFUSED: live supervisor or lifecycle operation owns the parent lock" if blocked else b"")
-
-            def wait_tui(_root, predicate, timeout=8.0):
-                states = ({"service_loopback": True, "session_count": 1, "target_count": 1},)
-                return next(state for state in states if predicate(state))
-
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "inspect_live_parent", {"return_value": {
-                        "m2_contract_compatible": True,
-                        "guest_opencode_version":
-                            acceptance.OPENCODE_VERSION_POLICY.EXPECTED_EXECUTABLE_OUTPUT,
-                        "guest_assets": {"protected": "verified"}}}),
-                    (acceptance, "_parent_json", {"side_effect": parent_json}),
-                    (acceptance, "_parent_ok", {"side_effect": lambda _root, *args, **_kwargs: (
-                        operations.append(("command", args[0])) or subprocess.CompletedProcess([], 0))}),
-                    (acceptance, "_parent_command", {"side_effect": parent_command}),
-                    (acceptance, "_replacement_provision_origin", {"return_value": {
-                        "attempt_id": "20261116T220000Z-" + "4" * 32,
-                        "factory_reset_attempt_id": "20261116T220000Z-" + "4" * 32,
-                        "disk_identity": {"device": 1, "inode": 22}}}),
-                    (acceptance, "_wait_tui", {"side_effect": wait_tui}),
-                    (acceptance, "_probe_history", {"side_effect": (
-                        {"first_response_persisted": True, "session_id_sha256": "d" * 64},
-                        {"first_response_persisted": True, "second_response_persisted": True,
-                         "same_session": True, "conversation_ordered": True,
-                         "session_id_sha256": "d" * 64})}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                stack.enter_context(mock.patch("builtins.input", side_effect=(
-                    "YES", "xterm test profile", "CLIPBOARD_UNCHANGED",
-                    f"STOP-AND-RESTART parent=default run={'a' * 32} disk=1:22")))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(result, 0, output.getvalue() + json.dumps(report, indent=2))
-            self.assertEqual(report["status"], "PASS")
-            self.assertTrue(all(value == "PASS" for value in report["gates"].values()))
-            self.assertEqual(report["evidence"]["m1_revalidation"]["result"], "PASS")
-            self.assertFalse(report["evidence"]["m1_revalidation"][
-                "destructive_stale_boot_recovery_repeated"])
-            self.assertIn("M2_OWNER_ACCEPTANCE_PASS", output.getvalue())
-            names = [name for _kind, name in operations]
-            self.assertGreater(names.index("term-check"), names.index("up"))
-            serialized = json.dumps(report)
-            self.assertNotIn("LM-CLIPBOARD-CANARY", serialized)
-            self.assertNotIn("OAuth", serialized)
-
-    def test_parent_acceptance_blocks_ambiguous_identity_without_lifecycle_actions(self):
-        report_dir = pathlib.Path(tempfile.mkdtemp(prefix="owner-m2-ambiguous-"))
-        try:
-            status_reads = 0
-            def parent_json(_root, *args, **_kwargs):
-                nonlocal status_reads
-                if args[0] == "term-check":
-                    return None, {"status": "PASS", "terminfo_entry": True,
-                                  "clear_capability": True, "clear_command": True}
-                self.assertEqual(args, ("status", "--json"))
-                status_reads += 1
-                return None, {"status": "NOT_CREATED"}
-
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "_parent_json", {"side_effect": parent_json}),
-                    (acceptance, "_parent_command", {"return_value": subprocess.CompletedProcess(
-                        [], 2, b'{"status":"AMBIGUOUS"}', b"")}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                approval = stack.enter_context(mock.patch.object(acceptance, "_owner_approval",
-                    side_effect=acceptance.GateError("BLOCKED", "fresh provisioning not approved in test")))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            self.assertEqual(result, 3)
-            parent_ok.assert_called_once()
-            self.assertEqual(parent_ok.call_args.args[1], "factory-reset")
-            self.assertIn("factory-reset", approval.call_args.args[0])
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "BLOCKED")
-            self.assertIn("M2_OWNER_ACCEPTANCE_FAIL", output.getvalue())
-        finally:
-            import shutil
-            shutil.rmtree(report_dir)
-
-    def test_parent_acceptance_cancellation_is_reported_and_does_not_provision(self):
-        with tempfile.TemporaryDirectory(prefix="owner-m2-cancel-") as temporary:
-            report_dir = pathlib.Path(temporary)
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdin", TTYBuffer()))
-                output = TTYBuffer()
-                stack.enter_context(mock.patch.object(acceptance.sys, "stdout", output))
-                stack.enter_context(mock.patch.dict(os.environ, {"LM_VM_TERM_VALIDATED": "1", "TERM": "xterm-256color"}))
-                for target, name, kwargs in (
-                    (acceptance, "new_report_dir", {"return_value": report_dir}),
-                    (acceptance, "candidate_commit", {}),
-                    (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
-                    (acceptance, "installed_preflight", {}),
-                    (acceptance, "_parent_json", {"side_effect": lambda _root, *args, **_kwargs: (
-                        (None, {"status": "PASS", "terminfo_entry": True,
-                                "clear_capability": True, "clear_command": True})
-                         if args[0] == "term-check" else
-                        (None, {"status": "RETIRED", "retired_bundle": "retired-" + "c" * 32,
-                                "retired_disk_identity": {"device": 1, "inode": 2}}))}),
-                    (acceptance, "_parent_command", {"return_value": subprocess.CompletedProcess(
-                        [], 0, b'{"status":"RETIRED"}', b"")}),
-                ):
-                    stack.enter_context(mock.patch.object(target, name, **kwargs))
-                approve = stack.enter_context(mock.patch.object(acceptance, "_owner_approval",
-                    side_effect=acceptance.GateError("BLOCKED", "owner approval cancelled")))
-                parent_ok = stack.enter_context(mock.patch.object(acceptance, "_parent_ok"))
-                result = acceptance.main([
-                    "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-                    "--repo", str(ROOT), "--model", "openai/gpt-test",
-                ])
-            self.assertEqual(result, 3)
-            approve.assert_called_once()
-            parent_ok.assert_not_called()
-            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "BLOCKED")
-            self.assertEqual(report["gates"]["fresh_provision"], "BLOCKED")
-            self.assertIn("M2_OWNER_ACCEPTANCE_FAIL", output.getvalue())
-
-    def test_native_service_state_requires_guest_loopback(self):
-        state = {"status": "OK", "service_loopback": True, "session_count": 1,
-                 "target_count": 1}
-        with mock.patch.object(acceptance, "_parent_json", return_value=(None, state)):
-            self.assertEqual(acceptance._tui_state(ROOT), state)
-        state["service_loopback"] = False
-        with mock.patch.object(acceptance, "_parent_json", return_value=(None, state)):
-            with self.assertRaisesRegex(acceptance.GateError, "not guest-loopback"):
-                acceptance._tui_state(ROOT)
-
-    def test_parent_acceptance_requires_explicit_source_repository(self):
-        with self.assertRaises(SystemExit):
-            acceptance.main([
-                "--parent-accept", "--milestone", "M2", "--sha", "a" * 40,
-            ])
-
-    def test_changed_parent_asset_detection_is_full_sha_pinned_and_path_scoped(self):
-        sha = "b" * 40
-        expected = subprocess.CompletedProcess([], 0, b"lib/vm/guest-user-dirs.py\n", b"")
-        with mock.patch.object(acceptance, "git", return_value=expected) as git:
-            self.assertEqual(
-                acceptance.changed_parent_guest_assets(ROOT, sha),
-                ["lib/vm/guest-user-dirs.py"],
-            )
-        self.assertEqual(git.call_args.args[1:], (
-            "diff", "--name-only", acceptance.M1_ACCEPTED_SHA, sha,
-            "--", *acceptance.PARENT_GUEST_ASSETS,
-        ))
-
-        with (
-            mock.patch.object(acceptance, "git", return_value=subprocess.CompletedProcess([], 0, b"lab-vm\n", b"")),
-            self.assertRaises(acceptance.GateError),
-        ):
-            acceptance.changed_parent_guest_assets(ROOT, sha)
 
     def test_candidate_requires_exact_commit_and_matching_runner_bytes(self):
         with mock.patch.object(acceptance, "git") as git:
@@ -2555,6 +1373,61 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertIn("observed[type=drwxr-xr-x uid=0 gid=0 mode=0755 nlink=2]", diagnostic)
         self.assertIn("expected[absent from exact directory inventory]", diagnostic)
         self.assertNotIn("untracked.cpython-314.pyc", diagnostic)
+
+    def test_install_verifier_accepts_exact_historical_api_two_directories(self):
+        sha = "02506acc74152336e723f3261a684649e95bdce7"
+        files = acceptance.candidate_runtime_commit(ROOT, sha)
+        archive_bytes = acceptance.runtime_archive_from_git(ROOT, sha)
+        payloads = {}
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+            for relative in files:
+                payloads[relative] = archive.extractfile(relative).read()
+
+        with tempfile.TemporaryDirectory(prefix="install-api2-inventory-") as temporary:
+            root = pathlib.Path(temporary) / sha
+            root.mkdir(mode=0o755)
+            for relative, mode in files.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                path.write_bytes(payloads[relative])
+                path.chmod(mode)
+            for directory in sorted(
+                    {root, *(root / parent for relative in files
+                             for parent in pathlib.PurePosixPath(relative).parents
+                             if str(parent) != ".")},
+                    key=lambda item: len(item.parts), reverse=True):
+                directory.chmod(0o755)
+            rows = [
+                {"path": relative,
+                 "git_mode": "100755" if files[relative] == 0o755 else "100644",
+                 "sha256": hashlib.sha256(payloads[relative]).hexdigest()}
+                for relative in sorted(files)
+            ]
+            manifest = {
+                "schema_version": 1, "commit_sha": sha, "profile_runtime_api": 2,
+                "control_helper_api_min": 3, "control_helper_api_max": 3,
+                "files": rows,
+            }
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="ascii")
+            manifest_path.chmod(0o444)
+            real_lstat = os.lstat
+
+            def root_owned_lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                path = pathlib.Path(path)
+                if path == root or root in path.parents:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink)
+                return info
+
+            with (mock.patch.object(acceptance, "install_path", return_value=root),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance.os, "lstat", side_effect=root_owned_lstat)):
+                self.assertEqual(
+                    acceptance.verify_install(ROOT, sha, files=files), root)
 
     def test_runtime_archive_is_exact_for_an_available_non_head_commit(self):
         # Keep this regression independent of the checkout's own history (and

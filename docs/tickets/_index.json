@@ -438,7 +438,13 @@
       "file_path": "ticket-074.json",
       "status": "active",
       "area": "vm-consolidation"
+    },
+    {
+      "number": 75,
+      "file_path": "ticket-075.json",
+      "status": "active",
+      "area": "vm-consolidation"
     }
   ],
-  "updated_at": "2026-12-30T19:45:12.700Z"
+  "updated_at": "2027-01-02T00:05:59.991Z"
 }

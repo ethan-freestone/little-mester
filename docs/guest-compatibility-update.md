@@ -2,11 +2,17 @@
 
 ## Status
 
-This is the reviewed implementation contract for the compatibility/update
-work. The command shapes below are implemented in the working tree but are not
-owner-supported until implementation review on the exact commit and hosted
-production-systemd acceptance are complete. This document does not authorize an
-owner operation. Do not use either existing owner VM for development or tests.
+> **Historical / superseded — not an actionable runbook.** The fixed-system
+> lifecycle and hosted fixed-singleton acceptance described here have been
+> retired. Named profiles are the current public lifecycle. The command shapes
+> below must not be used to inspect or operate an existing owner VM or service;
+> this document authorizes no deployment, migration, or owner-state change.
+
+This proposal is retained as technical history only. The command shapes below
+were implemented for the fixed-system route, but that route is no longer exposed
+and its hosted acceptance job is retired. Exact-SHA review or a future hosted
+run does not make these historical owner procedures actionable. Existing
+installed artifacts and owner state remain outside this document's scope.
 
 The source comparison is between base
 `497a70ca131cc622f661c52d08f10baf6ec0e4d2` and candidate

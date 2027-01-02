@@ -112,6 +112,27 @@ class ProfileMappingTests(unittest.TestCase):
         self.assertEqual((instance.ssh_port, instance.proxy_port, instance.metrics_port),
                          (22223, 22224, 22225))
 
+    def test_guest_local_workspace_is_explicit_and_null_remains_unassigned(self):
+        mapping = ready_mapping()
+        self.assertIsNone(mapping["workspace"])
+        unassigned = core.instance_from_mapping(mapping)
+        self.assertEqual(unassigned.workspace_mode, "host-assigned")
+        self.assertIsNone(unassigned.workspace_path)
+
+        local = copy.deepcopy(mapping)
+        local["workspace"] = {"kind": "guest-local"}
+        instance = core.instance_from_mapping(local)
+        self.assertEqual(instance.workspace_mode, "guest-local")
+        self.assertIsNone(instance.workspace_path)
+        self.assertEqual(core.validate_mapping(local)["workspace"], {"kind": "guest-local"})
+
+        for value in ({"kind": "host-assigned"}, {"kind": "guest-local", "path": "/tmp"},
+                      {"kind": "guest-local", "extra": True}):
+            malformed = copy.deepcopy(mapping)
+            malformed["workspace"] = value
+            with self.subTest(value=value), self.assertRaises(core.Refused):
+                core.instance_from_mapping(malformed)
+
     def test_protected_mapping_schema_is_generated_from_the_authoritative_parser(self):
         schema_path = ROOT / "docs/vm-profile-mapping-v2.schema.json"
         self.assertTrue(schema_path.is_file())
@@ -343,6 +364,39 @@ class ProfileMappingTests(unittest.TestCase):
         unprovisioned["transaction"]["generation"] = None
         unprovisioned["transaction"]["source_state"] = "unprovisioned"
         self.assertEqual(core.validate_mapping(unprovisioned)["state"], "removing")
+
+    def test_guest_local_remove_journals_do_not_claim_a_host_dropin(self):
+        mapping = ready_mapping()
+        mapping["workspace"] = {"kind": "guest-local"}
+        mapping["state"] = "removing"
+        mapping["transaction"] = {
+            "schema_version": 2, "operation": "remove",
+            "transaction_id": str(uuid.uuid4()), "phase": "unit-removing-vm",
+            "generation": mapping["provisioning"]["generation"],
+            "source_state": "ready",
+            "unit_files": {
+                **{role: {"device": 1, "inode": 400 + index, "sha256": "f" * 64}
+                   for index, role in enumerate(("vm", "proxy", "workspace", "metrics"))},
+                "workspace_dropin": None,
+            },
+        }
+        self.assertEqual(core.validate_mapping(mapping)["state"], "removing")
+
+        empty_install = copy.deepcopy(mapping)
+        empty_install["provisioning"] = None
+        empty_install["transaction"].update(
+            phase="remove-preflight", generation=None, source_state="empty-install",
+            unit_files={
+                "vm": None, "proxy": None, "workspace": None, "metrics": None,
+                "workspace_dropin": None,
+            })
+        self.assertEqual(core.validate_mapping(empty_install)["state"], "removing")
+
+        assigned_without_dropin = copy.deepcopy(mapping)
+        assigned_without_dropin["workspace"] = {
+            "path": "/home/owner/work", "device": 1, "inode": 2, "mount_id": 3}
+        with self.assertRaisesRegex(core.Refused, "drop-in identity"):
+            core.validate_mapping(assigned_without_dropin)
 
     def test_workspace_must_be_a_canonical_absolute_path(self):
         for path in ("//tmp/work", "/tmp/../etc", "/tmp/./work", "/tmp/work/"):

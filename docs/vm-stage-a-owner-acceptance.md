@@ -1,6 +1,16 @@
 # Stage A parent VM owner acceptance
 
-## Current status
+> **Historical / superseded — not an operational runbook.** This document describes
+> the retired fixed-singleton `lab vm system` route and its one-VM acceptance plan.
+> Current public lifecycle commands use named profiles; this plan does not authorize
+> service operation, owner-state migration, or changes to installed artifacts.
+
+## Historical status at the time of this runbook
+
+The baseline and unresolved items below record the proposal state at that time.
+They are not a current lifecycle route, current support statement, or current
+qualification claim; named profiles are now canonical and this fixed route is
+retired.
 
 - **Scope:** make the fixed systemd-managed v3 parent usable for normal work on one
   explicitly selected host directory. This is not child-VM/self-testing work.
@@ -33,7 +43,7 @@
 | Metrics | The v3 guest loads a protected display plugin and reads the bounded host snapshot from a loopback-only sidecar over a fixed QEMU guest-forward; the legacy parent keeps its old plugin set. | Real GPU/sensor values and the pinned guest plugin behavior still need hosted-KVM/owner acceptance. |
 | Exit dialog | The plugin declares Esc/N cancellation and Y/Q confirmation in modal mode; pinned-binary CI now drives Esc, N, and Y in a real PTY. | The test has not run locally because pinned OpenCode 2.2.5 is not installed here. |
 | Version | Provisioning and readiness intentionally require `opencode v2.2.5`. | Whether a later pinned version is necessary; no version change is assumed. |
-| Install/update | Fresh install remains explicit and refuses existing state. The compatibility-gated code-only update snapshots protected host assets, serializes start/update, preserves disk, seed, keys, assignment and guest user data, never starts the VM, and has a matching rollback path. A separately authorized start performs the fixed compatibility gate before normal use. | These implementation paths still need exact-commit review and hosted production-systemd acceptance; neither owner VM has been inspected or operated. Guest mutation remains out of scope. |
+| Install/update | At that time, fresh install was explicit and refused existing state; the compatibility-gated code-only update was designed to preserve disk, seed, keys, assignment and guest data without starting the VM. | At that time, exact-commit review and hosted production-systemd acceptance remained outstanding. Those historical procedures are superseded and do not authorize owner state or service operations. |
 
 ## Workspace architecture decision
 

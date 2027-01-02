@@ -1,11 +1,20 @@
-# Fixed systemd VM slice
+# Historical fixed systemd VM slice (retired)
+
+> **Retired owner-facing lifecycle.** The `./lab vm system ...`,
+> `lab-vm system ...`, and `tools/vm-owner-acceptance --system-vm ...` routes
+> are no longer exposed. This document is retained as technical background for
+> shared profile primitives and untouched installed artifacts—not as an owner
+> operation runbook. The fixed installer/updater, fixed lifecycle acceptance,
+> and standalone namespace-diagnostic lane described below have been retired.
+> Do not use this document to inspect, start, stop, update, or migrate an
+> existing owner VM or installed service.
 
 This is a separate, fresh-disk VM from the older owner-managed parent and from
 the transient smoke runs. It uses only `/var/lib/little-mester-vm/disk.qcow2`
 and `seed.iso`; it never adopts an existing VM disk. The system unit's
 `ExecStart` is the fixed QEMU binary itself, with a direct, explicitly locked
-qcow2 block node, so QEMU is the unit's MainPID. The existing parent launcher
-remains available as an owner-facing compatibility path.
+qcow2 block node, so QEMU is the unit's MainPID. The public parent and fixed
+singleton dispatches have been retired; shared implementation modules remain.
 
 Smoke and system guests use the shared `lib/vm/guest-bootstrap.py` foundation
 for the pinned proxy configuration, rootless Docker, user-directory checks,
@@ -15,7 +24,7 @@ exported read/write at guest `/workspace` by an owner-scoped `virtiofsd`
 service. Hosted KVM CI and
 smoke also obtain their QEMU machine, block, and network arguments from the
 same protected `parent-qemu.py` builder; CI retains its separate disposable
-lifecycle owner.
+QEMU and named-profile fixtures, not a fixed-singleton lifecycle lane.
 
 The v3 guest's protected metrics display uses a read-only host service over a
 mode-0600 Unix socket owned by the VM service identity. QEMU's restricted
@@ -26,33 +35,11 @@ accepts only `GET /metrics` and bounded `GET /history?n=1..60`; it has no write
 routes and is not part of the egress proxy. The legacy parent does not load this
 v3-only plugin or mapping.
 
-After the exact candidate is installed under `/opt/little-mester/v3/<commit>`,
-an owner may explicitly install the fixed account, units, sudoers file, config,
-and fresh disk with:
-
-```sh
-sudo /opt/little-mester/v3/<commit>/tools/vm-system-install
-```
-
-After a fresh install, a protected host-code update path is available while the
-VM, proxy, workspace-share, and metrics services are already stopped:
-
-```sh
-sudo /opt/little-mester/v3/<new-commit>/tools/vm-system-install \
-  --update-code-only --previous-sha <previous-full-commit>
-```
-
-The implementation snapshots the fixed prior protected target inventory,
-interlocks updates and starts, installs fixed start guards, replaces protected
-host assets, reloads systemd without starting anything, and checks that the
-disk, seed, identity keys, assignment, and workspace drop-in identities remain
-unchanged. It never updates guest files or starts the VM. The matching
-code-only rollback command is documented in
-[`guest-compatibility-update.md`](guest-compatibility-update.md). These commands
-are not owner-supported until the exact implementation commit is reviewed and
-hosted production-systemd acceptance is complete. Actual guest compatibility is
-established only during a separately authorized start; unknown/mismatch blocks
-normal routes. If a file or service is unsafe or active, the updater refuses.
+The former fixed installer and code-only updater are retired from current
+source. Frozen historical runtime inventories remain only to verify exact old
+pins; they do not execute those implementations. The current installer and
+update path serve named profiles, while fixed-name collision guards remain in
+profile admission. Installed artifacts, if any, were not inspected or changed.
 
 The protected runtime is installed under `/usr/lib/little-mester-vm`, a path
 available on both Ubuntu and merged-`/usr` distributions such as Arch. The
@@ -69,29 +56,13 @@ installer does not attempt automatic state adoption or repair. If the owner is
 newly added to `lm-vm-control`, a new login is needed for group
 membership to take effect.
 
-The fixed owner interface is:
-
-```sh
-lab-vm system up|down|status|ssh|auth|tui
-```
-
-This is the current **single fixed system VM**, not a named-profile interface.
-It uses shared singleton state and systemd resources; its `down` behavior is
-not a promise of non-destructive persistent-profile shutdown. The separate
-`./lab vm` dispatcher and this fixed `lab-vm system` interface do not yet
-provide independent named profiles or per-profile runtime pins. Do not infer
-profile isolation from their existing workspace reassignment or from multiple
-SHA-addressed source trees.
-
-The legacy `./lab` command also has a thin VM dispatcher. It pins the current
-checkout's full Git commit and forwards operations to the existing owner
-acceptance/runtime path; it does not implement a second VM controller:
-
-```sh
-./lab vm up --dir PATH [--unsafe-recurse] [--reassign]
-./lab vm down|status|ssh|auth|tui|verify|accept
-./lab vm prepare-dependencies production|profile-update|acceptance|system-install
-```
+The fixed singleton is a historical implementation and is not a named-profile
+interface. Its old disk, `/etc` identity, systemd units, and runtime artifacts
+are deliberately not adopted by profiles and have not been altered as part of
+the route retirement. Current owner lifecycle operations belong to
+`./lab vm` named profiles. The separate global
+`./lab vm prepare-dependencies ...` command remains a host-prerequisite
+operation, not a VM lifecycle route.
 
 The existing shared host capability checker currently supports apt on Ubuntu
 and pacman on Arch and CachyOS; its present package map rejects Debian. The
@@ -125,40 +96,18 @@ deployment and VM lifecycle approvals remain separate.
 Hosted CI reads the same apt package definitions for its VM host and local
 acceptance utilities while retaining independent job setup and cleanup.
 
-The SHA-pinned owner-acceptance command offers read-only verification, a
-workspace-unit-only qualification, and full VM lifecycle acceptance:
+The previous fixed owner-acceptance commands, public dispatch, hosted
+fixed-singleton KVM qualification, and standalone namespace-diagnostic lane
+are retired. Exact historical runtime inventories remain verifiable, and
+named-profile qualification is the only current persistent-VM lifecycle lane.
+A named profile must be managed only through the canonical `./lab vm` profile
+lifecycle; exact-candidate hosted KVM qualification is still required.
 
-```sh
-tools/vm-owner-acceptance --system-vm verify --sha <commit> --repo <source-repository>
-tools/vm-owner-acceptance --system-vm workspace-accept --approve-system-vm-lifecycle \
-  --sha <commit> --repo <source-repository>
-tools/vm-owner-acceptance --system-vm accept --sha <commit> --repo <source-repository>
-```
+### Historical fixed-unit verification diagnostics (retired)
 
-`verify` never changes lifecycle state. `accept` requires the exact interactive
-confirmation or `--approve-system-vm-lifecycle`, checks the deployed candidate,
-network restrictions, OpenCode TUI, and same-disk persistence across restart,
-then leaves the VM running. `workspace-accept` requires the same explicit
-approval, verifies the protected workspace assignment and production unit, and
-starts/stops only the workspace unit when the fixed VM services are all stopped.
-It verifies the live confined daemon and socket without consuming the
-single-client listener, then proves the workspace service is inactive and the VM,
-proxy, and metrics services remain unchanged. Mixed lifecycle states are
-preserved and refused; when all services were already running, it verifies them
-without restarting anything. This focused operation never starts the VM or guest.
-Hosted CI invokes the full `accept` command, then runs CI-only forced-stop fault
-injection and disposable cleanup. Neither this
-command nor the fixed owner interface accepts a unit, disk path, QEMU option,
-arbitrary systemd property, or remote command. `up` waits for cloud-init, SSH,
-and the protected session-contract readiness checks, mounts the assigned
-workspace at `/workspace`, and proves host↔guest read/write access. `status`
-prints the assigned canonical directory. The first `up` must provide `--dir`;
-later starts reuse the protected assignment. Repository self-development
-requires `--unsafe-recurse`, and changing an assignment requires `--reassign`
-while the fixed VM is stopped. `auth` uses the existing bounded browser
-callback bridge.
-
-### Deployed unit verification diagnostics
+The implementation described in this subsection is not present in the current
+source tree and is not a supported acceptance path. It is retained only as
+historical context for previously installed artifacts.
 
 The fixed candidate verifier compares allowlisted effective properties for the
 QEMU, proxy, workspace, and metrics services in addition to verifying the
@@ -263,11 +212,10 @@ operations do not require it. The supported apt mapping installs
 package dependencies provide the appliance runtime, including supermin where
 required). If the binding is missing when an update reaches the fixed helper,
 the refusal names the preparation command and both package mappings.
-Interrupted fixed-name staging files are recoverable only when they are
-root-owned, regular, single-link files containing a prefix of the exact target
-launcher; links or unrelated contents are refused. The fixed singleton's
-code-only updater remains host-only and does not use this profile guest-asset
-path.
+Interrupted fixed-name staging files in the retired updater were recoverable
+only when they were root-owned, regular, single-link files containing a prefix
+of the exact target launcher; links or unrelated contents were refused. That
+updater is not part of the current named-profile guest-asset path.
 
 The proxy is a separate `lm-vm-proxy` service. Its bounded TCP readiness probe
 must pass before QEMU starts; losing the proxy stops the VM unit. QEMU shutdown
@@ -289,17 +237,15 @@ remains isolated. The current source implementation and local qualification do
 not substitute for hosted KVM/production-systemd qualification or owner
 acceptance, which remain separate evidence.
 
-Owner design decision (2026-11-24): named profiles must remain usable alongside
-the original `feat/vm-approach` development VM. That VM is distinct from this
-fixed system singleton and is not gated, recapped, or redesigned by the profile
-integration. Only the transitional fixed singleton and named profile VMs are
-mutually exclusive. The common signed control artifact may add minimal
-`/etc/systemd` start-guard drop-ins to the fixed singleton's component units;
-native package managers are reserved for system dependencies. The guards must
-not replace the base units, protected runtime, disk, credentials, or affect the
-original development VM. Profile start admission checks actual host `MemAvailable`,
-active profiles' unused cgroup headroom, requested profile caps, and a host
-reserve.
-The singleton gate/drop-ins are temporary and their authorized retirement/removal
-belongs in the later comprehensive cleanup roadmap (#57), after its required
-gates and explicit owner authorization.
+Historical owner design decision (2026-11-24; superseded for persistent-VM
+lifecycle by ticket #75): named profiles were to remain usable alongside the
+original `feat/vm-approach` development VM, while the then-transitional fixed
+singleton and named profiles were mutually exclusive. The source-level
+fixed-name guards remain only to prevent profile admission collisions; they do
+not restore a supported singleton lifecycle or qualification lane. This
+convergence did not inspect or change any installed base unit, runtime, disk,
+credential, or drop-in. Any later inspection or removal of installed artifacts
+requires separate authorization. Native package managers remain reserved for
+system dependencies. Current profile admission still checks actual host
+`MemAvailable`, active profiles' unused cgroup headroom, requested profile caps,
+and a host reserve.
