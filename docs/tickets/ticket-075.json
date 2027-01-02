@@ -8,43 +8,43 @@
   "title": "Consolidation child 3 — shared architecture and lifecycle convergence",
   "objective": "Converge all supported persistent-VM lifecycle implementation, installer and qualification authority on named profiles by removing superseded parent and fixed-singleton lifecycle paths and moving only genuinely required capabilities into the existing profile engine. Preserve exact historical runtime verification without granting old payloads lifecycle authority. Do not inspect or change valuable existing owner state or installed services; any owner migration or installed-service change remains separately authorized. Deterministic first-boot readiness remains a Child 5 gate.",
   "created_at": "2026-12-30T20:30:11.130Z",
-  "updated_at": "2027-01-01T19:36:13.144Z",
+  "updated_at": "2027-01-02T00:03:39.457Z",
   "acceptance_criteria": [
     {
       "id": "A1",
       "text": "Record the owner-approved named-profile-only lifecycle architecture, Sol review, retained shared primitives, historical-runtime boundary, and separate owner-state disposition.",
       "status": "in-progress",
-      "evidence": "The exact-base Sol review at 88afc00962920ebbaae17f958679e89d77a7ab6b is historical. The owner-approved direction given 2027-01-01 authorizes source-level lifecycle convergence while preserving owner state and installed services. Updated-architecture review of the exact final candidate remains required."
+      "evidence": "Source-level convergence is the owner-approved scope; installed-service changes and owner-state inspection remain separately authorized. Independent exact-SHA review of 4f5e906463e63ebe892cd30ef176554fc5289349 returned PASS WITH CONCERNS. This is not Sol sign-off; the available review integration has no Sol sign-off endpoint, and the historical exact-base Sol review is not a current-SHA approval. Existing installed units/runtime state remain unknown and untouched."
     },
     {
       "id": "A2",
       "text": "Trace all production consumers of parent and fixed-singleton lifecycle engines; distinguish shared capabilities from lifecycle authority and identify obsolete installers, runtime entrypoints, tests, docs, and qualification paths.",
       "status": "passing",
-      "evidence": "Completed source-to-consumer map in docs/vm-lifecycle-consolidation.md, including shared QEMU/provision/session/metrics/workspace primitives, retained collision guards, and frozen historical inventories. Parent-only lifecycle modules/public dispatch, fixed-singleton acceptance and checked-in unit/sudoers assets, Instance.singleton/shutdown graph, fixed workspace assignment/default-service entrypoints, and old parent/fixed/namespace CI lanes are retired. Historical owner runbooks and workflow inventories are explicitly marked or catalogued as non-authoritative; existing installations/state were not inspected or changed."
+      "evidence": "docs/vm-lifecycle-consolidation.md records the current caller/authority map and deployed-state boundary. The tracked source physically deletes parent-state, parent-launcher, parent-gate, parent-supervisor, code-update-transaction, parent-readonly-safety-gate, parent-ssh-endpoint-diagnostic, all four fixed-singleton base service units, and fixed-singleton sudoers; retired parent/fixed qualification suites and hosted lanes are removed. Current lab-vm/./lab vm and vm-owner-acceptance expose no parent or fixed-singleton route. Shared QEMU, provisioning, session, metrics, workspace policy, collision guards, and a scratch-only owner-approved QEMU/qemu-img compatibility probe are retained. Old installed services are not inspected or changed."
     },
     {
       "id": "A3",
       "text": "Move only required behavior into the existing named-profile engine; remove superseded parent/fixed lifecycle implementations, installer paths, runtime entrypoints, and obsolete qualification infrastructure. Retain exact historical inventory verification without executing historical code as lifecycle authority.",
       "status": "passing",
-      "evidence": "Current profile runtime/API is 4 and the generated mapping schema is synchronized. New inventories omit retired lifecycle assets; frozen API-3 and API-2 inventories remain exact and are verified as data without deriving them from active payloads. The refreshed profile-control suite passes 398 tests with 6 skipped, the current installer/runtime smoke suite passes 7/7, and all other suites outside the three recorded local-environment/fixture failures pass."
+      "evidence": "Current runtime/API is 4; frozen API-3 and API-2 exact inventories remain separately verifiable. The fixed helper returns allowlisted profile QEMU/metrics/readiness/SSH and base/overlay provisioner capabilities from the selected SHA. Review found the raw historical provisioner also remains in sys.modules and is retrieved by system-vm.py; the reviewed normal profile-QEMU call path uses it only for overlay/base/digest validation and does not call create_initial_disk or old singleton/parent lifecycle entrypoints. This is a LOW bounded concern, not a hard sandbox against future changes to pinned runtime code. Focused profile-control passes 401 tests with 6 skipped; profile install/runtime smoke passes 7/7."
     },
     {
       "id": "A4",
       "text": "Keep deterministic first-boot network readiness as a separate Child 5 pre-Phase-1-merge gate; preserve strict cloud-init, pinned SSH, proxy, restricted-egress, and effective-unit evidence.",
       "status": "in-progress",
-      "evidence": "No first-boot fix is claimed. Existing deferred behavior and later-boot typed D-Bus evidence remain. Hosted guest qualification and supported net-benefit measurement remain pending under Child 5."
+      "evidence": "No first-boot fix is claimed. Existing defer:true behavior and later-boot typed D-Bus evidence remain; hosted guest qualification and supported net-benefit measurement remain pending under Child 5. Strict cloud-init, pinned SSH, proxy/restricted-egress, and effective-unit checks remain wired."
     },
     {
       "id": "A5",
       "text": "Retain meaningful named-profile security and lifecycle regressions, remove tests that only qualify retired engines, validate the exact candidate locally and in applicable hosted qualification, report source/test/docs/config deltas, and obtain Sol review of the updated architecture and exact final SHA.",
       "status": "in-progress",
-      "evidence": "The latest scripts/validate python-tests run attempted every Python suite. Three suites remain locally blocked: ci-kvm-profile-diagnostics has one OpenSSH-fixture failure because local sshd is unavailable; vm-systemd has two tests blocked by unavailable local sshd and one blocked by unavailable sshd plus non-interactive sudo; vm-guest-user-dirs has the unchanged mode assertion (expected 0640, observed 0600). All other Python suites pass, including profile-control 398 tests/6 skipped and vm-profile-install-smoke 7/7. The installer smoke assertions now cover the named-profile runtime inventory and fixed profile-control bundle rather than retired singleton installer inventories. New regressions cover API-3 guest-local load/update and metrics-plugin preservation, signed helper declarations supporting API 3 alongside APIs 2/4, and rejection of unknown APIs. Changed-Python syntax and git diff --check pass. scripts/validate python-validation previously could not start because /usr/bin/python3 lacks pip. Full Bats, local QEMU, hosted exact-candidate KVM qualification, and updated-architecture Sol review remain pending."
+      "evidence": "Against Child 3 base 5df9d4ef8a593fecd0bb1861eb99eff7282ad83e, the cumulative candidate is 68 files: production 21 (+355/-11,617), tests 30 (+3,359/-18,316), docs 8 (+220/-159), workflow/config 6 (+2/-183), ticket ledger 3 (+83/-20), total +4,019/-30,295. Independent review of exact source commit 4f5e906463e63ebe892cd30ef176554fc5289349 returned PASS WITH CONCERNS (one LOW bounded historical-provisioner visibility concern; no source convergence blocker). Reviewer fresh checks: runtime inventory 22/22, provisioner context 7 passed/5 skipped, lifecycle callsites 6/6, install smoke 7/7; same-HEAD checks also included profile-control 401 passed/6 skipped, CI profile-control 39/39, and git diff --check. Full scripts/validate python-tests still has only three fixture/environment suite failures: ci-kvm-profile-diagnostics (local sshd unavailable), vm-systemd (sshd unavailable; one test also needs non-interactive sudo), vm-guest-user-dirs (expected 0640, observed 0600). Python static validation cannot start because /usr/bin/python3 lacks pip; Bats is unavailable. Local QEMU and hosted exact-candidate KVM were not run. scripts/check-docs-consistency.py reports 8 existing README.md/docs/DECISIONS.md drift/link failures (unchanged against the base); changed lifecycle-doc links resolve, mapping-schema JSON parses, workflow validation passes. Child 5 first-boot qualification remains pending. No Sol sign-off or deployed-state validation is claimed."
     },
     {
       "id": "A6",
       "text": "Preserve valuable existing owner state untouched; do not inspect, migrate, reset, reprovision, stop, uninstall, or switch an existing owner VM, workspace, installed service, runtime tree, or credential without separate authorization.",
       "status": "passing",
-      "evidence": "Only source, tests, and ticket/docs records were changed. No owner data or installed service was inspected or changed; owner-state migration and installed-service operations remain separately authorized."
+      "evidence": "Only repository source, tests, and documentation were changed. The retired SSH endpoint diagnostic was deleted without running it. No owner data, installed service, runtime tree, disk, workspace, credential, or VM was inspected or changed; deployment cutover remains separately authorized."
     }
   ],
   "tests": {
@@ -98,7 +98,13 @@
       "API-3 guest-local compatibility regression: current helper accepts API-3 and API-4 guest-local mappings and updates, rejects API 2, and seeds the historical API-3 metrics plugin.",
       "Signed helper update regression accepts the declared runtime compatibility set {2, 3, 4} and rejects a declaration that adds unknown API 5.",
       "Updated tests/vm-profile-install-smoke.test.py to exercise fixed profile-control dependencies and named-profile pinned lifecycle assets without retired singleton installer inventory references; all 7 smoke tests pass.",
-      "Latest full scripts/validate python-tests rerun has only the three documented suites blocked by unavailable local OpenSSH/sudo and the unchanged guest-user-directory 0640/0600 fixture mismatch; all other Python suites pass."
+      "Latest full scripts/validate python-tests rerun has only the three documented suites blocked by unavailable local OpenSSH/sudo and the unchanged guest-user-directory 0640/0600 fixture mismatch; all other Python suites pass.",
+      "API-3 guest-local fresh-install route regression verifies runtime API 3 reaches profile install dispatch and guest-local reservation does not request host virtiofs preparation.",
+      "Historical runtime capability facade regressions verify current helper hides historical system-vm main/locked-service/shutdown and parent-provision create_initial_disk while retaining exact selected-SHA profile capabilities.",
+      "Removed the current parent SSH endpoint diagnostic script; it previously invoked the retired lab-vm parent status route and probed that endpoint.",
+      "Current focused profile-control suite passes 401 tests with 6 skipped; current installer/runtime smoke suite passes 7/7.",
+      "Latest full Python suite run remains at the three documented local sshd/sudo and guest-directory mode-fixture failures; Bats and static Python tooling are unavailable in this environment.",
+      "Independent exact-SHA review of 4f5e906463e63ebe892cd30ef176554fc5289349: PASS WITH CONCERNS; low concern is raw pinned provisioner visibility in sys.modules, with the normal profile-QEMU path traced and no legacy lifecycle call found."
     ]
   },
   "models_used": [],
